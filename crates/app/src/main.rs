@@ -13,6 +13,7 @@ mod working;
 mod tiles;
 mod ui;
 mod usage;
+mod usage_sync;
 mod workspace;
 
 use gpui_kit::*;

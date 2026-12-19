@@ -49,8 +49,10 @@ impl AgentBackend for CodexBackend {
 /// Spawn `codex app-server` briefly: initialize, read `account/rateLimits/read`, kill. No quota spent.
 async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapshot> {
     use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
+    // Stamp before spawn so a slow poll cannot overwrite a fresher push event.
+    let fetched_at_ms = extras::now_ms();
     let cwd = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -63,39 +65,128 @@ async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapsh
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("cannot spawn {}: {e}", bin.display()))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-    let mut reqs: rpc::Requests<()> = Default::default();
+    let stdin = child.stdin.take().expect("piped stdin");
+    let lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let result = fetch_usage_handshake(stdin, lines, fetched_at_ms).await;
+    let _ = child.kill().await;
+    result
+}
 
+/// JSON-RPC usage handshake: wait for `initialize` before `initialized` + `account/rateLimits/read`.
+pub(crate) async fn fetch_usage_handshake<W, R>(
+    mut stdin: W,
+    mut lines: tokio::io::Lines<R>,
+    fetched_at_ms: i64,
+) -> anyhow::Result<agentdeck_core::UsageSnapshot>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let mut reqs: rpc::Requests<()> = Default::default();
     let init = reqs.request(
         (),
         "initialize",
         serde_json::json!({"clientInfo": {"name": "agentdeck", "title": "AgentDeck", "version": env!("CARGO_PKG_VERSION")}}),
     );
-    let mut out = format!("{init}\n{}\n", rpc::notification("initialized", None));
+    stdin.write_all(format!("{init}\n").as_bytes()).await?;
+    stdin.flush().await?;
+
+    loop {
+        let Some(l) = lines.next_line().await? else {
+            anyhow::bail!("codex exited before answering initialize");
+        };
+        if let Some(rpc::Incoming::Response { id: 1, result }) = rpc::parse_line(&l) {
+            result.map_err(|e| anyhow::anyhow!("initialize failed: {}", e.message))?;
+            break;
+        }
+    }
+
+    let mut out = format!("{}\n", rpc::notification("initialized", None));
     out.push_str(&reqs.request((), "account/rateLimits/read", serde_json::json!({})));
     out.push('\n');
     stdin.write_all(out.as_bytes()).await?;
     stdin.flush().await?;
 
-    let result = loop {
+    loop {
         let Some(l) = lines.next_line().await? else {
-            break Err(anyhow::anyhow!(
-                "codex exited before answering rateLimits/read"
-            ));
+            anyhow::bail!("codex exited before answering rateLimits/read");
         };
-        // The rateLimits request is the second one we registered: id 2.
         if let Some(rpc::Incoming::Response { id: 2, result }) = rpc::parse_line(&l) {
-            break match result {
+            return match result {
                 Err(e) => Err(anyhow::anyhow!("rateLimits/read failed: {}", e.message)),
                 Ok(v) => v
                     .get("rateLimits")
-                    .and_then(|rl| extras::usage_from_rate_limits(rl, extras::now_ms()))
+                    .and_then(|rl| extras::usage_from_rate_limits(rl, fetched_at_ms))
                     .ok_or_else(|| anyhow::anyhow!("rateLimits/read: no usable limits")),
             };
         }
-    };
-    drop(stdin);
-    let _ = child.kill().await;
-    result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn fetch_usage_waits_for_initialize_before_followups() {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (client_r, mut client_w) = tokio::io::split(client);
+        let (server_r, mut server_w) = tokio::io::split(server);
+
+        let server_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            let first = lines.next_line().await.unwrap().unwrap();
+            assert!(first.contains("\"method\":\"initialize\""), "{first}");
+            let pending =
+                tokio::time::timeout(std::time::Duration::from_millis(40), lines.next_line()).await;
+            assert!(
+                pending.is_err(),
+                "client wrote follow-up before initialize response: {pending:?}"
+            );
+            server_w
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+                .await
+                .unwrap();
+            let second = lines.next_line().await.unwrap().unwrap();
+            assert!(second.contains("initialized"), "{second}");
+            let third = lines.next_line().await.unwrap().unwrap();
+            assert!(third.contains("account/rateLimits/read"), "{third}");
+            server_w
+                .write_all(br#"{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1800000000},"secondary":{"usedPercent":20,"windowDurationMins":10080,"resetsAt":1800500000},"planType":"plus"}}}"#)
+                .await
+                .unwrap();
+            server_w.write_all(b"\n").await.unwrap();
+        });
+
+        let lines = BufReader::new(client_r).lines();
+        let snap = fetch_usage_handshake(&mut client_w, lines, 42).await.unwrap();
+        server_task.await.unwrap();
+        assert_eq!(snap.fetched_at_ms, 42);
+        assert_eq!(snap.windows[0].label, "5h");
+        assert_eq!(snap.windows[1].label, "7d");
+        let _ = client_w.shutdown().await;
+    }
+
+    #[test]
+    fn pure_cli_wrapper_initialize_has_no_injected_prompt() {
+        let mut req = rpc::Requests::<()>::default();
+        let line = req.request(
+            (),
+            "initialize",
+            serde_json::json!({"clientInfo": {"name": "agentdeck", "title": "AgentDeck", "version": "0"}}),
+        );
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let params = v["params"].as_object().unwrap();
+        assert_eq!(params.len(), 1);
+        assert!(params.contains_key("clientInfo"));
+        assert!(!line.contains("instructions"));
+        assert!(!line.contains("systemPrompt"));
+        assert!(!line.contains("developer"));
+        let turn = extras::turn_input("hello", &[]);
+        assert_eq!(turn.as_array().unwrap().len(), 1);
+        assert_eq!(turn[0]["text"], "hello");
+    }
 }

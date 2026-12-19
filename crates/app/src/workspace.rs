@@ -115,13 +115,16 @@ impl Workspace {
         };
         ws.apply_focus(cx);
         ws.load_projects(cx);
-        // Limits: now, then every 5 minutes.
+        // Limits: now, then every 5 minutes, or sooner when a window reset is due.
         cx.spawn(async move |this, cx| {
             loop {
                 if this.update(cx, |ws, cx| ws.refresh_usage(cx)).is_err() {
                     break;
                 }
-                cx.background_executor().timer(Duration::from_secs(300)).await;
+                let wait = this
+                    .update(cx, |ws, cx| ws.usage_refresh_wait(cx))
+                    .unwrap_or(Duration::from_secs(300));
+                cx.background_executor().timer(wait).await;
             }
         })
         .detach();
@@ -355,6 +358,19 @@ impl Workspace {
 
     // ---- usage -------------------------------------------------------------------------
 
+    fn usage_refresh_wait(&self, cx: &App) -> Duration {
+        let now = usage::now_ms();
+        let periodic = Duration::from_secs(300);
+        match self.usage.read(cx).next_reset_ms() {
+            Some(reset) if reset <= now => Duration::from_secs(2),
+            Some(reset) => {
+                let until = Duration::from_millis((reset - now).max(0) as u64 + 1500);
+                until.min(periodic).max(Duration::from_secs(2))
+            }
+            None => periodic,
+        }
+    }
+
     /// Fetch the limits of both agents on the tokio runtime (no quota spent).
     pub fn refresh_usage(&mut self, cx: &mut Context<Self>) {
         if usage::fake_enabled() {
@@ -363,6 +379,10 @@ impl Workspace {
                     u.merge(usage::fake_snapshot(kind), cx);
                 }
             });
+            return;
+        }
+        let started = self.usage.update(cx, |u, _| u.try_begin_refresh());
+        if !started {
             return;
         }
         for kind in usage::KINDS {
@@ -376,10 +396,13 @@ impl Workspace {
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 this.update(cx, |ws, cx| {
-                    ws.usage.update(cx, |u, cx| match result {
-                        Ok(Ok(snap)) => u.merge(snap, cx),
-                        Ok(Err(e)) => u.fail(kind, format!("{e:#}"), cx),
-                        Err(e) => u.fail(kind, e.to_string(), cx),
+                    ws.usage.update(cx, |u, cx| {
+                        match result {
+                            Ok(Ok(snap)) => u.merge(snap, cx),
+                            Ok(Err(e)) => u.fail(kind, format!("{e:#}"), cx),
+                            Err(e) => u.fail(kind, e.to_string(), cx),
+                        }
+                        u.finish_one_refresh();
                     })
                 })
                 .ok();

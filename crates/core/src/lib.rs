@@ -131,7 +131,7 @@ pub enum Severity {
 /// One rate-limit window of a subscription (e.g. Claude's 5-hour session, a weekly cap).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageWindow {
-    /// Short human label: "Session", "Weekly", "Monthly"...
+    /// Short human label: "5h", "7d", "Monthly"...
     pub label: String,
     /// 0–100.
     pub used_percent: f32,

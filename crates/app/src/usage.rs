@@ -4,9 +4,7 @@
 //! demand) and from `AgentEvent::Usage` events of live sessions; the newest snapshot wins.
 //! With `AGENTDECK_FAKE_USAGE=1` the model is filled with fake data and nothing is fetched.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use agentdeck_core::{AgentKind, Severity, UsageSnapshot, UsageWindow};
+use agentdeck_core::{AgentKind, Severity, UsageWindow};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,101 +12,10 @@ use gpui_kit::*;
 
 use crate::theme;
 use crate::ui;
+use crate::usage_sync::AgentUsage;
 use crate::workspace::Workspace;
 
-pub const KINDS: [AgentKind; 2] = [AgentKind::Claude, AgentKind::Codex];
-
-#[derive(Default)]
-pub struct AgentUsage {
-    pub snapshot: Option<UsageSnapshot>,
-    /// Why the last fetch failed (shown only when there is no snapshot at all).
-    pub error: Option<String>,
-    pub loading: bool,
-}
-
-#[derive(Default)]
-pub struct UsageModel {
-    claude: AgentUsage,
-    codex: AgentUsage,
-}
-
-impl UsageModel {
-    pub fn get(&self, kind: AgentKind) -> &AgentUsage {
-        match kind {
-            AgentKind::Claude => &self.claude,
-            AgentKind::Codex => &self.codex,
-        }
-    }
-
-    fn slot(&mut self, kind: AgentKind) -> &mut AgentUsage {
-        match kind {
-            AgentKind::Claude => &mut self.claude,
-            AgentKind::Codex => &mut self.codex,
-        }
-    }
-
-    pub fn set_loading(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
-        self.slot(kind).loading = true;
-        cx.notify();
-    }
-
-    /// Newer wins: an older snapshot never replaces a fresher one.
-    pub fn merge(&mut self, snap: UsageSnapshot, cx: &mut Context<Self>) {
-        let slot = self.slot(snap.agent);
-        slot.loading = false;
-        slot.error = None;
-        if slot.snapshot.as_ref().is_none_or(|s| snap.fetched_at_ms >= s.fetched_at_ms) {
-            slot.snapshot = Some(snap);
-        }
-        cx.notify();
-    }
-
-    pub fn fail(&mut self, kind: AgentKind, reason: String, cx: &mut Context<Self>) {
-        let slot = self.slot(kind);
-        slot.loading = false;
-        slot.error = Some(reason);
-        cx.notify();
-    }
-}
-
-pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
-
-/// Fake limits for visual tests (`AGENTDECK_FAKE_USAGE=1`).
-pub fn fake_snapshot(kind: AgentKind) -> UsageSnapshot {
-    let now = now_ms();
-    let window = |label: &str, used: f32, reset_in_min: i64, severity| UsageWindow {
-        label: label.into(),
-        used_percent: used,
-        resets_at_ms: Some(now + reset_in_min * 60_000),
-        severity,
-    };
-    match kind {
-        AgentKind::Claude => UsageSnapshot {
-            agent: kind,
-            plan: Some("max".into()),
-            windows: vec![
-                window("Session", 43.0, 130, Severity::Normal),
-                window("Weekly", 95.0, 60, Severity::Critical),
-            ],
-            fetched_at_ms: now - 60_000,
-        },
-        AgentKind::Codex => UsageSnapshot {
-            agent: kind,
-            plan: Some("plus".into()),
-            windows: vec![
-                window("Session", 12.0, 250, Severity::Normal),
-                window("Weekly", 78.0, 60 * 52, Severity::Warning),
-            ],
-            fetched_at_ms: now - 5 * 60_000,
-        },
-    }
-}
-
-pub fn fake_enabled() -> bool {
-    std::env::var_os("AGENTDECK_FAKE_USAGE").is_some()
-}
+pub use crate::usage_sync::{fake_enabled, fake_snapshot, now_ms, KINDS, SyncState, UsageModel};
 
 // ---- formatting -------------------------------------------------------------------------
 
@@ -340,6 +247,18 @@ fn agent_section(kind: AgentKind, u: &AgentUsage) -> impl IntoElement {
                         .text_color(theme::text_muted())
                         .child(plan),
                 )
+            })
+            .child({
+                let label = match u.sync_state(now_ms()) {
+                    SyncState::Fresh => "Fresh",
+                    SyncState::Syncing => "Syncing",
+                    SyncState::Stale => "Stale",
+                    SyncState::Unavailable => "Unavailable",
+                };
+                div()
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child(label)
             }),
     );
     match &u.snapshot {
@@ -353,6 +272,14 @@ fn agent_section(kind: AgentKind, u: &AgentUsage) -> impl IntoElement {
                     .text_color(theme::text_faint())
                     .child(format!("Updated {}", updated_ago(s.fetched_at_ms))),
             );
+            if let Some(err) = &u.error {
+                col = col.child(
+                    div()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::amber())
+                        .child(crate::session::one_line(err, 140)),
+                );
+            }
         }
         _ => {
             let reason = if u.loading {

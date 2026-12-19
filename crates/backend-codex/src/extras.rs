@@ -17,8 +17,8 @@ pub fn now_ms() -> i64 {
 
 fn window_label(mins: i64) -> String {
     match mins {
-        300 => "Session".into(),
-        10080 => "Weekly".into(),
+        300 => "5h".into(),
+        10080 => "7d".into(),
         43200 => "Monthly".into(),
         m if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
         m if m > 0 && m % 60 == 0 => format!("{}h", m / 60),
@@ -237,10 +237,10 @@ mod tests {
             "secondary":{"usedPercent":80.5,"windowDurationMins":10080,"resetsAt":1800500000},"planType":"plus"});
         let s = usage_from_rate_limits(&rl, 1).unwrap();
         assert_eq!(s.plan.as_deref(), Some("plus"));
-        assert_eq!(s.windows[0].label, "Session");
+        assert_eq!(s.windows[0].label, "5h");
         assert_eq!(s.windows[0].severity, Severity::Critical);
         assert_eq!(s.windows[0].resets_at_ms, Some(1800000000000));
-        assert_eq!(s.windows[1].label, "Weekly");
+        assert_eq!(s.windows[1].label, "7d");
         assert_eq!(s.windows[1].severity, Severity::Warning);
         let free = json!({"primary":{"usedPercent":0,"windowDurationMins":43200,"resetsAt":1},"secondary":null,"planType":"free"});
         let s = usage_from_rate_limits(&free, 1).unwrap();

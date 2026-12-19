@@ -212,6 +212,8 @@ impl AgentBackend for ClaudeBackend {
 
 /// Spawn `claude` without any prompt, ask `get_usage`, kill it. Spends no quota.
 async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapshot> {
+    // Stamp before spawn so a slow poll cannot overwrite a fresher push event.
+    let fetched_at_ms = usage::now_ms();
     let cwd = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -255,7 +257,7 @@ async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapsh
                 v["response"]["error"]
             ));
         }
-        break usage::from_get_usage(&v["response"]["response"], usage::now_ms()).ok_or_else(
+        break usage::from_get_usage(&v["response"]["response"], fetched_at_ms).ok_or_else(
             || anyhow::anyhow!("get_usage: no rate limits available (not a subscription login?)"),
         );
     };
@@ -278,5 +280,22 @@ mod tests {
         assert!(a.contains("--permission-prompt-tool stdio"));
         assert!(a.contains("--permission-mode acceptEdits"));
         assert!(a.ends_with("--model haiku --resume abc"));
+        assert!(!a.contains("--append-system-prompt"));
+        assert!(!a.contains("--system-prompt"));
+        assert!(!a.contains("--system-prompt-file"));
+    }
+
+    #[test]
+    fn pure_cli_wrapper_user_message_is_verbatim() {
+        let line = parse::user_message_line("hello /compact");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["message"]["content"], "hello /compact");
+        assert!(v.get("system").is_none());
+        let usage = parse::control_request_line("agentdeck-usage", "get_usage");
+        assert!(!usage.contains("prompt"));
+        let init = parse::control_request_line(parse::INIT_REQUEST_ID, "initialize");
+        assert!(!init.contains("system"));
+        let args = build_args(&SessionConfig::new("/tmp")).join(" ");
+        assert!(!args.contains("system-prompt"));
     }
 }
