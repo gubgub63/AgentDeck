@@ -1,9 +1,7 @@
-//! Agent logos, taken from the apps installed on this Mac (never bundled in the repo).
+//! Extract and cache the real Claude and Codex app icons as small square PNGs.
 //!
-//! Claude's icon comes from `/Applications/Claude.app`, Codex's from the ChatGPT app.
-//! On first launch they are converted with `sips` into PNGs cached under
-//! `~/Library/Caches/AgentDeck/logos/`. If an app is missing, callers fall back to
-//! the letter monogram.
+//! Never blocks the UI thread: existing cached PNGs are registered immediately,
+//! and any missing icons are converted via `sips` on a background thread.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,13 +9,18 @@ use std::sync::OnceLock;
 
 use agentdeck_core::AgentKind;
 
-/// Pixel size of the cached PNGs (enough for retina at the sizes we draw).
 const SIZE: u32 = 128;
+const CROP: u32 = 840;
 
-/// Share of the macOS icon canvas kept when cropping away its transparent margin.
-const CROP: u32 = 832;
+static CLAUDE_LOGO: OnceLock<PathBuf> = OnceLock::new();
+static CODEX_LOGO: OnceLock<PathBuf> = OnceLock::new();
 
-static LOGOS: OnceLock<(Option<PathBuf>, Option<PathBuf>)> = OnceLock::new();
+fn slot(kind: AgentKind) -> &'static OnceLock<PathBuf> {
+    match kind {
+        AgentKind::Claude => &CLAUDE_LOGO,
+        AgentKind::Codex => &CODEX_LOGO,
+    }
+}
 
 fn sources(kind: AgentKind) -> &'static [&'static str] {
     match kind {
@@ -33,7 +36,6 @@ fn cache_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/AgentDeck/logos"))
 }
 
-/// Convert `src` (icns or png) into a cropped `SIZE`px PNG at `dst`.
 fn convert(src: &Path, dst: &Path) -> bool {
     let tmp = dst.with_extension("tmp.png");
     let ok = Command::new("sips")
@@ -54,7 +56,12 @@ fn convert(src: &Path, dst: &Path) -> bool {
     ok && dst.exists()
 }
 
-fn resolve(kind: AgentKind) -> Option<PathBuf> {
+fn resolve_cached(kind: AgentKind) -> Option<PathBuf> {
+    let dst = cache_dir()?.join(format!("{kind}.png"));
+    dst.exists().then_some(dst)
+}
+
+fn resolve_and_convert(kind: AgentKind) -> Option<PathBuf> {
     let dir = cache_dir()?;
     let dst = dir.join(format!("{kind}.png"));
     if dst.exists() {
@@ -65,16 +72,31 @@ fn resolve(kind: AgentKind) -> Option<PathBuf> {
     convert(src, &dst).then_some(dst)
 }
 
-/// Prepare the cached logos. Call once at startup (cheap after the first run).
+/// Prepare the cached logos without blocking the UI thread.
 pub fn init() {
-    LOGOS.get_or_init(|| (resolve(AgentKind::Claude), resolve(AgentKind::Codex)));
+    let mut missing = Vec::new();
+    for kind in [AgentKind::Claude, AgentKind::Codex] {
+        if let Some(p) = resolve_cached(kind) {
+            let _ = slot(kind).set(p);
+        } else {
+            missing.push(kind);
+        }
+    }
+    if !missing.is_empty() {
+        std::thread::Builder::new()
+            .name("agentdeck-logos".into())
+            .spawn(move || {
+                for kind in missing {
+                    if let Some(p) = resolve_and_convert(kind) {
+                        let _ = slot(kind).set(p);
+                    }
+                }
+            })
+            .ok();
+    }
 }
 
-/// Cached PNG of the agent's logo, if the app it comes from is installed.
+/// Cached PNG of the agent's logo, if available.
 pub fn path(kind: AgentKind) -> Option<&'static Path> {
-    let (claude, codex) = LOGOS.get()?;
-    match kind {
-        AgentKind::Claude => claude.as_deref(),
-        AgentKind::Codex => codex.as_deref(),
-    }
+    slot(kind).get().map(PathBuf::as_path)
 }

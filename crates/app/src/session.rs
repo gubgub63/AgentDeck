@@ -16,7 +16,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("agentdeck-rt")
             .build()
@@ -70,7 +70,9 @@ pub enum Item {
         name: String,
         summary: String,
         state: ToolState,
+        /// Pre-truncated to [`MAX_TOOL_OUTPUT_CHARS`] on ingest so rendering never allocates.
         output: Option<String>,
+        output_truncated: bool,
         /// Lines added / removed by an edit, when the call carried enough to tell.
         delta: Option<(u32, u32)>,
     },
@@ -116,6 +118,7 @@ impl Transcript {
                     summary,
                     state: ToolState::History,
                     output: None,
+                    output_truncated: false,
                     delta: None,
                 },
             })
@@ -155,15 +158,17 @@ impl Transcript {
                 self.flush_streaming();
                 let summary = summarize_input(&name, &input);
                 let delta = edit_delta(&name, &input);
-                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, delta });
+                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, output_truncated: false, delta });
             }
             AgentEvent::ToolResult { id, output, is_error } => {
                 for item in self.items.iter_mut().rev() {
-                    if let Item::Tool { id: tid, state, output: out, .. } = item
+                    if let Item::Tool { id: tid, state, output: out, output_truncated, .. } = item
                         && *tid == id
                     {
                         *state = if is_error { ToolState::Failed } else { ToolState::Ok };
-                        *out = Some(output);
+                        let (trimmed, trunc) = truncate_tool_output(&output);
+                        *out = Some(trimmed);
+                        *output_truncated = trunc;
                         break;
                     }
                 }
@@ -267,6 +272,22 @@ pub fn edit_delta(name: &str, input: &Value) -> Option<(u32, u32)> {
         return Some((get(input, "content")?.lines().count() as u32, 0));
     }
     None
+}
+
+/// Maximum characters retained per tool output (pre-truncated once on ingest).
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 4000;
+
+/// Truncate a tool output once on ingest instead of slicing per frame.
+pub fn truncate_tool_output(raw: &str) -> (String, bool) {
+    let mut chars = raw.chars();
+    let taken: String = chars.by_ref().take(MAX_TOOL_OUTPUT_CHARS).collect();
+    let truncated = chars.next().is_some();
+    if truncated {
+        (format!("{taken}
+… (truncated)"), true)
+    } else {
+        (taken, false)
+    }
 }
 
 pub fn one_line(text: &str, max: usize) -> String {

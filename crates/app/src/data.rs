@@ -57,6 +57,10 @@ pub fn conversations(path: &Path) -> Vec<ConversationSummary> {
     guard(|| agentdeck_store::list_conversations(path).ok()).flatten().unwrap_or_default()
 }
 
+pub fn conversations_batch(paths: &[PathBuf]) -> std::collections::HashMap<PathBuf, Vec<ConversationSummary>> {
+    guard(|| agentdeck_store::list_conversations_batch(paths)).unwrap_or_default()
+}
+
 pub fn transcript(conv: &ConversationSummary) -> Vec<TranscriptEntry> {
     guard(|| agentdeck_store::load_transcript(conv).ok()).flatten().unwrap_or_default()
 }

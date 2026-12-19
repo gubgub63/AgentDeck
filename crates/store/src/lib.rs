@@ -214,6 +214,39 @@ pub fn list_conversations(project_path: &Path) -> anyhow::Result<Vec<Conversatio
     Ok(list_in(claude_root().as_deref(), codex_home().as_deref(), project_path))
 }
 
+/// Scan Claude/Codex history ONCE and bucket conversations by project path (newest first).
+/// Avoids N full filesystem + SQLite scans when loading N projects at startup.
+pub fn list_conversations_batch(project_paths: &[PathBuf]) -> HashMap<PathBuf, Vec<ConversationSummary>> {
+    list_batch_in(claude_root().as_deref(), codex_home().as_deref(), project_paths)
+}
+
+fn list_batch_in(
+    claude: Option<&Path>,
+    codex: Option<&Path>,
+    project_paths: &[PathBuf],
+) -> HashMap<PathBuf, Vec<ConversationSummary>> {
+    let all = all_conversations(claude, codex);
+    let targets: Vec<(&PathBuf, Option<PathBuf>)> = project_paths
+        .iter()
+        .map(|p| (p, std::fs::canonicalize(p).ok()))
+        .collect();
+    let mut out: HashMap<PathBuf, Vec<ConversationSummary>> =
+        project_paths.iter().map(|p| (p.clone(), Vec::new())).collect();
+    for conv in all {
+        for (path, canon) in &targets {
+            if conv.cwd.starts_with(path) || canon.as_ref().is_some_and(|cp| conv.cwd.starts_with(cp)) {
+                if let Some(bucket) = out.get_mut(*path) {
+                    bucket.push(conv.clone());
+                }
+            }
+        }
+    }
+    for bucket in out.values_mut() {
+        bucket.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+    }
+    out
+}
+
 /// The visible messages of one conversation, in order (user / assistant text, tool calls).
 pub fn load_transcript(conversation: &ConversationSummary) -> anyhow::Result<Vec<TranscriptEntry>> {
     let src = &conversation.source;
