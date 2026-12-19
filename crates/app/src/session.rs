@@ -65,7 +65,15 @@ pub enum ApprovalState {
 pub enum Item {
     User(String),
     Assistant(String),
-    Tool { id: String, name: String, summary: String, state: ToolState, output: Option<String> },
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        state: ToolState,
+        output: Option<String>,
+        /// Lines added / removed by an edit, when the call carried enough to tell.
+        delta: Option<(u32, u32)>,
+    },
     Approval { request_id: String, tool: String, description: String, state: ApprovalState },
     Error(String),
 }
@@ -108,6 +116,7 @@ impl Transcript {
                     summary,
                     state: ToolState::History,
                     output: None,
+                    delta: None,
                 },
             })
             .collect();
@@ -145,7 +154,8 @@ impl Transcript {
             AgentEvent::ToolCall { id, name, input } => {
                 self.flush_streaming();
                 let summary = summarize_input(&name, &input);
-                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None });
+                let delta = edit_delta(&name, &input);
+                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, delta });
             }
             AgentEvent::ToolResult { id, output, is_error } => {
                 for item in self.items.iter_mut().rev() {
@@ -232,6 +242,33 @@ pub fn summarize_input(name: &str, input: &Value) -> String {
     one_line(&text, 140)
 }
 
+/// Lines added / removed by an edit tool call (common leading and trailing lines ignored).
+pub fn edit_delta(name: &str, input: &Value) -> Option<(u32, u32)> {
+    let name = name.to_lowercase();
+    let pair = |old: &str, new: &str| -> (u32, u32) {
+        let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+        let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+        let tail = o[head..].iter().rev().zip(n[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+        ((n.len() - head - tail) as u32, (o.len() - head - tail) as u32)
+    };
+    let get = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    if name.contains("multiedit") {
+        let edits = input.get("edits")?.as_array()?;
+        return Some(edits.iter().fold((0, 0), |acc, e| {
+            let (a, d) = pair(&get(e, "old_string").unwrap_or_default(), &get(e, "new_string").unwrap_or_default());
+            (acc.0 + a, acc.1 + d)
+        }));
+    }
+    if name.contains("edit") && !name.contains("notebook") {
+        let new = get(input, "new_string")?;
+        return Some(pair(&get(input, "old_string").unwrap_or_default(), &new));
+    }
+    if name == "write" {
+        return Some((get(input, "content")?.lines().count() as u32, 0));
+    }
+    None
+}
+
 pub fn one_line(text: &str, max: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max {
@@ -245,6 +282,13 @@ pub fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_delta_ignores_unchanged_lines() {
+        let input = serde_json::json!({"old_string": "a\nb\nc", "new_string": "a\nB\nB2\nc"});
+        assert_eq!(edit_delta("Edit", &input), Some((2, 1)));
+        assert_eq!(edit_delta("Read", &input), None);
+    }
 
     #[test]
     fn final_message_replaces_stream() {

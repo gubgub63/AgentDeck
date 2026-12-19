@@ -66,20 +66,16 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subs = Vec::new();
         let mut panes = Vec::new();
+        let usage = cx.new(|_| UsageModel::default());
+        subs.push(cx.observe(&usage, |_, _, cx| cx.notify()));
         for i in 0..4 {
-            let pane = cx.new(|cx| ChatPane::new(i, window, cx));
+            let pane = cx.new(|cx| ChatPane::new(i, usage.clone(), window, cx));
             subs.push(cx.subscribe_in(&pane, window, move |this, pane, ev: &PaneEvent, window, cx| match ev {
                 PaneEvent::Focus => this.set_focus(i, window, cx),
                 PaneEvent::Start(kind) => {
                     this.set_focus(i, window, cx);
                     if let Some(pi) = this.selected {
                         this.start_in_pane(pane.clone(), pi, *kind, None, window, cx);
-                    }
-                }
-                PaneEvent::Resume(conv) => {
-                    this.set_focus(i, window, cx);
-                    if let Some(pi) = this.selected {
-                        this.start_in_pane(pane.clone(), pi, conv.agent, Some(conv.clone()), window, cx);
                     }
                 }
                 PaneEvent::Activity(path) => this.reload_path(PathBuf::from(path), cx),
@@ -101,15 +97,12 @@ impl Workspace {
             }
         }));
 
-        let usage = cx.new(|_| UsageModel::default());
-        subs.push(cx.observe(&usage, |_, _, cx| cx.notify()));
-
         let mut ws = Self {
             store: data::open_store(),
             projects: Vec::new(),
             selected: None,
             panes,
-            layout: Layout::Two,
+            layout: Layout::One,
             focused: 0,
             sidebar_visible: true,
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
@@ -265,12 +258,9 @@ impl Workspace {
     fn sync_suggestions(&mut self, cx: &mut Context<Self>) {
         let entry = self.selected.and_then(|i| self.projects.get(i));
         let project = entry.map(|e| e.project.clone());
-        let recent: Vec<ConversationSummary> =
-            entry.map(|e| e.conversations.iter().take(5).cloned().collect()).unwrap_or_default();
         for pane in &self.panes {
             pane.update(cx, |p, cx| {
                 p.suggested = project.clone();
-                p.recent = recent.clone();
                 cx.notify();
             });
         }

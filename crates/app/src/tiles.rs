@@ -1,4 +1,4 @@
-//! Main area: minimal top bar (sidebar toggle, layout switcher) + grid of chat panes.
+//! Main area: minimal top bar (title chip, layout switcher) + grid of chat panes.
 
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -39,41 +39,48 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let switcher = ui::segmented(segments, move |ix, _, cx| {
         this.update(cx, |ws, cx| ws.set_layout(layouts[ix], cx)).ok();
     });
+    // With one pane its title chip lives in the bar; with several, each pane has its own.
+    let single = ws.layout == Layout::One;
+    let header = single.then(|| ws.panes[0].update(cx, |p, cx| p.header(cx)));
 
     div()
         .h_flex()
         .items_center()
-        .justify_between()
+        .gap_2()
         .h(px(theme::TOPBAR_H))
         .px_3()
         .flex_none()
         .window_control_area(WindowControlArea::Drag)
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .when(!ws.sidebar_visible, |d| d.pl(px(TRAFFIC_LIGHTS_W)))
-                .when(!ws.sidebar_visible, |d| {
-                    d.child(
-                        ui::icon_button("show-sidebar", "panel-left", "Show sidebar  ⌘B")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                    )
-                }),
-        )
+        .when(!ws.sidebar_visible, |d| {
+            d.pl(px(TRAFFIC_LIGHTS_W)).child(
+                ui::icon_button("show-sidebar", "panel-left", "Show sidebar  ⌘B")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+            )
+        })
+        .child(div().flex_1().min_w_0().h_flex().children(header))
         .child(switcher)
 }
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let multi = ws.layout.count() > 1;
-    let cell = |ix: usize| div().flex_1().min_w_0().min_h_0().h_full().flex().child(ws.panes[ix].clone());
-    let row = |a: usize, b: usize| {
-        div().flex_1().min_h_0().w_full().flex().flex_row().gap_2().child(cell(a)).child(cell(b))
+    // Panes are separated by hairlines, not boxed cards.
+    let cell = |ix: usize, left: bool, top: bool| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .when(left, |d| d.border_l_1().border_color(theme::border()))
+            .when(top, |d| d.border_t_1().border_color(theme::border()))
+            .child(ws.panes[ix].clone())
+    };
+    let row = |a: usize, b: usize, top: bool| {
+        div().flex_1().min_h_0().w_full().flex().flex_row().child(cell(a, false, top)).child(cell(b, true, top))
     };
     let grid = match ws.layout {
-        Layout::One => div().size_full().flex().child(cell(0)),
-        Layout::Two => div().size_full().flex().flex_row().gap_2().child(cell(0)).child(cell(1)),
-        Layout::Four => div().size_full().v_flex().gap_2().child(row(0, 1)).child(row(2, 3)),
+        Layout::One => div().size_full().flex().child(cell(0, false, false)),
+        Layout::Two => div().size_full().flex().flex_row().child(cell(0, false, false)).child(cell(1, true, false)),
+        Layout::Four => div().size_full().v_flex().child(row(0, 1, false)).child(row(2, 3, true)),
     };
 
     div()
@@ -81,7 +88,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .min_w_0()
         .v_flex()
         .h_full()
-        .bg(if multi { theme::bg_app() } else { theme::bg_pane() })
+        .bg(theme::bg_pane())
         .child(top_bar(ws, cx))
-        .child(div().flex_1().min_h_0().flex().when(multi, |d| d.px_2().pb_2()).child(grid))
+        .child(div().flex_1().min_h_0().flex().child(grid))
 }

@@ -1,6 +1,6 @@
 //! Design tokens of AgentDeck: every color, radius and metric lives here.
 //!
-//! The palette is a calm graphite dark theme in four layers (sidebar/app, pane, raised card,
+//! The palette is a warm near-black theme (Grok Build inspired) in four layers (sidebar/app, pane, raised card,
 //! hover), subtle translucent borders, one neutral "ink" accent for primary actions, and agent
 //! colors reserved for small accents (dot, monogram, focus ring).
 
@@ -8,16 +8,15 @@ use agentdeck_core::AgentKind;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-use crate::session::Status;
 
 // ---- metrics ------------------------------------------------------------------------------
 
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const RADIUS_CARD: f32 = 12.0;
-pub const RADIUS_COMPOSER: f32 = 16.0;
+pub const RADIUS_COMPOSER: f32 = 22.0;
 /// Height of the integrated titlebar band (traffic lights live inside it).
 pub const TOPBAR_H: f32 = 44.0;
-pub const CONTENT_MAX_W: f32 = 760.0;
+pub const CONTENT_MAX_W: f32 = 720.0;
 pub const SIDEBAR_MIN_W: f32 = 220.0;
 pub const SIDEBAR_MAX_W: f32 = 420.0;
 pub const SIDEBAR_DEFAULT_W: f32 = 276.0;
@@ -29,7 +28,7 @@ pub const TEXT_UI: f32 = 13.0;
 pub const TEXT_SMALL: f32 = 12.0;
 pub const TEXT_TINY: f32 = 11.0;
 pub const TEXT_CHAT: f32 = 14.5;
-pub const LINE_CHAT: f32 = 1.55;
+pub const LINE_CHAT: f32 = 1.62;
 
 // ---- palette ------------------------------------------------------------------------------
 
@@ -42,74 +41,85 @@ pub fn white(alpha: f32) -> Hsla {
     hsla(0., 0., 1., alpha)
 }
 
-/// Sidebar and window background (darkest layer).
+/// Sidebar background: one step lighter than the content area.
 pub fn bg_app() -> Hsla {
-    hex(0x151618)
+    hex(0x22211E)
 }
-/// Main pane background.
+/// Content area background (near-black, no card chrome around it).
 pub fn bg_pane() -> Hsla {
-    hex(0x1B1C1F)
+    hex(0x1B1A17)
+}
+/// Composer field fill.
+pub fn bg_field() -> Hsla {
+    hex(0x212120)
 }
 /// Raised cards, composer, user bubbles.
 pub fn bg_raised() -> Hsla {
-    hex(0x25262A)
+    hex(0x262522)
 }
 pub fn bg_raised_hover() -> Hsla {
-    hex(0x2D2E33)
-}
-/// Code and tool output blocks (slightly inset).
-pub fn bg_inset() -> Hsla {
-    hex(0x141517)
+    hex(0x302F2B)
 }
 pub fn bg_hover() -> Hsla {
     white(0.055)
 }
 pub fn bg_selected() -> Hsla {
-    white(0.09)
+    hex(0x373530)
 }
 /// Floating menus (autocomplete).
 pub fn popover() -> Hsla {
-    hex(0x232428)
+    hex(0x262522)
 }
 pub fn border() -> Hsla {
-    white(0.08)
+    white(0.07)
+}
+/// Faint 1px outline of user messages and the composer.
+pub fn border_faint() -> Hsla {
+    white(0.09)
 }
 pub fn border_strong() -> Hsla {
     white(0.16)
 }
 pub fn text() -> Hsla {
-    hex(0xE7E7EA)
+    hex(0xE9E7E2)
 }
 pub fn text_muted() -> Hsla {
-    hex(0x9EA0A8)
+    hex(0x9C9992)
 }
 pub fn text_faint() -> Hsla {
-    hex(0x6B6D75)
+    hex(0x65625C)
 }
 /// The accent: ink-white fill for primary actions (send, Allow).
 pub fn primary() -> Hsla {
-    hex(0xEDEDF0)
+    hex(0xF2F0EB)
 }
 pub fn on_primary() -> Hsla {
-    hex(0x151618)
+    hex(0x171614)
 }
 
 /// Usage ring at normal severity: a muted light accent.
 pub fn usage_normal() -> Hsla {
-    hex(0xA9ABB3)
+    hex(0xB4B0A8)
 }
 
 pub fn green() -> Hsla {
-    hex(0x5CCB8B)
+    hex(0x3FCB72)
 }
 pub fn amber() -> Hsla {
-    hex(0xE8B04E)
+    hex(0xF69412)
+}
+/// Diff additions / deletions.
+pub fn diff_add() -> Hsla {
+    hex(0x3FCB72)
+}
+pub fn diff_del() -> Hsla {
+    hex(0xFF4D5E)
 }
 pub fn red() -> Hsla {
-    hex(0xF07A7A)
+    hex(0xFC3F48)
 }
 pub fn blue() -> Hsla {
-    hex(0x6BA6FF)
+    hex(0x5B9CFF)
 }
 
 pub fn agent_color(kind: AgentKind) -> Hsla {
@@ -131,35 +141,6 @@ pub fn agent_letter(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "C",
         AgentKind::Codex => "X",
-    }
-}
-
-pub fn agent_tagline(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Claude => "Careful reasoning, edits and tools",
-        AgentKind::Codex => "Fast agentic coding in your repo",
-    }
-}
-
-pub fn status_color(status: Status) -> Hsla {
-    match status {
-        Status::Empty | Status::Exited => text_faint(),
-        Status::Starting | Status::Working => blue(),
-        Status::Idle => green(),
-        Status::WaitingApproval => amber(),
-        Status::Error => red(),
-    }
-}
-
-pub fn status_label(status: Status) -> &'static str {
-    match status {
-        Status::Empty => "no session",
-        Status::Starting => "starting",
-        Status::Idle => "idle",
-        Status::Working => "working",
-        Status::WaitingApproval => "needs approval",
-        Status::Error => "error",
-        Status::Exited => "ended",
     }
 }
 
@@ -186,9 +167,9 @@ pub fn apply(cx: &mut App) {
         c.secondary_foreground = text();
         c.primary = primary();
         c.primary_hover = hex(0xFFFFFF);
-        c.primary_active = hex(0xD6D6DA);
+        c.primary_active = hex(0xD8D5CF);
         c.primary_foreground = on_primary();
-        c.popover = hex(0x232428);
+        c.popover = hex(0x262522);
         c.popover_foreground = text();
         c.sidebar = bg_app();
         c.sidebar_foreground = text();

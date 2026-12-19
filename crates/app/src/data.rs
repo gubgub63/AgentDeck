@@ -76,3 +76,19 @@ pub fn relative_time(updated_at_ms: i64) -> String {
         _ => format!("{}mo", secs / 2_592_000),
     }
 }
+
+/// "20 min ago", "3 h ago" ... for the line under a reply.
+pub fn ago(ms: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let secs = ((now - ms) / 1000).max(0);
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} h ago", secs / 3600),
+        86_400..=2_591_999 => format!("{} d ago", secs / 86_400),
+        _ => format!("{} mo ago", secs / 2_592_000),
+    }
+}

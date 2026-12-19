@@ -1,4 +1,4 @@
-//! One chat pane: state and behaviour, plus the pane chrome (header, empty state, composer).
+//! One chat pane: state and behaviour, plus the pane chrome (title chip, empty state, composer).
 //! Transcript rendering lives in `messages.rs`.
 
 use std::collections::HashSet;
@@ -7,25 +7,30 @@ use agentdeck_core::{
     AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, SessionConfig, UsageSnapshot,
 };
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
+use std::time::{Duration, Instant};
+use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::completion::{self, Popup, Token};
 use crate::session::{ApprovalState, Item, Status, Transcript};
+use crate::usage::UsageModel;
 use crate::ui::{self, icon};
 use crate::{session, theme};
+
+const FOLLOW_UP: &str = "Send a follow-up";
 
 /// What a pane tells the workspace.
 pub enum PaneEvent {
     /// The user clicked inside the pane.
     Focus,
-    /// "Start a session" card of the empty pane.
+    /// Agent choice of the empty pane.
     Start(AgentKind),
-    /// Quick-resume link of the empty pane.
-    Resume(ConversationSummary),
     /// The conversation list of this project may have changed.
     Activity(String),
     /// Fresh subscription limits reported by this session.
@@ -43,10 +48,15 @@ pub struct ChatPane {
     pub(crate) project: Option<Project>,
     /// Project the empty pane offers to start a session in (the sidebar selection).
     pub suggested: Option<Project>,
-    /// Most recent conversations of that project (quick-resume links).
-    pub recent: Vec<ConversationSummary>,
+    /// Subscription limits (the composer shows the agent's ring).
+    usage: Entity<UsageModel>,
+    /// When the running turn started (drives the "Working 12s" line).
+    pub(crate) turn_started: Option<Instant>,
+    _ticker: Option<Task<()>>,
     /// Conversation resumed in this pane, if any.
     conv_id: Option<String>,
+    /// When the conversation last produced output (drives "20 min ago" under the last reply).
+    pub(crate) last_activity_ms: Option<i64>,
     pub(crate) transcript: Transcript,
     commands: Option<UnboundedSender<Command>>,
     pub(crate) input: Entity<TextareaState>,
@@ -64,7 +74,7 @@ pub struct ChatPane {
 }
 
 impl ChatPane {
-    pub fn new(index: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(index: usize, usage: Entity<UsageModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -95,8 +105,11 @@ impl ChatPane {
             kind: None,
             project: None,
             suggested: None,
-            recent: Vec::new(),
+            usage,
+            turn_started: None,
+            _ticker: None,
             conv_id: None,
+            last_activity_ms: None,
             transcript: Transcript::default(),
             commands: None,
             input,
@@ -126,7 +139,7 @@ impl ChatPane {
             .items
             .iter()
             .find_map(|i| if let Item::User(t) = i { Some(session::one_line(t, 80)) } else { None })
-            .unwrap_or_else(|| "New conversation".into())
+            .unwrap_or_else(|| "New chat".into())
     }
 
     /// The approval the user can answer with the keyboard (the latest pending one).
@@ -152,14 +165,20 @@ impl ChatPane {
     ) {
         self.shutdown();
         self.transcript = Transcript::default();
+        self.sync_timer(cx);
         self.expanded.clear();
         self.kind = Some(kind);
         self.project = Some(project.clone());
         self.conv_id = conversation.as_ref().map(|c| c.id.clone());
+        self.last_activity_ms = conversation.as_ref().map(|c| c.updated_at_ms);
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
         self.menu_sel = 0;
         self.menu_dismissed = None;
-        let placeholder = format!("Message {}…  ( / for commands )", theme::agent_name(kind));
+        let placeholder = if conversation.is_some() {
+            FOLLOW_UP.to_string()
+        } else {
+            format!("Message {}…  ( / for commands )", theme::agent_name(kind))
+        };
         self.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
         let mut config = SessionConfig::new(project.path.clone());
@@ -227,9 +246,13 @@ impl ChatPane {
             AgentEvent::Completions { items } => self.completions = Some(items.clone()),
             _ => {}
         }
+        if matches!(event, AgentEvent::AssistantMessage { .. } | AgentEvent::TurnCompleted { .. }) {
+            self.last_activity_ms = Some(crate::usage::now_ms());
+        }
         let stick = self.near_bottom();
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
         self.transcript.apply(event);
+        self.sync_timer(cx);
         if stick {
             self.scroll.scroll_to_bottom();
         }
@@ -253,9 +276,13 @@ impl ChatPane {
         if text.trim().is_empty() {
             return;
         }
-        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(FOLLOW_UP, window, cx);
+        });
         self.send_command(Command::SendMessage(text.clone()));
         self.transcript.push_user(text);
+        self.sync_timer(cx);
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -264,7 +291,35 @@ impl ChatPane {
     pub fn autosend(&mut self, text: String, cx: &mut Context<Self>) {
         self.send_command(Command::SendMessage(text.clone()));
         self.transcript.push_user(text);
+        self.sync_timer(cx);
         cx.notify();
+    }
+
+    /// Start or stop the once-a-second refresh that keeps the "Working Ns" line current.
+    fn sync_timer(&mut self, cx: &mut Context<Self>) {
+        if self.transcript.status == Status::Working {
+            if self.turn_started.is_none() {
+                self.turn_started = Some(Instant::now());
+                self._ticker = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let alive = this.update(cx, |p, cx| {
+                            let on = p.is_busy();
+                            if on {
+                                cx.notify();
+                            }
+                            on
+                        });
+                        if !alive.unwrap_or(false) {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else if self.transcript.status != Status::WaitingApproval {
+            self.turn_started = None;
+            self._ticker = None;
+        }
     }
 
     pub(crate) fn approve(&mut self, request_id: String, decision: ApprovalDecision, cx: &mut Context<Self>) {
@@ -285,8 +340,10 @@ impl ChatPane {
         self.kind = None;
         self.project = None;
         self.conv_id = None;
+        self.last_activity_ms = None;
         self.completions = None;
         self.transcript = Transcript::default();
+        self.sync_timer(cx);
         cx.notify();
     }
 
@@ -370,193 +427,123 @@ impl ChatPane {
 
     // ---- rendering -------------------------------------------------------------------
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Title chip (agent logo or spinner + conversation title) and the "…" menu. Used as the
+    /// pane header when several panes are shown, and inside the top bar for a single pane.
+    pub fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let status = self.transcript.status;
         let dim = self.multi && !self.focused;
-        let mut left = div().h_flex().gap_2().items_center().min_w_0().flex_1();
-        if let Some(kind) = self.kind {
-            left = left
-                .child(ui::monogram(kind, 20.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if dim { theme::text_muted() } else { theme::text() })
-                        .child(self.title()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(px(160.))
-                        .truncate()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_faint())
-                        .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
-                );
-        } else {
-            left = left.child(
-                div().text_color(theme::text_faint()).child(format!("Pane {}", self.index + 1)),
-            );
-        }
-
-        let group = format!("pane-{}", self.index);
-        div()
+        let lead: Option<AnyElement> = self.kind.map(|kind| match status {
+            Status::Working | Status::Starting => div()
+                .flex_none()
+                .size(px(12.))
+                .child(Spinner::new().xsmall().color(theme::text_muted()))
+                .into_any_element(),
+            Status::WaitingApproval => ui::dot(theme::amber(), 8.).into_any_element(),
+            Status::Error => ui::dot(theme::red(), 8.).into_any_element(),
+            _ => ui::agent_logo(kind, 14.),
+        });
+        let has_session = self.kind.is_some();
+        let chip = div()
             .h_flex()
             .items_center()
-            .gap_3()
-            .h(px(40.))
-            .px_3()
-            .flex_none()
-            .border_b_1()
-            .border_color(theme::border())
-            .child(left)
-            .when(self.kind.is_some(), |d| {
-                d.child(ui::status_badge(status)).child(
-                    div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(
-                        ui::icon_button(("close", self.index), "x", "End session")
-                            .size(px(24.))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_session(cx))),
-                    ),
-                )
-            })
+            .gap_2()
+            .h(px(28.))
+            .px_2p5()
+            .min_w_0()
+            .max_w(px(420.))
+            .rounded(px(theme::RADIUS_CONTROL))
+            .text_size(px(theme::TEXT_UI))
+            .text_color(if dim || !has_session { theme::text_faint() } else { theme::text() })
+            .when(has_session && !dim, |d| d.bg(theme::bg_raised()).border_1().border_color(theme::border_faint()))
+            .children(lead)
+            .child(div().min_w_0().truncate().child(self.title()));
+
+        let menu = has_session.then(|| {
+            let this = cx.entity().downgrade();
+            Button::new(("pane-menu", self.index))
+                .ghost()
+                .xsmall()
+                .icon(icon("ellipsis"))
+                .tooltip("More")
+                .dropdown_menu(move |menu, _, _| {
+                    let this = this.clone();
+                    menu.item(PopupMenuItem::new("End session").on_click(move |_, _, cx| {
+                        this.update(cx, |p, cx| p.close_session(cx)).ok();
+                    }))
+                })
+        });
+        div().h_flex().items_center().justify_between().gap_2().w_full().child(chip).children(menu).into_any_element()
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let project = self.suggested.clone();
         let enabled = project.is_some();
-        let card = |kind: AgentKind, cx: &mut Context<Self>| {
-            let color = theme::agent_color(kind);
+        let choice = |kind: AgentKind, cx: &mut Context<Self>| {
             div()
                 .id(("start", self.index * 2 + kind as usize))
-                .w(px(224.))
-                .v_flex()
-                .gap_3()
-                .p_4()
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::bg_raised())
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .h(px(34.))
+                .px_3()
+                .rounded_full()
                 .border_1()
-                .border_color(theme::border())
+                .border_color(theme::border_faint())
+                .text_color(theme::text_muted())
                 .when(enabled, |d| {
                     d.cursor_pointer()
-                        .hover(move |d| d.bg(theme::bg_raised_hover()).border_color(color.opacity(0.55)))
+                        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Start(kind))))
                 })
-                .when(!enabled, |d| d.opacity(0.5))
-                .child(ui::agent_logo(kind, 32.))
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_0p5()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(theme::agent_name(kind)))
-                        .child(
-                            div()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(theme::text_muted())
-                                .child(theme::agent_tagline(kind)),
-                        ),
-                )
+                .when(!enabled, |d| d.opacity(0.45))
+                .child(ui::agent_logo(kind, 16.))
+                .child(theme::agent_name(kind))
         };
-
-        let mut col = div()
-            .v_flex()
-            .items_center()
-            .gap_5()
-            .max_w(px(520.))
-            .px_4()
-            .child(
-                div()
-                    .v_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(icon("sparkles").size_6().text_color(theme::text_faint()))
-                    .child(
-                        div()
-                            .mt_2()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "No project selected".into())),
-                    )
-                    .child(div().text_color(theme::text_muted()).child(if enabled {
-                        "Start a new session"
-                    } else {
-                        "Select or add a project in the sidebar"
-                    })),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_3()
-                    .child(card(AgentKind::Claude, cx))
-                    .child(card(AgentKind::Codex, cx)),
-            );
-
-        if enabled && !self.recent.is_empty() {
-            let mut recent = div().v_flex().gap_px().w_full().child(
-                div()
-                    .px_2()
-                    .pb_1()
-                    .text_size(px(theme::TEXT_TINY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_faint())
-                    .child("Recent"),
-            );
-            for (ri, conv) in self.recent.iter().take(5).enumerate() {
-                let c = conv.clone();
-                recent = recent.child(
-                    div()
-                        .id(("recent", self.index * 10 + ri))
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(30.))
-                        .px_2()
-                        .rounded(px(theme::RADIUS_CONTROL))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::bg_hover()))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Resume(c.clone()))))
-                        .child(ui::dot(theme::agent_color(conv.agent), 6.))
-                        .child(div().flex_1().min_w_0().truncate().text_color(theme::text_muted()).child(conv.title.clone()))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(theme::TEXT_TINY))
-                                .text_color(theme::text_faint())
-                                .child(crate::data::relative_time(conv.updated_at_ms)),
-                        ),
-                );
-            }
-            col = col.child(recent);
-        }
-
-        div().flex_1().min_h_0().v_flex().items_center().justify_center().child(col)
+        let line = match &project {
+            Some(p) => div()
+                .h_flex()
+                .gap_1p5()
+                .text_size(px(15.))
+                .text_color(theme::text_muted())
+                .child("Start a chat in")
+                .child(div().text_color(theme::text()).child(p.name.clone())),
+            None => div().text_size(px(15.)).text_color(theme::text_muted()).child("Add a project to begin"),
+        };
+        div().flex_1().min_h_0().v_flex().items_center().justify_center().gap_4().pb_10().child(line).child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .child(choice(AgentKind::Claude, cx))
+                .child(choice(AgentKind::Codex, cx)),
+        )
     }
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let kind = self.kind;
-        let model = self.transcript.model.clone();
 
-        let chip = div()
-            .h_flex()
-            .items_center()
-            .gap_1p5()
-            .h(px(24.))
-            .px_2()
-            .rounded_full()
-            .bg(theme::white(0.05))
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(theme::text_muted())
-            .when_some(kind, |d, k| d.child(ui::dot(theme::agent_color(k), 6.)))
-            .child(
-                div()
-                    .max_w(px(220.))
-                    .truncate()
-                    .child(model.unwrap_or_else(|| kind.map(|k| theme::agent_name(k).to_string()).unwrap_or_default())),
-            );
+        // Read-only agent / model label.
+        let label = kind.map(|k| {
+            let name = theme::agent_name(k);
+            let text = match self.transcript.model.as_deref().map(short_model).filter(|m| !m.is_empty()) {
+                Some(m) => format!("{name} · {m}"),
+                None => name.to_string(),
+            };
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(32.))
+                .flex_none()
+                .max_w(px(220.))
+                .px_1()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .child(div().min_w_0().truncate().child(text))
+        });
 
         let button = if busy {
             div()
@@ -570,7 +557,7 @@ impl ChatPane {
         } else if has_text {
             div()
                 .id(("send", self.index))
-                .tooltip(ui::tip("Send  ⏎"))
+                .tooltip(ui::tip("Send"))
                 .cursor_pointer()
                 .bg(theme::primary())
                 .hover(|d| d.opacity(0.85))
@@ -582,65 +569,53 @@ impl ChatPane {
                 .bg(theme::white(0.08))
                 .child(icon("arrow-up").size_4().text_color(theme::text_faint()))
         }
-        .size(px(30.))
+        .size(px(32.))
         .flex_none()
         .rounded_full()
         .h_flex()
         .items_center()
         .justify_center();
 
-        let card = div()
+        let field = div()
             .w_full()
-            .v_flex()
-            .gap_1()
-            .pt_2()
-            .pb_2()
-            .px_3()
+            .h_flex()
+            .items_end()
+            .gap_2()
+            .pl_5()
+            .pr(px(10.))
+            .py(px(10.))
             .rounded(px(theme::RADIUS_COMPOSER))
-            .bg(theme::bg_raised())
+            .bg(theme::bg_field())
             .border_1()
-            .border_color(if self.focused { theme::border_strong() } else { theme::border() })
-            .child(Textarea::new(&self.input).appearance(false).bordered(false))
+            .border_color(if self.focused { theme::border_strong() } else { theme::border_faint() })
+            .child(div().flex_1().min_w_0().min_h(px(32.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
+            .children(label)
+            .child(button);
+
+        let meta = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .h(px(28.))
+            .px_4()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(theme::text_faint())
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .justify_between()
-                    .child(div().h_flex().gap_2().items_center().child(chip))
+                    .gap_1p5()
+                    .min_w_0()
+                    .child(icon("folder").size_3p5().flex_none())
                     .child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .gap_3()
-                            .when(!has_text && !busy, |d| {
-                                d.child(
-                                    div()
-                                        .h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_size(px(theme::TEXT_TINY))
-                                        .text_color(theme::text_faint())
-                                        .child(ui::kbd("/"))
-                                        .child("for commands"),
-                                )
-                            })
-                            .when(has_text && !busy, |d| {
-                                d.child(
-                                    div()
-                                        .h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_size(px(theme::TEXT_TINY))
-                                        .text_color(theme::text_faint())
-                                        .child(ui::kbd("⏎"))
-                                        .child("send")
-                                        .child(ui::kbd("⇧⏎"))
-                                        .child("new line"),
-                                )
-                            })
-                            .child(button),
+                            .min_w_0()
+                            .truncate()
+                            .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
                     ),
-            );
+            )
+            .children(kind.map(|k| crate::usage::mini_gauge(self.usage.read(cx), k, self.index)));
+
         let menu = self.menu(window, cx).map(|(token, state)| {
             let pane = cx.entity().downgrade();
             let (p1, p2) = (pane.clone(), pane);
@@ -664,30 +639,29 @@ impl ChatPane {
                 .pb_1()
                 .child(completion::popup(state, token.trigger, &self.menu_scroll, self.index, pick, hover))
         });
-        div()
-            .w_full()
-            .flex_none()
-            .h_flex()
-            .justify_center()
-            .px_4()
-            .pb_4()
-            .pt_1()
-            .child(div().relative().w_full().max_w(px(theme::CONTENT_MAX_W)).child(card).children(menu))
+        div().w_full().flex_none().h_flex().justify_center().px_4().pb_2().pt_1().child(
+            div()
+                .v_flex()
+                .w_full()
+                .max_w(px(theme::CONTENT_MAX_W))
+                .child(div().relative().w_full().child(field).children(menu))
+                .child(meta),
+        )
+    }
+}
+
+/// "claude-opus-4-1-20250805" -> "opus-4-1".
+fn short_model(model: &str) -> String {
+    let m = model.strip_prefix("claude-").unwrap_or(model);
+    match m.rsplit_once('-') {
+        Some((head, tail)) if tail.len() == 8 && tail.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
+        _ => m.to_string(),
     }
 }
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_session = self.kind.is_some();
-        let ring = if self.multi {
-            if self.focused {
-                self.kind.map(|k| theme::agent_color(k).opacity(0.6)).unwrap_or(theme::border_strong())
-            } else {
-                theme::border()
-            }
-        } else {
-            gpui_kit::transparent_black()
-        };
         div()
             .id(("pane", self.index))
             .group(format!("pane-{}", self.index))
@@ -696,8 +670,6 @@ impl Render for ChatPane {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(theme::bg_pane())
-            .when(self.multi, |d| d.rounded(px(theme::RADIUS_CARD)).border_1().border_color(ring))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Focus)))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 // Enter allows the pending approval when the composer is empty.
@@ -750,7 +722,9 @@ impl Render for ChatPane {
                     cx.propagate();
                 }
             }))
-            .child(self.render_header(cx))
+            .when(self.multi, |d| {
+                d.child(div().h_flex().items_center().h(px(40.)).px_3().flex_none().child(self.header(cx)))
+            })
             .child(if has_session {
                 div()
                     .flex_1()

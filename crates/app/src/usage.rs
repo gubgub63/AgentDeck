@@ -197,6 +197,30 @@ fn ring(percent: Option<f32>, color: Hsla, size: f32, stroke: f32) -> impl IntoE
     .inset_0()
 }
 
+/// Small usage ring of one agent (its tightest window) with its percentage, for the composer.
+pub fn mini_gauge(model: &UsageModel, kind: AgentKind, id: usize) -> impl IntoElement {
+    let u = model.get(kind);
+    let top = tightest(u);
+    let (percent, color) = match top {
+        Some(w) => (Some(w.used_percent), severity_color(effective(w))),
+        None => (None, theme::text_faint()),
+    };
+    let tip = match top {
+        Some(w) => format!("{} · {} {}% used", theme::agent_name(kind), w.label, w.used_percent.round() as i32),
+        None => format!("{} · limits unavailable", theme::agent_name(kind)),
+    };
+    div()
+        .id(("gauge", id))
+        .h_flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(theme::TEXT_TINY))
+        .text_color(theme::text_faint())
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(div().relative().flex_none().size(px(14.)).child(ring(percent, color, 14., 1.75)))
+        .when_some(top, |d, w| d.child(format!("{}%", w.used_percent.round() as i32)))
+}
+
 // ---- sidebar footer ---------------------------------------------------------------------
 
 /// Pinned footer: one ring chip per agent. Click opens the details card.
@@ -208,9 +232,7 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .gap_1()
         .h(px(44.))
         .px_2()
-        .flex_none()
-        .border_t_1()
-        .border_color(theme::border());
+        .flex_none();
     for (i, kind) in KINDS.into_iter().enumerate() {
         let u = model.get(kind);
         let top = tightest(u);

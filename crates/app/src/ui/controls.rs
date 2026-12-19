@@ -42,12 +42,7 @@ where
     let mut row = div()
         .h_flex()
         .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(theme::RADIUS_CONTROL))
-        .bg(theme::white(0.05))
-        .border_1()
-        .border_color(theme::border());
+        .gap(px(2.));
     for (ix, seg) in segments.into_iter().enumerate() {
         let handler = on_click.clone();
         let active = seg.active;
@@ -55,13 +50,13 @@ where
             div()
                 .id(seg.id)
                 .size(px(26.))
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .h_flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .text_color(if active { theme::text() } else { theme::text_muted() })
-                .when(active, |d| d.bg(theme::bg_raised_hover()))
+                .when(active, |d| d.bg(theme::bg_selected()))
                 .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover()).text_color(theme::text())))
                 .tooltip(tip(seg.tooltip))
                 .on_click(move |_, window, cx| handler(ix, window, cx))
