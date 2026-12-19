@@ -1,6 +1,7 @@
 //! Left sidebar: quiet action rows, projects with their conversations, usage footer.
 
 use agentdeck_core::AgentKind;
+use agentdeck_store::ConversationSummary;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
@@ -18,7 +19,11 @@ use crate::workspace::{DragSidebar, Workspace};
 /// Conversations shown per project until "Show more" is clicked.
 const COLLAPSED_LIMIT: usize = 5;
 const ROW_H: f32 = 30.0;
+const CHAT_ROW_H: f32 = 28.0;
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
+/// Nested chats start under the project name (chevron + gap).
+const CHAT_INDENT: f32 = 26.0;
+const ACTION_SLOT_W: f32 = 44.0;
 
 /// Icon + label row of the top actions (New chat, Search).
 fn action_row(name: &str) -> Div {
@@ -117,21 +122,21 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .h_flex()
                 .gap_0p5()
-                .opacity(0.6)
+                .opacity(0.55)
                 .group_hover("projects-header", |s| s.opacity(1.))
                 .child(
                     ui::icon_button("refresh", "refresh-cw", "Refresh conversations")
-                        .size(px(24.))
+                        .size(px(22.))
                         .on_click(cx.listener(|this, _, _, cx| this.reload_all(cx))),
                 )
                 .child(
                     ui::icon_button("add-project", "folder-plus", "Add project folder")
-                        .size(px(24.))
+                        .size(px(22.))
                         .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx))),
                 ),
         );
 
-    let mut list = div().v_flex().gap_px().px_2().pb_3();
+    let mut list = div().v_flex().gap(px(2.)).px_2().pb_3();
     if ws.projects.is_empty() {
         list = list.child(
             div()
@@ -165,65 +170,101 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         shown += 1;
 
         let selected = ws.selected == Some(pi);
+        let show_actions = ws.hovered_project == Some(pi) || ws.sidebar_menu_project == Some(pi);
         let open = if query.is_empty() { entry.expanded } else { true };
-        let group = format!("project-row-{pi}");
+        let count = entry.conversations.len();
 
         let row = div()
             .id(("project", pi))
-            .group(group.clone())
+            .relative()
             .h_flex()
             .items_center()
-            .gap_1()
+            .gap_1p5()
             .h(px(ROW_H))
-            .pl_3()
-            .pr_1()
+            .pl_2()
+            .pr_2()
             .rounded(px(theme::RADIUS_CONTROL))
             .cursor_pointer()
             .hover(|d| d.bg(theme::bg_hover()))
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                if *hovered {
+                    this.set_hovered_project(Some(pi), cx);
+                } else if this.hovered_project == Some(pi) {
+                    this.set_hovered_project(None, cx);
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pi, cx)))
-            .child(icon(if open { "chevron-down" } else { "chevron-right" }).size_3().text_color(theme::text_faint()))
+            .child(
+                icon(if open { "chevron-down" } else { "chevron-right" })
+                    .size_3()
+                    .text_color(theme::text_faint())
+                    .flex_none(),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(show_actions, |d| d.pr(px(ACTION_SLOT_W)))
+                    .text_size(px(theme::TEXT_UI))
                     .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if selected { theme::text() } else { theme::text_muted() })
                     .child(entry.project.name.clone()),
             )
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_TINY))
-                    .text_color(theme::text_faint())
-                    .child(format!("{}", entry.conversations.len())),
-            )
-            .child(
-                // "+" (new conversation) and "…": hover only, always shown on the selected project.
-                div()
-                    .flex_none()
-                    .h_flex()
-                    .items_center()
-                    .gap_0p5()
-                    .when(!selected, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
-                    // Keep clicks on the buttons from toggling the row.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(slot(new_chat_menu(pi, cx)))
-                    .child(slot(project_menu(pi, cx))),
-            );
-        list = list.child(row);
+            .when(count > 0 && !show_actions, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO)
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child(format!("{count}")),
+                )
+            })
+            .when(show_actions, |d| {
+                d.child(
+                    // Overlay the trailing edge so idle rows keep the count flush right,
+                    // including empty projects that have no count at all.
+                    div()
+                        .absolute()
+                        .right(px(4.))
+                        .top_0()
+                        .bottom_0()
+                        .h_flex()
+                        .items_center()
+                        .gap_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select(pi, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(quiet_action(new_chat_menu(pi, cx)))
+                        .child(quiet_action(project_menu(pi, cx))),
+                )
+            });
+
+        let mut block = div().v_flex().gap_px().child(row);
 
         if open {
             let limit = if entry.show_all || !query.is_empty() { usize::MAX } else { COLLAPSED_LIMIT };
-            if entry.conversations.is_empty() {
-                list = list.child(
+            if matching.is_empty() {
+                block = block.child(
                     div()
-                        .pl(px(32.))
-                        .h(px(ROW_H))
+                        .pl(px(CHAT_INDENT + 20.))
+                        .h(px(CHAT_ROW_H))
                         .h_flex()
                         .items_center()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
-                        .child(if entry.loading { "Loading…" } else { "No conversation yet" }),
+                        .child(if entry.loading {
+                            "Loading…"
+                        } else if entry.conversations.is_empty() {
+                            "No chats yet"
+                        } else {
+                            "No matching chats"
+                        }),
                 );
             }
             for (ci, conv) in matching.iter().take(limit).enumerate() {
@@ -232,73 +273,20 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 let awaiting = waiting.contains(&conv.id);
                 let failed = errored.contains(&conv.id);
                 let pane_badge = pane_of.iter().find(|(id, _)| id == &conv.id).map(|(_, n)| *n);
-                let c = (*conv).clone();
-                list = list.child(
-                    div()
-                        .id(("conv", pi * 10_000 + ci))
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(ROW_H))
-                        .pl_3()
-                        .pr_2()
-                        .rounded(px(theme::RADIUS_CONTROL))
-                        .cursor_pointer()
-                        .when(current, |d| d.bg(theme::bg_selected()))
-                        .hover(|d| d.bg(if current { theme::bg_selected() } else { theme::bg_hover() }))
-                        .tooltip(ui::tip(theme::agent_name(conv.agent)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_conversation(pi, c.clone(), window, cx)
-                        }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(12.))
-                                .h_flex()
-                                .items_center()
-                                .justify_center()
-                                .child(if awaiting {
-                                    ui::dot(theme::amber(), 6.).into_any_element()
-                                } else if busy {
-                                    div()
-                                        .size(px(10.))
-                                        .child(Spinner::new().xsmall().color(theme::amber()))
-                                        .into_any_element()
-                                } else if failed {
-                                    ui::dot(theme::red(), 6.).into_any_element()
-                                } else {
-                                    ui::dot(theme::agent_color(conv.agent).opacity(if current { 1. } else { 0.55 }), 6.)
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(if current { theme::text() } else { theme::text_muted() })
-                                .child(conv.title.clone()),
-                        )
-                        .when(awaiting, |d| {
-                            d.child(ui::badge("!", theme::amber()))
-                        })
-                        .when(ws.layout.count() > 1, |d| {
-                            d.children(pane_badge.map(|n| {
-                                div()
-                                    .font_family(theme::MONO)
-                                    .text_size(px(theme::TEXT_TINY))
-                                    .text_color(theme::text_faint())
-                                    .child(n.to_string())
-                            }))
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(theme::text_faint())
-                                .child(relative_time(conv.updated_at_ms)),
-                        ),
-                );
+                block = block.child(conversation_row(
+                    pi,
+                    ci,
+                    conv,
+                    ChatRowState {
+                        current,
+                        busy,
+                        awaiting,
+                        failed,
+                        pane_badge,
+                        show_pane_badge: ws.layout.count() > 1,
+                    },
+                    cx,
+                ));
             }
             if matching.len() > COLLAPSED_LIMIT && query.is_empty() {
                 let label = if entry.show_all {
@@ -306,22 +294,24 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 } else {
                     format!("Show {} more", matching.len() - COLLAPSED_LIMIT)
                 };
-                list = list.child(
+                block = block.child(
                     div()
                         .id(("more", pi))
-                        .h(px(ROW_H))
+                        .h(px(CHAT_ROW_H))
                         .h_flex()
                         .items_center()
-                        .pl(px(32.))
+                        .pl(px(CHAT_INDENT + 20.))
+                        .rounded(px(theme::RADIUS_CONTROL))
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
                         .cursor_pointer()
-                        .hover(|d| d.text_color(theme::text()))
+                        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_show_all(pi, cx)))
                         .child(label),
                 );
             }
         }
+        list = list.child(block);
     }
     if shown == 0 && !ws.projects.is_empty() {
         list = list.child(
@@ -373,6 +363,95 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         )
 }
 
+struct ChatRowState {
+    current: bool,
+    busy: bool,
+    awaiting: bool,
+    failed: bool,
+    pane_badge: Option<usize>,
+    show_pane_badge: bool,
+}
+
+/// Nested conversation under a project. The status/agent dot is left unchanged
+/// so the follow-up pass can restyle it without fighting this layout.
+fn conversation_row(
+    pi: usize,
+    ci: usize,
+    conv: &ConversationSummary,
+    state: ChatRowState,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let c = conv.clone();
+    let current = state.current;
+    div()
+        .id(("conv", pi * 10_000 + ci))
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .h(px(CHAT_ROW_H))
+        .pl(px(CHAT_INDENT))
+        .pr_2()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .cursor_pointer()
+        .when(current, |d| d.bg(theme::bg_selected()))
+        .hover(|d| d.bg(if current { theme::bg_selected() } else { theme::bg_hover() }))
+        .tooltip(ui::tip(theme::agent_name(conv.agent)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_conversation(pi, c.clone(), window, cx)
+        }))
+        .child(
+            div()
+                .flex_none()
+                .size(px(12.))
+                .h_flex()
+                .items_center()
+                .justify_center()
+                .child(if state.awaiting {
+                    ui::dot(theme::amber(), 6.).into_any_element()
+                } else if state.busy {
+                    div()
+                        .size(px(10.))
+                        .child(Spinner::new().xsmall().color(theme::amber()))
+                        .into_any_element()
+                } else if state.failed {
+                    ui::dot(theme::red(), 6.).into_any_element()
+                } else {
+                    ui::dot(theme::agent_color(conv.agent).opacity(if current { 1. } else { 0.55 }), 6.)
+                        .into_any_element()
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::TEXT_SMALL))
+                .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                .text_color(if current { theme::text() } else { theme::text_muted() })
+                .child(conv.title.clone()),
+        )
+        .when(state.awaiting, |d| {
+            d.child(ui::badge("!", theme::amber()))
+        })
+        .when(state.show_pane_badge, |d| {
+            d.children(state.pane_badge.map(|n| {
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child(n.to_string())
+            }))
+        })
+        .child(
+            div()
+                .flex_none()
+                .font_family(theme::MONO)
+                .text_size(px(theme::TEXT_TINY))
+                .text_color(theme::text_faint())
+                .child(relative_time(conv.updated_at_ms)),
+        )
+}
+
 /// "New chat" row with an agent choice, targeting the focused pane and the selected project.
 fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let this = cx.entity().downgrade();
@@ -397,9 +476,9 @@ fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         })
 }
 
-/// 24px slot that centers a row action vertically and horizontally.
-fn slot(child: impl IntoElement) -> Div {
-    div().flex_none().size(px(24.)).h_flex().items_center().justify_center().child(child)
+/// 20px hit target that keeps the row actions visually quiet.
+fn quiet_action(child: impl IntoElement) -> Div {
+    div().flex_none().size(px(20.)).h_flex().items_center().justify_center().child(child)
 }
 
 /// Per-project "+" : new conversation, Claude or Codex.
@@ -408,18 +487,33 @@ fn new_chat_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     Button::new(("project-new", pi))
         .ghost()
         .xsmall()
-        .icon(icon("plus"))
+        .compact()
+        .rounded(px(theme::RADIUS_SM))
+        .text_color(theme::text_muted())
+        .icon(icon("plus").size_3())
         .tooltip("New conversation")
-        .dropdown_menu(move |menu, _, _| {
-            let mk = |kind: AgentKind| {
-                let this = this.clone();
-                PopupMenuItem::new(format!("New {} chat", theme::agent_name(kind))).on_click(
-                    move |_, window, cx| {
-                        this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
-                    },
-                )
-            };
-            menu.item(mk(AgentKind::Claude)).item(mk(AgentKind::Codex))
+        .dropdown_menu({
+            let this = this.clone();
+            move |menu, _, _| {
+                let mk = |kind: AgentKind| {
+                    let this = this.clone();
+                    PopupMenuItem::new(format!("New {} chat", theme::agent_name(kind))).on_click(
+                        move |_, window, cx| {
+                            this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
+                        },
+                    )
+                };
+                menu.item(mk(AgentKind::Claude)).item(mk(AgentKind::Codex))
+            }
+        })
+        .on_open_change({
+            let this = this.clone();
+            move |open, _, cx| {
+                this.update(cx, |ws, cx| {
+                    ws.set_sidebar_menu_project((*open).then_some(pi), cx);
+                })
+                .ok();
+            }
         })
 }
 
@@ -429,15 +523,27 @@ fn project_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     Button::new(("project-menu", pi))
         .ghost()
         .xsmall()
-        .icon(icon("ellipsis"))
+        .compact()
+        .rounded(px(theme::RADIUS_SM))
+        .text_color(theme::text_muted())
+        .icon(icon("ellipsis").size_3())
         .tooltip("More")
-        .dropdown_menu(move |menu, _, _| {
-            let remove = {
+        .dropdown_menu({
+            let this = this.clone();
+            move |menu, _, _| {
                 let this = this.clone();
-                PopupMenuItem::new("Remove from list").on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new("Remove from list").on_click(move |_, _, cx| {
                     this.update(cx, |ws, cx| ws.remove_project(pi, cx)).ok();
+                }))
+            }
+        })
+        .on_open_change({
+            let this = this.clone();
+            move |open, _, cx| {
+                this.update(cx, |ws, cx| {
+                    ws.set_sidebar_menu_project((*open).then_some(pi), cx);
                 })
-            };
-            menu.item(remove)
+                .ok();
+            }
         })
 }

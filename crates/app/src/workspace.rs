@@ -75,6 +75,10 @@ pub struct Workspace {
     pub focused: usize,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
+    /// Project row under the pointer; used to reveal the quiet `+` / `…` actions.
+    pub hovered_project: Option<usize>,
+    /// Project whose `+` or `…` menu is open, so the actions stay visible.
+    pub sidebar_menu_project: Option<usize>,
     /// Sidebar filter field (projects and conversation titles).
     pub search: Entity<InputState>,
     /// Subscription limits of both agents (sidebar footer).
@@ -146,6 +150,8 @@ impl Workspace {
             focused: 0,
             sidebar_visible: true,
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
+            hovered_project: None,
+            sidebar_menu_project: None,
             search,
             usage,
             usage_open: false,
@@ -305,6 +311,16 @@ impl Workspace {
             Some(s) if s > ix => Some(s - 1),
             other => other,
         };
+        self.hovered_project = match self.hovered_project {
+            Some(h) if h == ix => None,
+            Some(h) if h > ix => Some(h - 1),
+            other => other,
+        };
+        self.sidebar_menu_project = match self.sidebar_menu_project {
+            Some(h) if h == ix => None,
+            Some(h) if h > ix => Some(h - 1),
+            other => other,
+        };
         self.sync_suggestions(cx);
         cx.notify();
     }
@@ -327,6 +343,20 @@ impl Workspace {
             e.show_all = !e.show_all;
         }
         cx.notify();
+    }
+
+    pub fn set_hovered_project(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        if self.hovered_project != ix {
+            self.hovered_project = ix;
+            cx.notify();
+        }
+    }
+
+    pub fn set_sidebar_menu_project(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        if self.sidebar_menu_project != ix {
+            self.sidebar_menu_project = ix;
+            cx.notify();
+        }
     }
 
     fn sync_suggestions(&mut self, cx: &mut Context<Self>) {
