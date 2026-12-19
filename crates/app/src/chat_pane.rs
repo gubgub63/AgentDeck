@@ -18,9 +18,11 @@ use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::completion::{self, Popup, Token};
+use crate::messages::TranscriptView;
 use crate::session::{ApprovalState, Item, Status, Transcript};
 use crate::usage::UsageModel;
 use crate::ui::{self, icon};
+use crate::working::WorkingIndicator;
 use crate::{session, theme};
 
 const FOLLOW_UP: &str = "Send a follow-up";
@@ -35,6 +37,10 @@ pub enum PaneEvent {
     Activity(String),
     /// Fresh subscription limits reported by this session.
     Usage(UsageSnapshot),
+    /// User clicked a changed file in the transcript card.
+    OpenChanges(String),
+    /// Git-relevant events: tool results, turn completed, Codex diffs.
+    GitDirty,
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -58,11 +64,18 @@ pub struct ChatPane {
     /// When the conversation last produced output (drives "20 min ago" under the last reply).
     pub(crate) last_activity_ms: Option<i64>,
     pub(crate) transcript: Transcript,
+    /// Generation of the conversation shown here; markdown cache keys include it.
+    pub(crate) conv_gen: u64,
+    pub(crate) transcript_view: Entity<TranscriptView>,
+    pub(crate) working: Entity<WorkingIndicator>,
     commands: Option<UnboundedSender<Command>>,
     pub(crate) input: Entity<TextareaState>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<usize>,
     pump: Option<Task<()>>,
+    /// Coalesced `TextDelta` bytes waiting for the ~16 ms flush.
+    pending_delta: String,
+    coalesce: Option<Task<()>>,
     /// Latest slash commands / skills / agents / MCP of the session (`None` until received).
     completions: Option<Vec<CompletionItem>>,
     /// Highlighted row of the autocomplete popup.
@@ -77,10 +90,13 @@ impl ChatPane {
     pub fn new(index: usize, usage: Entity<UsageModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(1, 10)
                 .submit_on_enter(true)
                 .placeholder("Message…")
         });
+        let working = cx.new(|_| WorkingIndicator::new());
+        let pane = cx.entity().downgrade();
+        let transcript_view = cx.new(|cx| TranscriptView::new(pane, cx));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => {
                 // Enter allows a pending approval when the composer is empty.
@@ -111,11 +127,16 @@ impl ChatPane {
             conv_id: None,
             last_activity_ms: None,
             transcript: Transcript::default(),
+            conv_gen: 0,
+            transcript_view,
+            working,
             commands: None,
             input,
             scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
             pump: None,
+            pending_delta: String::new(),
+            coalesce: None,
             completions: None,
             menu_sel: 0,
             menu_dismissed: None,
@@ -165,8 +186,13 @@ impl ChatPane {
     ) {
         self.shutdown();
         self.transcript = Transcript::default();
+        self.conv_gen = self.conv_gen.wrapping_add(1);
+        self.pending_delta.clear();
+        self.coalesce = None;
         self.sync_timer(cx);
         self.expanded.clear();
+        let conv_gen = self.conv_gen;
+        self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
         self.kind = Some(kind);
         self.project = Some(project.clone());
         self.conv_id = conversation.as_ref().map(|c| c.id.clone());
@@ -227,35 +253,77 @@ impl ChatPane {
         let live = std::mem::take(&mut self.transcript.items);
         self.transcript.items = history.items;
         self.transcript.items.extend(live);
-        self.scroll.scroll_to_bottom();
+        self.transcript_view.update(cx, |t, cx| {
+            t.sync_from_pane(cx);
+            t.follow_tail();
+        });
         cx.notify();
     }
 
-    fn near_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        let off = self.scroll.offset().y;
-        f32::from(max) <= 1.0 || f32::from(-off) >= f32::from(max) - 48.0
+    fn near_bottom(&self, cx: &App) -> bool {
+        self.transcript_view.read(cx).is_following()
+    }
+
+    fn schedule_delta_flush(&mut self, cx: &mut Context<Self>) {
+        if self.coalesce.is_some() {
+            return;
+        }
+        self.coalesce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            this.update(cx, |pane, cx| pane.flush_delta(cx)).ok();
+        }));
+    }
+
+    fn flush_delta(&mut self, cx: &mut Context<Self>) {
+        self.coalesce = None;
+        if self.pending_delta.is_empty() {
+            return;
+        }
+        let chunk = std::mem::take(&mut self.pending_delta);
+        let stick = self.near_bottom(cx);
+        self.transcript.apply(AgentEvent::TextDelta { text: chunk });
+        let streaming = self.transcript.streaming.clone();
+        self.transcript_view.update(cx, |t, cx| {
+            t.sync_from_pane(cx);
+            t.push_stream(&streaming, cx);
+            if stick {
+                t.follow_tail();
+            }
+        });
+        cx.notify();
     }
 
     fn on_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
         if std::env::var_os("AGENTDECK_DEBUG").is_some() {
             eprintln!("[pane {}] {event:?}", self.index);
         }
+        if let AgentEvent::TextDelta { text } = event {
+            self.pending_delta.push_str(&text);
+            self.schedule_delta_flush(cx);
+            return;
+        }
+        self.flush_delta(cx);
         match &event {
             AgentEvent::Usage(snap) => cx.emit(PaneEvent::Usage(snap.clone())),
             AgentEvent::Completions { items } => self.completions = Some(items.clone()),
+            AgentEvent::ToolResult { .. } | AgentEvent::TurnCompleted { .. } => {
+                cx.emit(PaneEvent::GitDirty);
+            }
             _ => {}
         }
         if matches!(event, AgentEvent::AssistantMessage { .. } | AgentEvent::TurnCompleted { .. }) {
             self.last_activity_ms = Some(crate::usage::now_ms());
         }
-        let stick = self.near_bottom();
+        let stick = self.near_bottom(cx);
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
         self.transcript.apply(event);
         self.sync_timer(cx);
-        if stick {
-            self.scroll.scroll_to_bottom();
-        }
+        self.transcript_view.update(cx, |t, cx| {
+            t.sync_from_pane(cx);
+            if stick {
+                t.follow_tail();
+            }
+        });
         if activity && let Some(p) = &self.project {
             cx.emit(PaneEvent::Activity(p.path.display().to_string()));
         }
@@ -283,7 +351,10 @@ impl ChatPane {
         self.send_command(Command::SendMessage(text.clone()));
         self.transcript.push_user(text);
         self.sync_timer(cx);
-        self.scroll.scroll_to_bottom();
+        self.transcript_view.update(cx, |t, cx| {
+            t.sync_from_pane(cx);
+            t.follow_tail();
+        });
         cx.notify();
     }
 
@@ -295,37 +366,26 @@ impl ChatPane {
         cx.notify();
     }
 
-    /// Start or stop the once-a-second refresh that keeps the "Working Ns" line current.
+    /// Drive the isolated WorkingIndicator; ChatPane itself is not ticked.
     fn sync_timer(&mut self, cx: &mut Context<Self>) {
         if self.transcript.status == Status::Working {
             if self.turn_started.is_none() {
                 self.turn_started = Some(Instant::now());
-                self._ticker = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_secs(1)).await;
-                        let alive = this.update(cx, |p, cx| {
-                            let on = p.is_busy();
-                            if on {
-                                cx.notify();
-                            }
-                            on
-                        });
-                        if !alive.unwrap_or(false) {
-                            break;
-                        }
-                    }
-                }));
             }
         } else if self.transcript.status != Status::WaitingApproval {
             self.turn_started = None;
             self._ticker = None;
         }
+        let status = self.transcript.status;
+        let empty = self.transcript.items.is_empty();
+        self.working.update(cx, |w, cx| w.sync(status, empty, cx));
     }
 
     pub(crate) fn approve(&mut self, request_id: String, decision: ApprovalDecision, cx: &mut Context<Self>) {
         let allowed = !matches!(decision, ApprovalDecision::Deny { .. });
         self.transcript.resolve_approval(&request_id, allowed);
         self.send_command(Command::Approve { request_id, decision });
+        self.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
         cx.notify();
     }
 
@@ -343,6 +403,9 @@ impl ChatPane {
         self.last_activity_ms = None;
         self.completions = None;
         self.transcript = Transcript::default();
+        self.conv_gen = self.conv_gen.wrapping_add(1);
+        let conv_gen = self.conv_gen;
+        self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
         self.sync_timer(cx);
         cx.notify();
     }

@@ -1,15 +1,18 @@
-//! Transcript rendering: user boxes, plain markdown answers, one-line tool steps, inline approval cards.
+//! Transcript rendering: virtualized list, cached markdown, tool steps, approval cards.
+
+use std::collections::HashMap;
 
 use agentdeck_core::ApprovalDecision;
 use gpui_kit::component::button::*;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chat_pane::ChatPane;
 use crate::session::{self, ApprovalState, Item, Status, ToolState};
+use crate::transcript::{self, Row};
 use crate::ui::{self, icon};
 use crate::theme;
 
@@ -25,7 +28,6 @@ fn markdown_style() -> TextViewStyle {
     )
 }
 
-/// Inline code: a small rounded chip.
 fn inline_code_style() -> StyleRefinement {
     StyleRefinement::default()
         .bg(theme::white(0.09))
@@ -35,7 +37,6 @@ fn inline_code_style() -> StyleRefinement {
         .text_size(px(13.))
 }
 
-/// Past and present verb of a tool step, by its icon family.
 fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
     Some(match (icon, running) {
         ("terminal", false) => "Ran",
@@ -52,7 +53,6 @@ fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
     })
 }
 
-/// File steps show the file name, the full path stays in the tooltip.
 fn tool_target(icon: &str, summary: &str) -> String {
     if matches!(icon, "file-pen" | "file-text") && !summary.contains(' ') {
         summary.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(summary).to_string()
@@ -61,8 +61,7 @@ fn tool_target(icon: &str, summary: &str) -> String {
     }
 }
 
-/// Icon + verb of a tool by its name.
-fn tool_icon(name: &str) -> &'static str {
+pub(crate) fn tool_icon(name: &str) -> &'static str {
     let n = name.to_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| n.contains(k));
     if has(&["bash", "shell", "command", "exec", "terminal"]) {
@@ -80,7 +79,6 @@ fn tool_icon(name: &str) -> &'static str {
     }
 }
 
-/// "+12 −3" in diff colors.
 fn delta_label(adds: u32, dels: u32) -> Div {
     div()
         .h_flex()
@@ -90,81 +88,262 @@ fn delta_label(adds: u32, dels: u32) -> Div {
         .child(div().text_color(theme::diff_del()).child(format!("\u{2212}{dels}")))
 }
 
-impl ChatPane {
-    pub(crate) fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div().v_flex().gap_5().w_full().max_w(px(theme::CONTENT_MAX_W)).px_6().pt_3().pb_8();
-        let items = &self.transcript.items;
-        let mut ix = 0;
-        while ix < items.len() {
-            if matches!(items[ix], Item::Tool { .. }) {
-                // Group consecutive tool calls of one turn.
-                let start = ix;
-                while ix < items.len() && matches!(items[ix], Item::Tool { .. }) {
-                    ix += 1;
-                }
-                let mut group = div().v_flex().gap_0p5();
-                for (k, tool) in items.iter().enumerate().take(ix).skip(start) {
-                    group = group.child(self.render_tool(k, tool, cx));
-                }
-                col = col.child(group);
+/// Virtualized transcript. Owns the list state and the markdown cache so ChatPane
+/// ticks (composer, hover) do not rebuild historical messages.
+pub struct TranscriptView {
+    pane: WeakEntity<ChatPane>,
+    list: ListState,
+    conv_gen: u64,
+    rows: Vec<Row>,
+    markdown: HashMap<(u64, usize), Entity<TextViewState>>,
+    stream: Option<Entity<TextViewState>>,
+    stream_text: String,
+}
+
+impl TranscriptView {
+    pub fn new(pane: WeakEntity<ChatPane>, _cx: &mut Context<Self>) -> Self {
+        let list = ListState::new(0, ListAlignment::Bottom, px(400.)).measure_all();
+        list.set_follow_mode(FollowMode::Tail);
+        Self {
+            pane,
+            list,
+            conv_gen: 0,
+            rows: Vec::new(),
+            markdown: HashMap::new(),
+            stream: None,
+            stream_text: String::new(),
+        }
+    }
+
+    pub fn reset_conversation(&mut self, conv_gen: u64, cx: &mut Context<Self>) {
+        self.conv_gen = conv_gen;
+        self.markdown.clear();
+        self.stream = None;
+        self.stream_text.clear();
+        self.rows.clear();
+        self.list.reset(0);
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
+    /// Rebuild row layout after the transcript changed. Markdown entities for
+    /// unchanged `(conv_gen, ix)` keys are kept.
+    pub fn sync_from_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane.upgrade() else { return };
+        let (items_len, streaming, conv_gen) = {
+            let p = pane.read(cx);
+            (p.transcript.items.len(), !p.transcript.streaming.is_empty(), p.conv_gen)
+        };
+        if conv_gen != self.conv_gen {
+            self.reset_conversation(conv_gen, cx);
+        }
+        let rows = {
+            let p = pane.read(cx);
+            transcript::layout_rows(&p.transcript.items, streaming)
+        };
+        let old = self.rows.len();
+        let new = rows.len();
+        self.rows = rows;
+        if old != new {
+            self.list.reset(new);
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else if new > 0 {
+            self.list.splice(new.saturating_sub(1)..new, 1);
+        }
+        self.sync_stream(cx);
+        let _ = items_len;
+        cx.notify();
+    }
+
+    /// Append newly streamed bytes without reparsing historical messages.
+    pub fn push_stream(&mut self, full: &str, cx: &mut Context<Self>) {
+        if full == self.stream_text {
+            return;
+        }
+        if let Some(state) = &self.stream {
+            if full.starts_with(&self.stream_text) {
+                let delta = full[self.stream_text.len()..].to_string();
+                state.update(cx, |s, cx| s.push_str(&delta, cx));
             } else {
-                let final_reply = matches!(items[ix], Item::Assistant(_))
-                    && match items.get(ix + 1) {
-                        None => {
-                            self.transcript.streaming.is_empty()
-                                && !matches!(self.transcript.status, Status::Working | Status::WaitingApproval)
-                        }
-                        Some(next) => matches!(next, Item::User(_)),
+                state.update(cx, |s, cx| s.set_text(full, cx));
+            }
+        } else if !full.is_empty() {
+            let text = full.to_string();
+            self.stream = Some(cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true)));
+        }
+        self.stream_text = full.to_string();
+        if full.is_empty() {
+            self.stream = None;
+        }
+        cx.notify();
+    }
+
+    fn sync_stream(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .pane
+            .upgrade()
+            .map(|p| p.read(cx).transcript.streaming.clone())
+            .unwrap_or_default();
+        self.push_stream(&text, cx);
+    }
+
+    fn markdown_entity(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) -> Entity<TextViewState> {
+        let key = (self.conv_gen, ix);
+        if let Some(existing) = self.markdown.get(&key) {
+            return existing.clone();
+        }
+        let owned = text.to_string();
+        let entity = cx.new(|cx| TextViewState::markdown(&owned, cx).selectable(true));
+        self.markdown.insert(key, entity.clone());
+        entity
+    }
+
+    pub fn follow_tail(&self) {
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.list.scroll_to_end();
+    }
+
+    pub fn is_following(&self) -> bool {
+        self.list.is_scrolled_to_end().unwrap_or(true)
+    }
+}
+
+impl Render for TranscriptView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = self.pane.clone();
+        let rows = self.rows.clone();
+        let view = cx.entity().clone();
+        div()
+            .id("transcript")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                list(self.list.clone(), move |ix, _window, cx| {
+                    view.update(cx, |this, cx| this.render_row(ix, &rows, &pane, cx))
+                })
+                .flex_1()
+                .size_full(),
+            )
+    }
+}
+
+impl TranscriptView {
+    fn render_row(
+        &mut self,
+        ix: usize,
+        rows: &[Row],
+        pane: &WeakEntity<ChatPane>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(row) = rows.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let Some(pane_ent) = pane.upgrade() else {
+            return div().into_any_element();
+        };
+        let inner = match row {
+            Row::Streaming => self.render_stream(cx),
+            Row::Tools { start, end } => {
+                pane_ent.update(cx, |p, cx| p.render_tool_group(start, end, cx))
+            }
+            Row::Item { ix: item_ix } => {
+                let (is_reply, text) = {
+                    let p = pane_ent.read(cx);
+                    let reply = transcript::is_final_reply(
+                        &p.transcript.items,
+                        item_ix,
+                        !p.transcript.streaming.is_empty(),
+                        p.transcript.status,
+                    );
+                    let text = match p.transcript.items.get(item_ix) {
+                        Some(Item::Assistant(t)) => Some(t.clone()),
+                        _ => None,
                     };
-                if final_reply {
-                    col = col.child(self.render_reply(ix));
+                    (reply, text)
+                };
+                if let Some(text) = text {
+                    let state = self.markdown_entity(item_ix, &text, cx);
+                    if is_reply {
+                        pane_ent.update(cx, |p, cx| p.render_reply_cached(item_ix, state, cx))
+                    } else {
+                        markdown_block(state)
+                    }
                 } else {
-                    col = col.child(self.render_item(ix, &items[ix], cx));
+                    pane_ent.update(cx, |p, cx| p.render_item_plain(item_ix, cx))
                 }
-                ix += 1;
+            }
+        };
+        div()
+            .w_full()
+            .h_flex()
+            .justify_center()
+            .child(div().w_full().max_w(px(theme::CONTENT_MAX_W)).px_6().py_2().child(inner))
+            .into_any_element()
+    }
+
+    fn render_stream(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(state) = &self.stream {
+            markdown_block(state.clone())
+        } else {
+            let text = self.stream_text.clone();
+            if text.is_empty() {
+                div().into_any_element()
+            } else {
+                let state = cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true));
+                self.stream = Some(state.clone());
+                markdown_block(state)
             }
         }
-        if !self.transcript.streaming.is_empty() {
-            col = col.child(self.markdown(("stream", self.index), self.transcript.streaming.clone()));
-        }
-        if matches!(self.transcript.status, Status::Working)
-            || (self.transcript.status == Status::Starting && items.is_empty())
-        {
-            let text = match (self.transcript.status, self.turn_started) {
-                (Status::Working, Some(t)) if t.elapsed().as_secs() > 0 => {
-                    format!("Working {}s", t.elapsed().as_secs())
-                }
-                (Status::Starting, _) => "Starting".to_string(),
-                _ => "Working".to_string(),
-            };
-            col = col.child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_size(px(theme::TEXT_UI))
-                    .text_color(theme::text_faint())
-                    .child(div().size(px(12.)).child(Spinner::new().xsmall().color(theme::text_faint())))
-                    .child(text),
-            );
-        }
+    }
+}
+
+fn markdown_block(state: Entity<TextViewState>) -> AnyElement {
+    div()
+        .w_full()
+        .text_size(px(theme::TEXT_CHAT))
+        .line_height(relative(theme::LINE_CHAT))
+        .text_color(theme::text())
+        .child(
+            TextView::new(&state)
+                .style(markdown_style())
+                .inline_code_style(inline_code_style())
+                .selectable(true),
+        )
+        .into_any_element()
+}
+
+impl ChatPane {
+    pub(crate) fn render_messages(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id(("messages", self.index))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(div().w_full().h_flex().justify_center().child(col))
+            .v_flex()
+            .child(self.transcript_view.clone())
+            .child(div().w_full().h_flex().justify_center().child(self.working.clone()))
     }
 
-    /// Final answer of a turn: the text, a row of muted actions (copy, age), and a card listing
-    /// the files the turn edited.
-    fn render_reply(&self, ix: usize) -> AnyElement {
+    pub(crate) fn render_tool_group(&self, start: usize, end: usize, cx: &mut Context<Self>) -> AnyElement {
+        let mut group = div().v_flex().gap_0p5();
+        for k in start..end {
+            if let Some(tool) = self.transcript.items.get(k) {
+                group = group.child(self.render_tool(k, tool, cx));
+            }
+        }
+        group.into_any_element()
+    }
+
+    pub(crate) fn render_reply_cached(
+        &self,
+        ix: usize,
+        state: Entity<TextViewState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let items = &self.transcript.items;
         let Item::Assistant(text) = &items[ix] else { return div().into_any_element() };
         let is_last = ix + 1 == items.len();
 
-        // Files edited since the last user message, with their line deltas.
         let turn_start = items[..ix].iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |p| p + 1);
         let mut files: Vec<(String, Option<(u32, u32)>)> = Vec::new();
         for item in &items[turn_start..ix] {
@@ -229,12 +408,18 @@ impl ChatPane {
                 );
             for (path, delta) in &files {
                 let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path).to_string();
+                let path_open = path.clone();
                 card = card.child(
                     div()
+                        .id(("changed-file", self.index * 100_000 + ix + name.len()))
                         .h_flex()
                         .items_center()
                         .justify_between()
                         .gap_3()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_changed_file(path_open.clone(), cx);
+                        }))
                         .child(
                             div()
                                 .h_flex()
@@ -254,27 +439,16 @@ impl ChatPane {
         div()
             .v_flex()
             .gap_1p5()
-            .child(self.markdown(("md", self.index * 100_000 + ix), text.clone()))
+            .child(markdown_block(state))
             .child(actions)
             .children(card.map(|c| div().pt_2().child(c)))
             .into_any_element()
     }
 
-    fn markdown(&self, id: (&'static str, usize), text: String) -> impl IntoElement {
-        div()
-            .w_full()
-            .text_size(px(theme::TEXT_CHAT))
-            .line_height(relative(theme::LINE_CHAT))
-            .text_color(theme::text())
-            .child(
-                TextView::markdown(id, text)
-                    .style(markdown_style())
-                    .inline_code_style(inline_code_style())
-                    .selectable(true),
-            )
-    }
-
-    fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_item_plain(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.transcript.items.get(ix) else {
+            return div().into_any_element();
+        };
         match item {
             Item::User(text) => div()
                 .w_full()
@@ -288,9 +462,7 @@ impl ChatPane {
                 .line_height(relative(1.5))
                 .child(SharedString::from(text.clone()))
                 .into_any_element(),
-            Item::Assistant(text) => {
-                self.markdown(("md", self.index * 100_000 + ix), text.clone()).into_any_element()
-            }
+            Item::Assistant(_) => div().into_any_element(),
             Item::Tool { .. } => self.render_tool(ix, item, cx).into_any_element(),
             Item::Approval { request_id, tool, description, state } => {
                 self.render_approval(ix, request_id, tool, description, *state, cx)
@@ -311,7 +483,6 @@ impl ChatPane {
         }
     }
 
-    /// One muted line per tool step ("Read main.rs", "Ran cargo test"); click to see the output.
     fn render_tool(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
         let Item::Tool { name, summary, state, output, .. } = item else { return div().into_any_element() };
         let open = self.expanded.contains(&ix);
@@ -353,6 +524,7 @@ impl ChatPane {
                                 if !this.expanded.remove(&ix) {
                                     this.expanded.insert(ix);
                                 }
+                                this.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
                                 cx.notify();
                             },
                         ))
@@ -388,7 +560,6 @@ impl ChatPane {
             )
             .when(open, |d| {
                 let out = output.clone().unwrap_or_default();
-                let shown: String = out.chars().take(4000).collect();
                 d.child(
                     div()
                         .id(("tool-out", self.index * 100_000 + ix))
@@ -405,13 +576,12 @@ impl ChatPane {
                         .text_size(px(theme::TEXT_SMALL))
                         .line_height(relative(1.45))
                         .text_color(theme::text_muted())
-                        .child(shown),
+                        .child(out),
                 )
             })
             .into_any_element()
     }
 
-    /// Approval as a small inline card (a quiet one-liner once answered).
     fn render_approval(
         &self,
         ix: usize,
@@ -515,4 +685,16 @@ impl ChatPane {
             )
             .into_any_element()
     }
+}
+
+impl ChatPane {
+    pub(crate) fn open_changed_file(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.emit(crate::chat_pane::PaneEvent::OpenChanges(path));
+    }
+}
+
+// Silence unused import until Unit 3 wires Status in this file.
+#[allow(dead_code)]
+fn _status_keep(s: Status) -> Status {
+    s
 }

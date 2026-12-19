@@ -80,6 +80,7 @@ impl Workspace {
                 }
                 PaneEvent::Activity(path) => this.reload_path(PathBuf::from(path), cx),
                 PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
+                PaneEvent::OpenChanges(_) | PaneEvent::GitDirty => {}
             }));
             panes.push(pane);
         }
@@ -154,10 +155,13 @@ impl Workspace {
                     for path in found.into_iter().take(AUTO_ADD_ON_FIRST_RUN) {
                         this.add_project_path(&path, cx);
                     }
+                    this.reload_all(cx);
                 })
                 .ok();
             })
             .detach();
+        } else {
+            self.reload_all(cx);
         }
     }
 
@@ -173,12 +177,34 @@ impl Workspace {
             loading: true,
             conversations: Vec::new(),
         });
-        self.reload_path(path, cx);
         let i = self.projects.len() - 1;
+        let _ = path;
         if self.selected.is_none() {
             self.select(i, cx);
         }
         i
+    }
+
+    fn reload_batch(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let scan = cx.background_spawn(async move { data::conversations_batch(&paths) });
+        cx.spawn(async move |this, cx| {
+            let map = scan.await;
+            this.update(cx, |this, cx| {
+                for e in &mut this.projects {
+                    if let Some(list) = map.get(&e.project.path) {
+                        e.conversations = list.clone();
+                        e.loading = false;
+                    }
+                }
+                this.sync_suggestions(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn add_project_path(&mut self, path: &Path, cx: &mut Context<Self>) -> usize {
@@ -191,6 +217,7 @@ impl Workspace {
             .and_then(|s| data::store_add(s, path))
             .unwrap_or_else(|| data::ephemeral_project(path));
         let i = self.push_project(project, cx);
+        self.reload_path(path.to_path_buf(), cx);
         cx.notify();
         i
     }
@@ -260,8 +287,15 @@ impl Workspace {
         let project = entry.map(|e| e.project.clone());
         for pane in &self.panes {
             pane.update(cx, |p, cx| {
-                p.suggested = project.clone();
-                cx.notify();
+                let same = match (&p.suggested, &project) {
+                    (Some(a), Some(b)) => a.path == b.path && a.id == b.id,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    p.suggested = project.clone();
+                    cx.notify();
+                }
             });
         }
     }
@@ -270,27 +304,14 @@ impl Workspace {
 
     pub fn reload_all(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self.projects.iter().map(|e| e.project.path.clone()).collect();
-        for p in paths {
-            self.reload_path(p, cx);
-        }
+        self.reload_batch(paths, cx);
     }
 
     pub fn reload_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let p = path.clone();
-        let scan = cx.background_spawn(async move { data::conversations(&p) });
-        cx.spawn(async move |this, cx| {
-            let list = scan.await;
-            this.update(cx, |this, cx| {
-                if let Some(e) = this.projects.iter_mut().find(|e| e.project.path == path) {
-                    e.conversations = list;
-                    e.loading = false;
-                }
-                this.sync_suggestions(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        // Activity on one project still uses the batch scanner so a refresh never
+        // re-walks history once per remaining project.
+        let _ = path;
+        self.reload_all(cx);
     }
 
     // ---- sessions ---------------------------------------------------------------------

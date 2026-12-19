@@ -8,6 +8,8 @@ mod messages;
 mod session;
 mod sidebar;
 mod theme;
+mod transcript;
+mod working;
 mod tiles;
 mod ui;
 mod usage;
