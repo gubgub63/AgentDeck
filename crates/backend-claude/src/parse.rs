@@ -189,13 +189,14 @@ impl Mapper {
                     let mut items = self.init_items.clone();
                     items.extend(self.mcp_items.iter().cloned());
                     out.push(AgentEvent::Completions { items });
-                } else if resp["subtype"] == "success" && id.starts_with("agentdeck-model") {
-                    if let Some(model) = body.get("model").and_then(Value::as_str) {
-                        out.push(AgentEvent::ModelChanged {
-                            model: model.to_string(),
-                            effort: body.get("effort").and_then(Value::as_str).map(str::to_string),
-                        });
-                    }
+                } else if resp["subtype"] == "success"
+                    && id.starts_with("agentdeck-model")
+                    && let Some(model) = body.get("model").and_then(Value::as_str)
+                {
+                    out.push(AgentEvent::ModelChanged {
+                        model: model.to_string(),
+                        effort: body.get("effort").and_then(Value::as_str).map(str::to_string),
+                    });
                 }
             }
             // ack of our interrupt, keep_alive, unknown: ignored.
