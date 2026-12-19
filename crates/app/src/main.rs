@@ -2,30 +2,34 @@
 
 mod chat_pane;
 mod data;
+mod logos;
+mod messages;
 mod session;
 mod sidebar;
 mod theme;
 mod tiles;
+mod ui;
 mod workspace;
 
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-use workspace::{FocusPane1, FocusPane2, FocusPane3, FocusPane4, Quit, Workspace};
+use workspace::{FocusPane1, FocusPane2, FocusPane3, FocusPane4, Quit, ToggleSidebar, Workspace};
 
 fn main() {
+    logos::init();
     // Create the runtime up front: backends need it, and a failure should be immediate.
     session::runtime();
 
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        theme::apply(cx);
 
         cx.bind_keys([
             KeyBinding::new("cmd-1", FocusPane1, None),
             KeyBinding::new("cmd-2", FocusPane2, None),
             KeyBinding::new("cmd-3", FocusPane3, None),
             KeyBinding::new("cmd-4", FocusPane4, None),
+            KeyBinding::new("cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -40,7 +44,11 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(600.))),
-            titlebar: Some(TitlebarOptions { title: Some("AgentDeck".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions {
+                title: Some("AgentDeck".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(18.), px(15.))),
+            }),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {

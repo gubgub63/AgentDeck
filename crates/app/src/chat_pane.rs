@@ -1,28 +1,28 @@
-//! One chat pane: header, scrollable transcript, approval cards, composer.
+//! One chat pane: state and behaviour, plus the pane chrome (header, empty state, composer).
+//! Transcript rendering lives in `messages.rs`.
 
 use std::collections::HashSet;
 
 use agentdeck_core::{AgentEvent, AgentKind, ApprovalDecision, Command, SessionConfig};
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
-use gpui_kit::component::button::*;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
-use gpui_kit::component::{Disableable as _, StyledExt as _};
+use gpui_kit::component::input::{Escape, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::session::{self, ApprovalState, Item, Status, ToolState, Transcript};
-use crate::theme;
+use crate::session::{ApprovalState, Item, Status, Transcript};
+use crate::ui::{self, icon};
+use crate::{session, theme};
 
 /// What a pane tells the workspace.
 pub enum PaneEvent {
     /// The user clicked inside the pane.
     Focus,
-    /// "Start a session" button of the empty pane.
+    /// "Start a session" card of the empty pane.
     Start(AgentKind),
+    /// Quick-resume link of the empty pane.
+    Resume(ConversationSummary),
     /// The conversation list of this project may have changed.
     Activity(String),
 }
@@ -32,15 +32,21 @@ impl EventEmitter<PaneEvent> for ChatPane {}
 pub struct ChatPane {
     pub index: usize,
     pub focused: bool,
-    kind: Option<AgentKind>,
-    project: Option<Project>,
+    /// More than one pane is visible (the focus ring is only drawn then).
+    pub multi: bool,
+    pub(crate) kind: Option<AgentKind>,
+    pub(crate) project: Option<Project>,
     /// Project the empty pane offers to start a session in (the sidebar selection).
     pub suggested: Option<Project>,
-    transcript: Transcript,
+    /// Most recent conversations of that project (quick-resume links).
+    pub recent: Vec<ConversationSummary>,
+    /// Conversation resumed in this pane, if any.
+    conv_id: Option<String>,
+    pub(crate) transcript: Transcript,
     commands: Option<UnboundedSender<Command>>,
-    input: Entity<TextareaState>,
-    scroll: ScrollHandle,
-    expanded: HashSet<usize>,
+    pub(crate) input: Entity<TextareaState>,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) expanded: HashSet<usize>,
     pump: Option<Task<()>>,
     _input_sub: Subscription,
 }
@@ -51,19 +57,31 @@ impl ChatPane {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("Message…  (Enter to send, Shift+Enter for a new line)")
+                .placeholder("Message…")
         });
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = ev {
-                this.send(window, cx);
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { shift: false, .. } => {
+                // Enter allows a pending approval when the composer is empty.
+                if let Some(id) = this.pending_approval()
+                    && this.input.read(cx).value().trim().is_empty()
+                {
+                    this.approve(id, ApprovalDecision::Allow, cx);
+                } else {
+                    this.send(window, cx);
+                }
             }
+            InputEvent::Change => cx.notify(),
+            _ => {}
         });
         Self {
             index,
             focused: false,
+            multi: false,
             kind: None,
             project: None,
             suggested: None,
+            recent: Vec::new(),
+            conv_id: None,
             transcript: Transcript::default(),
             commands: None,
             input,
@@ -76,6 +94,28 @@ impl ChatPane {
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Id of the conversation shown here (for the sidebar's selected state).
+    pub fn session_id(&self) -> Option<String> {
+        self.conv_id.clone().or_else(|| self.transcript.session_id.clone())
+    }
+
+    /// Title: the first user message, else a placeholder.
+    pub(crate) fn title(&self) -> String {
+        self.transcript
+            .items
+            .iter()
+            .find_map(|i| if let Item::User(t) = i { Some(session::one_line(t, 80)) } else { None })
+            .unwrap_or_else(|| "New conversation".into())
+    }
+
+    /// The approval the user can answer with the keyboard (the latest pending one).
+    pub(crate) fn pending_approval(&self) -> Option<String> {
+        self.transcript.items.iter().rev().find_map(|i| match i {
+            Item::Approval { request_id, state: ApprovalState::Pending, .. } => Some(request_id.clone()),
+            _ => None,
+        })
     }
 
     pub fn is_busy(&self) -> bool {
@@ -96,6 +136,9 @@ impl ChatPane {
         self.expanded.clear();
         self.kind = Some(kind);
         self.project = Some(project.clone());
+        self.conv_id = conversation.as_ref().map(|c| c.id.clone());
+        let placeholder = format!("Message {}…", theme::agent_name(kind));
+        self.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
         let mut config = SessionConfig::new(project.path.clone());
         config.resume = conversation.as_ref().map(|c| c.id.clone());
@@ -189,14 +232,14 @@ impl ChatPane {
         cx.notify();
     }
 
-    fn approve(&mut self, request_id: String, decision: ApprovalDecision, cx: &mut Context<Self>) {
+    pub(crate) fn approve(&mut self, request_id: String, decision: ApprovalDecision, cx: &mut Context<Self>) {
         let allowed = !matches!(decision, ApprovalDecision::Deny { .. });
         self.transcript.resolve_approval(&request_id, allowed);
         self.send_command(Command::Approve { request_id, decision });
         cx.notify();
     }
 
-    fn interrupt(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.send_command(Command::Interrupt);
         cx.notify();
     }
@@ -206,6 +249,7 @@ impl ChatPane {
         self.shutdown();
         self.kind = None;
         self.project = None;
+        self.conv_id = None;
         self.transcript = Transcript::default();
         cx.notify();
     }
@@ -220,357 +264,310 @@ impl ChatPane {
     // ---- rendering -------------------------------------------------------------------
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let th = cx.theme().clone();
         let status = self.transcript.status;
+        let dim = self.multi && !self.focused;
         let mut left = div().h_flex().gap_2().items_center().min_w_0().flex_1();
         if let Some(kind) = self.kind {
             left = left
+                .child(ui::monogram(kind, 20.))
                 .child(
                     div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(theme::agent_color(kind).opacity(0.18))
-                        .text_color(theme::agent_color(kind))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(theme::agent_name(kind)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
+                        .min_w_0()
                         .truncate()
-                        .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if dim { theme::text_muted() } else { theme::text() })
+                        .child(self.title()),
                 )
-                .when_some(self.transcript.model.clone(), |d, m| {
-                    d.child(div().text_xs().text_color(th.muted_foreground).truncate().child(m))
-                });
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(160.))
+                        .truncate()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_faint())
+                        .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
+                );
         } else {
             left = left.child(
-                div()
-                    .text_sm()
-                    .text_color(th.muted_foreground)
-                    .child(format!("Pane {}", self.index + 1)),
+                div().text_color(theme::text_faint()).child(format!("Pane {}", self.index + 1)),
             );
         }
 
-        let indicator = if matches!(status, Status::Working | Status::Starting) {
-            Spinner::new().xsmall().color(theme::status_color(status)).into_any_element()
-        } else {
-            div().size_2().rounded_full().bg(theme::status_color(status)).into_any_element()
-        };
-
+        let group = format!("pane-{}", self.index);
         div()
             .h_flex()
             .items_center()
-            .gap_2()
+            .gap_3()
             .h(px(40.))
             .px_3()
             .flex_none()
             .border_b_1()
-            .border_color(th.border)
+            .border_color(theme::border())
             .child(left)
             .when(self.kind.is_some(), |d| {
-                d.child(
-                    div()
-                        .h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .text_color(th.muted_foreground)
-                        .child(indicator)
-                        .child(status.label()),
-                )
-                .child(
-                    Button::new(("close", self.index))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("End session")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_session(cx))),
+                d.child(ui::status_badge(status)).child(
+                    div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(
+                        ui::icon_button(("close", self.index), "x", "End session")
+                            .size(px(24.))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_session(cx))),
+                    ),
                 )
             })
     }
 
-    fn render_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let th = cx.theme().clone();
+    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let project = self.suggested.clone();
         let enabled = project.is_some();
-        div()
-            .flex_1()
+        let card = |kind: AgentKind, cx: &mut Context<Self>| {
+            let color = theme::agent_color(kind);
+            div()
+                .id(("start", self.index * 2 + kind as usize))
+                .w(px(224.))
+                .v_flex()
+                .gap_3()
+                .p_4()
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(theme::bg_raised())
+                .border_1()
+                .border_color(theme::border())
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(move |d| d.bg(theme::bg_raised_hover()).border_color(color.opacity(0.55)))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Start(kind))))
+                })
+                .when(!enabled, |d| d.opacity(0.5))
+                .child(ui::agent_logo(kind, 32.))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(theme::agent_name(kind)))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(theme::text_muted())
+                                .child(theme::agent_tagline(kind)),
+                        ),
+                )
+        };
+
+        let mut col = div()
             .v_flex()
             .items_center()
-            .justify_center()
-            .gap_3()
-            .child(Icon::new(IconName::SquareTerminal).size_8().text_color(th.muted_foreground))
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Start a session"))
-            .child(div().text_sm().text_color(th.muted_foreground).child(match &project {
-                Some(p) => format!("in {}", p.name),
-                None => "Select or add a project in the sidebar".to_string(),
-            }))
+            .gap_5()
+            .max_w(px(520.))
+            .px_4()
+            .child(
+                div()
+                    .v_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon("sparkles").size_6().text_color(theme::text_faint()))
+                    .child(
+                        div()
+                            .mt_2()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "No project selected".into())),
+                    )
+                    .child(div().text_color(theme::text_muted()).child(if enabled {
+                        "Start a new session"
+                    } else {
+                        "Select or add a project in the sidebar"
+                    })),
+            )
             .child(
                 div()
                     .h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new(("start-claude", self.index))
-                            .label("Claude")
-                            .primary()
-                            .disabled(!enabled)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Start(AgentKind::Claude)))),
-                    )
-                    .child(
-                        Button::new(("start-codex", self.index))
-                            .label("Codex")
-                            .outline()
-                            .disabled(!enabled)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Start(AgentKind::Codex)))),
-                    ),
-            )
-    }
-
-    fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
-        let th = cx.theme().clone();
-        match item {
-            Item::User(text) => div()
-                .h_flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.82))
-                        .px_3()
-                        .py_2()
-                        .rounded_xl()
-                        .bg(th.secondary)
-                        .text_sm()
-                        .child(SharedString::from(text.clone())),
-                )
-                .into_any_element(),
-            Item::Assistant(text) => div()
-                .text_sm()
-                .child(TextView::markdown(("md", self.index * 100_000 + ix), text.clone()).selectable(true))
-                .into_any_element(),
-            Item::Tool { name, summary, state, output, .. } => {
-                let (icon, color) = match state {
-                    ToolState::Running => (IconName::Loader, th.muted_foreground),
-                    ToolState::Ok => (IconName::Check, theme::green()),
-                    ToolState::Failed => (IconName::CircleX, theme::red()),
-                    ToolState::History => (IconName::Dash, th.muted_foreground),
-                };
-                let open = self.expanded.contains(&ix);
-                let can_expand = output.as_ref().is_some_and(|o| !o.trim().is_empty());
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id(("tool", self.index * 100_000 + ix))
-                            .h_flex()
-                            .gap_2()
-                            .items_center()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(th.muted.opacity(0.5))
-                            .text_xs()
-                            .when(can_expand, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.expanded.remove(&ix) {
-                                        this.expanded.insert(ix);
-                                    }
-                                    cx.notify();
-                                }))
-                            })
-                            .child(Icon::new(icon).size_3().text_color(color))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).flex_none().child(name.clone()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(th.muted_foreground)
-                                    .child(summary.clone()),
-                            ),
-                    )
-                    .when(open, |d| {
-                        let out = output.clone().unwrap_or_default();
-                        let shown: String = out.chars().take(2000).collect();
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(th.muted.opacity(0.3))
-                                .text_xs()
-                                .font_family("Menlo")
-                                .text_color(th.muted_foreground)
-                                .child(shown),
-                        )
-                    })
-                    .into_any_element()
-            }
-            Item::Approval { request_id, tool, description, state } => {
-                let pending = *state == ApprovalState::Pending;
-                let rid = request_id.clone();
-                let (rid2, rid3) = (request_id.clone(), request_id.clone());
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(if pending { theme::status_color(Status::WaitingApproval) } else { th.border })
-                    .bg(th.muted.opacity(0.4))
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(IconName::TriangleAlert).size_4().text_color(
-                                theme::status_color(Status::WaitingApproval),
-                            ))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Approval: {tool}"))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family("Menlo")
-                            .text_color(th.muted_foreground)
-                            .child(session::one_line(description, 600)),
-                    )
-                    .child(if pending {
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new(("allow", ix))
-                                    .label("Allow")
-                                    .primary()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.approve(rid.clone(), ApprovalDecision::Allow, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new(("always", ix))
-                                    .label("Always")
-                                    .outline()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.approve(rid2.clone(), ApprovalDecision::AllowForSession, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new(("deny", ix))
-                                    .label("Deny")
-                                    .danger()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.approve(rid3.clone(), ApprovalDecision::Deny { message: None }, cx)
-                                    })),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_xs()
-                            .text_color(th.muted_foreground)
-                            .child(if *state == ApprovalState::Allowed { "Allowed" } else { "Denied" })
-                            .into_any_element()
-                    })
-                    .into_any_element()
-            }
-            Item::Error(msg) => div()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(theme::red().opacity(0.12))
-                .border_1()
-                .border_color(theme::red().opacity(0.4))
-                .text_sm()
-                .text_color(theme::red())
-                .child(SharedString::from(msg.clone()))
-                .into_any_element(),
-        }
-    }
-
-    fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let th = cx.theme().clone();
-        let mut col = div().v_flex().gap_3().p_4().w_full();
-        for (ix, item) in self.transcript.items.iter().enumerate() {
-            col = col.child(self.render_item(ix, item, cx));
-        }
-        if !self.transcript.streaming.is_empty() {
-            col = col.child(div().text_sm().child(TextView::markdown(
-                ("stream", self.index),
-                self.transcript.streaming.clone(),
-            )));
-        } else if self.transcript.status == Status::Working {
-            col = col.child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .text_color(th.muted_foreground)
-                    .child(Spinner::new().xsmall())
-                    .child("Working…"),
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_3()
+                    .child(card(AgentKind::Claude, cx))
+                    .child(card(AgentKind::Codex, cx)),
             );
+
+        if enabled && !self.recent.is_empty() {
+            let mut recent = div().v_flex().gap_px().w_full().child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(px(theme::TEXT_TINY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_faint())
+                    .child("Recent"),
+            );
+            for (ri, conv) in self.recent.iter().take(5).enumerate() {
+                let c = conv.clone();
+                recent = recent.child(
+                    div()
+                        .id(("recent", self.index * 10 + ri))
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(30.))
+                        .px_2()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::bg_hover()))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Resume(c.clone()))))
+                        .child(ui::dot(theme::agent_color(conv.agent), 6.))
+                        .child(div().flex_1().min_w_0().truncate().text_color(theme::text_muted()).child(conv.title.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(theme::TEXT_TINY))
+                                .text_color(theme::text_faint())
+                                .child(crate::data::relative_time(conv.updated_at_ms)),
+                        ),
+                );
+            }
+            col = col.child(recent);
         }
-        div()
-            .id(("messages", self.index))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(col)
+
+        div().flex_1().min_h_0().v_flex().items_center().justify_center().child(col)
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let th = cx.theme().clone();
         let busy = self.is_busy();
-        div()
+        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let kind = self.kind;
+        let model = self.transcript.model.clone();
+
+        let chip = div()
             .h_flex()
-            .items_end()
-            .gap_2()
-            .p_3()
-            .flex_none()
-            .border_t_1()
-            .border_color(th.border)
-            .child(div().flex_1().min_w_0().child(Textarea::new(&self.input)))
-            .child(if busy {
-                Button::new(("stop", self.index))
-                    .label("Stop")
-                    .danger()
-                    .icon(IconName::Square)
-                    .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
-                    .into_any_element()
-            } else {
-                Button::new(("send", self.index))
-                    .label("Send")
-                    .primary()
-                    .icon(IconName::ArrowUp)
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                    .into_any_element()
-            })
+            .items_center()
+            .gap_1p5()
+            .h(px(24.))
+            .px_2()
+            .rounded_full()
+            .bg(theme::white(0.05))
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(theme::text_muted())
+            .when_some(kind, |d, k| d.child(ui::dot(theme::agent_color(k), 6.)))
+            .child(
+                div()
+                    .max_w(px(220.))
+                    .truncate()
+                    .child(model.unwrap_or_else(|| kind.map(|k| theme::agent_name(k).to_string()).unwrap_or_default())),
+            );
+
+        let button = if busy {
+            div()
+                .id(("stop", self.index))
+                .tooltip(ui::tip("Stop"))
+                .cursor_pointer()
+                .bg(theme::primary())
+                .hover(|d| d.opacity(0.85))
+                .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
+                .child(icon("square").size_3p5().text_color(theme::on_primary()))
+        } else if has_text {
+            div()
+                .id(("send", self.index))
+                .tooltip(ui::tip("Send  ⏎"))
+                .cursor_pointer()
+                .bg(theme::primary())
+                .hover(|d| d.opacity(0.85))
+                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                .child(icon("arrow-up").size_4().text_color(theme::on_primary()))
+        } else {
+            div()
+                .id(("send", self.index))
+                .bg(theme::white(0.08))
+                .child(icon("arrow-up").size_4().text_color(theme::text_faint()))
+        }
+        .size(px(30.))
+        .flex_none()
+        .rounded_full()
+        .h_flex()
+        .items_center()
+        .justify_center();
+
+        let card = div()
+            .w_full()
+            .max_w(px(theme::CONTENT_MAX_W))
+            .v_flex()
+            .gap_1()
+            .pt_2()
+            .pb_2()
+            .px_3()
+            .rounded(px(theme::RADIUS_COMPOSER))
+            .bg(theme::bg_raised())
+            .border_1()
+            .border_color(if self.focused { theme::border_strong() } else { theme::border() })
+            .child(Textarea::new(&self.input).appearance(false).bordered(false))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().h_flex().gap_2().items_center().child(chip))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_3()
+                            .when(has_text && !busy, |d| {
+                                d.child(
+                                    div()
+                                        .h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .text_size(px(theme::TEXT_TINY))
+                                        .text_color(theme::text_faint())
+                                        .child(ui::kbd("⏎"))
+                                        .child("send")
+                                        .child(ui::kbd("⇧⏎"))
+                                        .child("new line"),
+                                )
+                            })
+                            .child(button),
+                    ),
+            );
+        div().w_full().flex_none().h_flex().justify_center().px_4().pb_4().pt_1().child(card)
     }
 }
 
 impl Render for ChatPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let th = cx.theme().clone();
         let has_session = self.kind.is_some();
+        let ring = if self.multi {
+            if self.focused {
+                self.kind.map(|k| theme::agent_color(k).opacity(0.6)).unwrap_or(theme::border_strong())
+            } else {
+                theme::border()
+            }
+        } else {
+            gpui_kit::transparent_black()
+        };
         div()
             .id(("pane", self.index))
+            .group(format!("pane-{}", self.index))
             .v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(th.background)
-            .border_1()
-            .border_color(if self.focused { th.primary } else { th.border })
+            .bg(theme::bg_pane())
+            .when(self.multi, |d| d.rounded(px(theme::RADIUS_CARD)).border_1().border_color(ring))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Focus)))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                // Enter allows the pending approval when the composer is empty.
+                if ev.keystroke.key == "enter"
+                    && !ev.keystroke.modifiers.shift
+                    && let Some(id) = this.pending_approval()
+                    && this.input.read(cx).value().trim().is_empty()
+                {
+                    this.approve(id, ApprovalDecision::Allow, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Escape, _, cx| {
+                if let Some(id) = this.pending_approval() {
+                    this.approve(id, ApprovalDecision::Deny { message: None }, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(self.render_header(cx))
             .child(if has_session {
                 div()
@@ -581,7 +578,7 @@ impl Render for ChatPane {
                     .child(self.render_composer(cx))
                     .into_any_element()
             } else {
-                self.render_placeholder(cx).into_any_element()
+                self.render_empty(cx).into_any_element()
             })
     }
 }

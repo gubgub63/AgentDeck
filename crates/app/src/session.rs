@@ -45,20 +45,6 @@ pub enum Status {
     Exited,
 }
 
-impl Status {
-    pub fn label(self) -> &'static str {
-        match self {
-            Status::Empty => "no session",
-            Status::Starting => "starting",
-            Status::Idle => "idle",
-            Status::Working => "working",
-            Status::WaitingApproval => "waiting approval",
-            Status::Error => "error",
-            Status::Exited => "exited",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolState {
     Running,

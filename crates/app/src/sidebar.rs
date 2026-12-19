@@ -1,123 +1,213 @@
-//! Left sidebar: projects, their conversations, per-project "new session" buttons.
+//! Left sidebar: new session, search, projects with their conversations.
 
 use agentdeck_core::AgentKind;
 use gpui_kit::component::button::*;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::data::relative_time;
 use crate::theme;
-use crate::workspace::Workspace;
+use crate::ui::{self, icon};
+use crate::workspace::{DragSidebar, Workspace};
 
-pub const WIDTH: f32 = 270.0;
 /// Conversations shown per project until "Show more" is clicked.
 const COLLAPSED_LIMIT: usize = 8;
+const TRAFFIC_LIGHTS_W: f32 = 78.0;
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let th = cx.theme().clone();
+    let query = ws.query(cx);
+    let active_session: Option<String> = ws.panes.get(ws.focused).and_then(|p| p.read(cx).session_id());
 
-    let header = div()
+    // Titlebar band: room for the traffic lights, collapse button on the right.
+    let top = div()
+        .h_flex()
+        .items_center()
+        .justify_end()
+        .h(px(theme::TOPBAR_H))
+        .pl(px(TRAFFIC_LIGHTS_W))
+        .pr_3()
+        .flex_none()
+        .window_control_area(WindowControlArea::Drag)
+        .child(
+            ui::icon_button("hide-sidebar", "panel-left", "Hide sidebar  ⌘B")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+        );
+
+    let new_session = div().px_3().pb_2().flex_none().child(new_session_button(ws, cx));
+
+    let search = div().px_3().pb_2().flex_none().child(
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .h(px(30.))
+            .px_2()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .bg(theme::white(0.04))
+            .border_1()
+            .border_color(theme::border())
+            .child(icon("search").size_3p5().text_color(theme::text_faint()))
+            .child(div().flex_1().min_w_0().child(Input::new(&ws.search).appearance(false).bordered(false).small())),
+    );
+
+    let section = div()
         .h_flex()
         .items_center()
         .justify_between()
-        .h(px(40.))
-        .px_3()
+        .h(px(28.))
+        .pl_4()
+        .pr_3()
         .flex_none()
-        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(th.muted_foreground).child("PROJECTS"))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_TINY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_faint())
+                .child("Projects"),
+        )
         .child(
             div()
                 .h_flex()
-                .gap_1()
+                .gap_0p5()
                 .child(
-                    Button::new("refresh")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .tooltip("Refresh conversations")
+                    ui::icon_button("refresh", "refresh-cw", "Refresh conversations")
+                        .size(px(24.))
                         .on_click(cx.listener(|this, _, _, cx| this.reload_all(cx))),
                 )
                 .child(
-                    Button::new("add-project")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Plus)
-                        .tooltip("Add project folder")
+                    ui::icon_button("add-project", "folder-plus", "Add project folder")
+                        .size(px(24.))
                         .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx))),
                 ),
         );
 
-    let mut list = div().v_flex().gap_0p5().px_2().pb_3();
+    let mut list = div().v_flex().gap_px().px_2().pb_3();
     if ws.projects.is_empty() {
         list = list.child(
             div()
+                .mx_1()
                 .p_3()
-                .text_sm()
-                .text_color(th.muted_foreground)
-                .child("No project yet. Click + to add a folder."),
+                .v_flex()
+                .gap_2()
+                .rounded(px(theme::RADIUS_CARD))
+                .border_1()
+                .border_color(theme::border())
+                .child(div().text_color(theme::text()).font_weight(FontWeight::MEDIUM).child("No project yet"))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child("Add a folder to start talking to an agent in it."),
+                )
+                .child(
+                    Button::new("empty-add")
+                        .small()
+                        .outline()
+                        .icon(icon("folder-plus"))
+                        .label("Add project")
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx))),
+                ),
         );
     }
+
+    let mut shown = 0;
     for (pi, entry) in ws.projects.iter().enumerate() {
+        let name_match = query.is_empty() || entry.project.name.to_lowercase().contains(&query);
+        let matching: Vec<_> = entry
+            .conversations
+            .iter()
+            .filter(|c| query.is_empty() || name_match || c.title.to_lowercase().contains(&query))
+            .collect();
+        if !query.is_empty() && !name_match && matching.is_empty() {
+            continue;
+        }
+        shown += 1;
+
         let selected = ws.selected == Some(pi);
-        let chevron = if entry.expanded { IconName::ChevronDown } else { IconName::ChevronRight };
+        let open = if query.is_empty() { entry.expanded } else { true };
+        let group = format!("project-row-{pi}");
+        let count = entry.conversations.len();
 
         let row = div()
             .id(("project", pi))
-            .group("project-row")
+            .group(group.clone())
             .h_flex()
             .items_center()
             .gap_1p5()
             .h(px(30.))
-            .px_2()
-            .rounded_md()
+            .pl_1p5()
+            .pr_1()
+            .rounded(px(theme::RADIUS_CONTROL))
             .cursor_pointer()
-            .when(selected, |d| d.bg(th.sidebar_accent))
-            .hover(|d| d.bg(th.sidebar_accent))
+            .when(selected, |d| d.bg(theme::bg_hover()))
+            .hover(|d| d.bg(theme::bg_hover()))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pi, cx)))
-            .child(Icon::new(chevron).size_3().text_color(th.muted_foreground))
-            .child(Icon::new(IconName::Folder).size_4().text_color(th.muted_foreground))
+            .child(
+                icon(if open { "chevron-down" } else { "chevron-right" })
+                    .size_3()
+                    .text_color(theme::text_faint()),
+            )
+            .child(icon(if open { "folder-open" } else { "folder" }).size_4().text_color(theme::text_muted()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected { theme::text() } else { theme::text_muted() })
                     .child(entry.project.name.clone()),
             )
             .child(
+                // Right slot: conversation count, replaced by the "…" menu on hover.
                 div()
-                    .h_flex()
-                    .gap_0p5()
-                    .child(new_button(("new-claude", pi), AgentKind::Claude, pi, cx))
-                    .child(new_button(("new-codex", pi), AgentKind::Codex, pi, cx))
+                    .relative()
+                    .flex_none()
+                    .w(px(28.))
+                    .h(px(24.))
                     .child(
-                        Button::new(("rm", pi))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip("Remove project from the list")
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove_project(pi, cx))),
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .h_flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(theme::TEXT_TINY))
+                            .text_color(theme::text_faint())
+                            .group_hover(group.clone(), |s| s.opacity(0.))
+                            .child(if count > 0 { count.to_string() } else { String::new() }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(0.)
+                            .group_hover(group.clone(), |s| s.opacity(1.))
+                            // Keep clicks on the menu from toggling the row.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(project_menu(pi, cx)),
                     ),
             );
         list = list.child(row);
 
-        if entry.expanded {
-            let limit = if entry.show_all { usize::MAX } else { COLLAPSED_LIMIT };
+        if open {
+            let limit = if entry.show_all || !query.is_empty() { usize::MAX } else { COLLAPSED_LIMIT };
             if entry.conversations.is_empty() {
                 list = list.child(
                     div()
-                        .pl_8()
+                        .pl(px(36.))
                         .py_1()
-                        .text_xs()
-                        .text_color(th.muted_foreground)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_faint())
                         .child(if entry.loading { "Loading…" } else { "No conversation yet" }),
                 );
             }
-            for (ci, conv) in entry.conversations.iter().take(limit).enumerate() {
+            for (ci, conv) in matching.iter().take(limit).enumerate() {
                 let color = theme::agent_color(conv.agent);
-                let c = conv.clone();
+                let current = active_session.as_deref() == Some(conv.id.as_str());
+                let c = (*conv).clone();
                 list = list.child(
                     div()
                         .id(("conv", pi * 10_000 + ci))
@@ -125,103 +215,140 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .items_center()
                         .gap_2()
                         .h(px(28.))
-                        .pl_6()
+                        .pl(px(32.))
                         .pr_2()
-                        .rounded_md()
+                        .rounded(px(theme::RADIUS_CONTROL))
                         .cursor_pointer()
-                        .hover(|d| d.bg(th.sidebar_accent))
+                        .when(current, |d| d.bg(theme::bg_selected()))
+                        .hover(|d| d.bg(if current { theme::bg_selected() } else { theme::bg_hover() }))
+                        .tooltip(ui::tip(theme::agent_name(conv.agent)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_conversation(pi, c.clone(), window, cx)
                         }))
+                        .child(ui::dot(color, 6.))
                         .child(
                             div()
-                                .flex_none()
-                                .w(px(16.))
-                                .h(px(16.))
-                                .rounded_sm()
-                                .bg(color.opacity(0.2))
-                                .text_color(color)
-                                .text_size(px(9.))
-                                .font_weight(FontWeight::BOLD)
-                                .h_flex()
-                                .items_center()
-                                .justify_center()
-                                .child(match conv.agent {
-                                    AgentKind::Claude => "C",
-                                    AgentKind::Codex => "X",
-                                }),
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if current { theme::text() } else { theme::text_muted() })
+                                .child(conv.title.clone()),
                         )
-                        .child(div().flex_1().min_w_0().truncate().text_xs().child(conv.title.clone()))
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(10.))
-                                .text_color(th.muted_foreground)
+                                .text_size(px(theme::TEXT_TINY))
+                                .text_color(theme::text_faint())
                                 .child(relative_time(conv.updated_at_ms)),
                         ),
                 );
             }
-            if entry.conversations.len() > COLLAPSED_LIMIT {
+            if matching.len() > COLLAPSED_LIMIT && query.is_empty() {
                 let label = if entry.show_all {
                     "Show less".to_string()
                 } else {
-                    format!("Show {} more", entry.conversations.len() - COLLAPSED_LIMIT)
+                    format!("Show {} more", matching.len() - COLLAPSED_LIMIT)
                 };
                 list = list.child(
                     div()
                         .id(("more", pi))
-                        .pl_8()
+                        .pl(px(32.))
                         .py_1()
-                        .text_xs()
-                        .text_color(th.muted_foreground)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_faint())
                         .cursor_pointer()
-                        .hover(|d| d.text_color(th.foreground))
+                        .hover(|d| d.text_color(theme::text()))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_show_all(pi, cx)))
                         .child(label),
                 );
             }
         }
     }
+    if shown == 0 && !ws.projects.is_empty() {
+        list = list.child(
+            div()
+                .p_3()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_faint())
+                .child("No matching project or conversation"),
+        );
+    }
 
     div()
+        .relative()
         .v_flex()
-        .w(px(WIDTH))
+        .w(px(ws.sidebar_width))
         .h_full()
         .flex_none()
-        .bg(th.sidebar)
+        .bg(theme::bg_app())
         .border_r_1()
-        .border_color(th.sidebar_border)
-        .child(header)
+        .border_color(theme::border())
+        .child(top)
+        .child(new_session)
+        .child(search)
+        .child(section)
         .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
+        .child(
+            // Resize handle on the right edge.
+            div()
+                .id("sidebar-resize")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(-3.))
+                .w(px(6.))
+                .cursor_col_resize()
+                .on_drag(DragSidebar, |_, _, _, cx| cx.new(|_| crate::workspace::DragGhost))
+                .child(div().mx_auto().w(px(2.)).h_full().hover(|d| d.bg(theme::white(0.14)))),
+        )
 }
 
-fn new_button(
-    id: (&'static str, usize),
-    kind: AgentKind,
-    project: usize,
-    cx: &mut Context<Workspace>,
-) -> impl IntoElement {
-    let color = theme::agent_color(kind);
-    div()
-        .id(id)
-        .flex_none()
-        .px_1p5()
-        .h(px(20.))
-        .rounded_sm()
-        .bg(color.opacity(0.16))
-        .text_color(color)
-        .text_size(px(10.))
-        .font_weight(FontWeight::BOLD)
-        .h_flex()
-        .items_center()
-        .cursor_pointer()
-        .hover(move |d| d.bg(color.opacity(0.32)))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.new_session(project, kind, window, cx)
-        }))
-        .child(match kind {
-            AgentKind::Claude => "+ Claude",
-            AgentKind::Codex => "+ Codex",
+/// "New session" with an agent choice, targeting the focused pane and the selected project.
+fn new_session_button(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let this = cx.entity().downgrade();
+    let selected = ws.selected;
+    let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
+        PopupMenuItem::new(format!("New {} session", theme::agent_name(kind)))
+            .disabled(selected.is_none())
+            .on_click(move |_, window, cx| {
+                if let Some(pi) = selected {
+                    this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
+                }
+            })
+    };
+    Button::new("new-session")
+        .outline()
+        .w_full()
+        .icon(icon("square-pen"))
+        .label("New session")
+        .dropdown_menu(move |menu, _, _| {
+            menu.item(item(AgentKind::Claude, this.clone())).item(item(AgentKind::Codex, this.clone()))
+        })
+}
+
+/// Per-project "…" menu: new session per agent, remove.
+fn project_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let this = cx.entity().downgrade();
+    Button::new(("project-menu", pi))
+        .ghost()
+        .xsmall()
+        .icon(icon("ellipsis"))
+        .tooltip("More")
+        .dropdown_menu(move |menu, _, _| {
+            let mk = |kind: AgentKind| {
+                let this = this.clone();
+                PopupMenuItem::new(format!("New {} session", theme::agent_name(kind))).on_click(
+                    move |_, window, cx| {
+                        this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
+                    },
+                )
+            };
+            let remove = {
+                let this = this.clone();
+                PopupMenuItem::new("Remove from list").on_click(move |_, _, cx| {
+                    this.update(cx, |ws, cx| ws.remove_project(pi, cx)).ok();
+                })
+            };
+            menu.item(mk(AgentKind::Claude)).item(mk(AgentKind::Codex)).separator().item(remove)
         })
 }

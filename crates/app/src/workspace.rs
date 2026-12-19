@@ -4,15 +4,28 @@ use std::path::{Path, PathBuf};
 
 use agentdeck_core::AgentKind;
 use agentdeck_store::{ConversationSummary, Project, Store};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::data;
 use crate::tiles::Layout;
-use crate::{sidebar, tiles};
+use crate::{sidebar, theme, tiles};
 
-actions!(agentdeck, [FocusPane1, FocusPane2, FocusPane3, FocusPane4, Quit]);
+actions!(agentdeck, [FocusPane1, FocusPane2, FocusPane3, FocusPane4, ToggleSidebar, Quit]);
+
+/// Drag payload of the sidebar resize handle.
+#[derive(Clone)]
+pub struct DragSidebar;
+
+pub struct DragGhost;
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 /// On first run (no project saved) the most recently used folders found in the agents'
 /// history are added automatically, up to this many.
@@ -33,6 +46,10 @@ pub struct Workspace {
     pub panes: Vec<Entity<ChatPane>>,
     pub layout: Layout,
     pub focused: usize,
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
+    /// Sidebar filter field (projects and conversation titles).
+    pub search: Entity<InputState>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -51,6 +68,12 @@ impl Workspace {
                         this.start_in_pane(pane.clone(), pi, *kind, None, window, cx);
                     }
                 }
+                PaneEvent::Resume(conv) => {
+                    this.set_focus(i, window, cx);
+                    if let Some(pi) = this.selected {
+                        this.start_in_pane(pane.clone(), pi, conv.agent, Some(conv.clone()), window, cx);
+                    }
+                }
                 PaneEvent::Activity(path) => this.reload_path(PathBuf::from(path), cx),
             }));
             panes.push(pane);
@@ -62,6 +85,13 @@ impl Workspace {
             async {}
         }));
 
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        subs.push(cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+
         let mut ws = Self {
             store: data::open_store(),
             projects: Vec::new(),
@@ -69,10 +99,13 @@ impl Workspace {
             panes,
             layout: Layout::Two,
             focused: 0,
+            sidebar_visible: true,
+            sidebar_width: theme::SIDEBAR_DEFAULT_W,
+            search,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
-        ws.panes[0].update(cx, |p, _| p.focused = true);
+        ws.apply_focus(cx);
         ws.load_projects(cx);
         // Debug hook: AGENTDECK_EXTRA_PROJECT + AGENTDECK_AUTOSEND start a Claude session
         // in pane 1 and send the text, to exercise the pipeline without driving the UI.
@@ -206,10 +239,14 @@ impl Workspace {
     }
 
     fn sync_suggestions(&mut self, cx: &mut Context<Self>) {
-        let project = self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.clone());
+        let entry = self.selected.and_then(|i| self.projects.get(i));
+        let project = entry.map(|e| e.project.clone());
+        let recent: Vec<ConversationSummary> =
+            entry.map(|e| e.conversations.iter().take(5).cloned().collect()).unwrap_or_default();
         for pane in &self.panes {
             pane.update(cx, |p, cx| {
                 p.suggested = project.clone();
+                p.recent = recent.clone();
                 cx.notify();
             });
         }
@@ -233,8 +270,9 @@ impl Workspace {
                 if let Some(e) = this.projects.iter_mut().find(|e| e.project.path == path) {
                     e.conversations = list;
                     e.loading = false;
-                    cx.notify();
                 }
+                this.sync_suggestions(cx);
+                cx.notify();
             })
             .ok();
         })
@@ -286,21 +324,33 @@ impl Workspace {
         self.layout = layout;
         if self.focused >= layout.count() {
             self.focused = 0;
-            self.apply_focus(cx);
         }
+        self.apply_focus(cx);
         cx.notify();
     }
 
     fn apply_focus(&mut self, cx: &mut Context<Self>) {
+        let multi = self.layout.count() > 1;
         for (i, pane) in self.panes.iter().enumerate() {
             let on = i == self.focused;
             pane.update(cx, |p, cx| {
-                if p.focused != on {
+                if p.focused != on || p.multi != multi {
                     p.focused = on;
+                    p.multi = multi;
                     cx.notify();
                 }
             });
         }
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        cx.notify();
+    }
+
+    /// Lower-cased sidebar filter text.
+    pub fn query(&self, cx: &App) -> String {
+        self.search.read(cx).value().trim().to_lowercase()
     }
 
     pub fn set_focus(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -324,9 +374,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusPane2, w, cx| this.set_focus(1, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane3, w, cx| this.set_focus(2, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane4, w, cx| this.set_focus(3, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_drag_move::<DragSidebar>(cx.listener(|this, ev: &DragMoveEvent<DragSidebar>, _, cx| {
+                let x = f32::from(ev.event.position.x);
+                this.sidebar_width = x.clamp(theme::SIDEBAR_MIN_W, theme::SIDEBAR_MAX_W);
+                cx.notify();
+            }))
             .size_full()
             .h_flex()
-            .child(sidebar::render(self, cx))
+            .bg(theme::bg_app())
+            .text_color(theme::text())
+            .text_size(px(theme::TEXT_UI))
+            .when(self.sidebar_visible, |d| d.child(sidebar::render(self, cx)))
             .child(tiles::render(self, cx))
     }
 }
