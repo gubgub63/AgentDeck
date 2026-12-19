@@ -304,7 +304,9 @@ pub fn apply(cx: &mut App) {
         t.font_family = UI_FONT.into();
         t.mono_font_family = MONO.into();
         let c = &mut t.colors;
-        c.background = p.bg_pane;
+        // Root paints this behind the whole window. Keep it transparent so the
+        // macOS blurred backdrop stays visible; panes paint their own fills.
+        c.background = hsla(0., 0., 0., 0.);
         c.foreground = p.text_primary;
         c.border = p.border_subtle;
         c.input = p.border_strong;

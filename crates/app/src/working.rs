@@ -60,16 +60,12 @@ impl WorkingIndicator {
 
 impl Render for WorkingIndicator {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let show = matches!(self.status, Status::Working)
-            || (self.status == Status::Starting && self.empty);
+        let show = matches!(self.status, Status::Working);
         if !show {
             return div().into_any_element();
         }
-        let text = match (self.status, self.started) {
-            (Status::Working, Some(t)) if t.elapsed().as_secs() > 0 => {
-                format!("Working {}s", t.elapsed().as_secs())
-            }
-            (Status::Starting, _) => "Starting".to_string(),
+        let text = match self.started {
+            Some(t) if t.elapsed().as_secs() > 0 => format!("Working {}s", t.elapsed().as_secs()),
             _ => "Working".to_string(),
         };
         div()

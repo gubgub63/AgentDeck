@@ -145,8 +145,8 @@ impl Transcript {
     /// Fold one backend event into the transcript.
     pub fn apply(&mut self, event: AgentEvent) {
         match event {
-            // Handled by the usage indicator / composer autocomplete (TODO).
-            AgentEvent::Usage(_) | AgentEvent::Completions { .. } | AgentEvent::AvailableModels { .. } => {}
+            // Completions / models also mark a Starting session as ready (see below).
+            AgentEvent::Usage(_) => {}
             AgentEvent::ModelChanged { model, .. } => {
                 self.model = Some(model);
             }
@@ -157,6 +157,14 @@ impl Transcript {
                     self.status = Status::Idle;
                 }
             }
+            AgentEvent::Completions { .. } | AgentEvent::AvailableModels { .. }
+                if matches!(self.status, Status::Starting) =>
+            {
+                // Handshake completed: the CLI is ready even if SessionStarted
+                // has not been mapped yet.
+                self.status = Status::Idle;
+            }
+            AgentEvent::Completions { .. } | AgentEvent::AvailableModels { .. } => {}
             AgentEvent::TurnStarted => self.status = Status::Working,
             AgentEvent::TextDelta { text } => {
                 self.streaming.push_str(&text);
@@ -348,5 +356,18 @@ mod tests {
         assert!(matches!(&t.items[0], Item::User(s) if s == "hello"));
         assert!(matches!(&t.items[1], Item::Assistant(s) if s == "hi"));
         assert!(matches!(&t.items[2], Item::User(s) if s == "live follow-up"));
+    }
+
+    #[test]
+    fn starting_becomes_idle_on_session_or_handshake() {
+        let mut t = Transcript::default();
+        t.status = Status::Starting;
+        t.apply(AgentEvent::AvailableModels { models: vec![] });
+        assert_eq!(t.status, Status::Idle);
+
+        t.status = Status::Starting;
+        t.apply(AgentEvent::SessionStarted { session_id: "s1".into(), model: None });
+        assert_eq!(t.status, Status::Idle);
+        assert_eq!(t.session_id.as_deref(), Some("s1"));
     }
 }

@@ -70,6 +70,7 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
             let view = cx.new(|cx| Workspace::new(window, cx));
             cx.activate(true);
             view

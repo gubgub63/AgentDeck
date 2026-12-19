@@ -59,9 +59,12 @@ impl Mapper {
         let mut out = Vec::new();
         match v.get("type").and_then(Value::as_str) {
             Some("system") => {
-                if v.get("subtype").and_then(Value::as_str) == Some("init")
-                    && !self.started
+                // Claude Code 2.x announces the session on the first system line
+                // (`hook_started`, `init`, …) before any user message. Waiting only
+                // for `subtype: init` left a new chat stuck in Starting.
+                if !self.started
                     && let Some(id) = v.get("session_id").and_then(Value::as_str)
+                    && !id.is_empty()
                 {
                     self.started = true;
                     out.push(AgentEvent::SessionStarted {
@@ -390,6 +393,21 @@ mod tests {
         let mut m = Mapper::new(Default::default());
         let l = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}},"parent_tool_use_id":"toolu_1"}"#;
         assert!(m.map_line(l).is_empty());
+    }
+
+    #[test]
+    fn system_hook_started_marks_session_ready() {
+        let mut m = Mapper::new(Default::default());
+        let line = r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup","session_id":"40a83f4e-7c85-452e-bd27-d6aa00000000"}"#;
+        let evs = m.map_line(line);
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::SessionStarted { session_id, .. } if session_id.starts_with("40a83f4e")
+        ));
+        let again = m.map_line(
+            r#"{"type":"system","subtype":"init","session_id":"40a83f4e-7c85-452e-bd27-d6aa00000000","model":"opus"}"#,
+        );
+        assert!(again.is_empty());
     }
 
     #[test]

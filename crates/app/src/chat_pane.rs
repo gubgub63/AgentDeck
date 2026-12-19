@@ -240,6 +240,7 @@ impl ChatPane {
         match session::start_backend(kind, config) {
             Ok(handle) => {
                 self.transcript.status = Status::Starting;
+                self.sync_timer(cx);
                 self.commands = Some(handle.commands);
                 let mut events = handle.events;
                 self.pump = Some(cx.spawn(async move |this, cx| {
@@ -249,6 +250,18 @@ impl ChatPane {
                         }
                     }
                 }));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(1800)).await;
+                    this.update(cx, |this, cx| {
+                        if this.transcript.status == Status::Starting {
+                            this.transcript.status = Status::Idle;
+                            this.sync_timer(cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
             }
             Err(e) => {
                 self.transcript.apply(AgentEvent::Error { message: format!("could not start {kind}: {e:#}") });
@@ -588,11 +601,12 @@ impl ChatPane {
         let status = self.transcript.status;
         let dim = self.multi && !self.focused;
         let lead: Option<AnyElement> = self.kind.map(|kind| match status {
-            Status::Working | Status::Starting => div()
+            Status::Working => div()
                 .flex_none()
                 .size(px(12.))
                 .child(Spinner::new().xsmall().color(theme::text_muted()))
                 .into_any_element(),
+            Status::Starting => ui::agent_logo(kind, 14.),
             Status::WaitingApproval => ui::dot(theme::amber(), 8.).into_any_element(),
             Status::Error => ui::dot(theme::red(), 8.).into_any_element(),
             _ => ui::agent_logo(kind, 14.),
