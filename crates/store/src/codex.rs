@@ -16,8 +16,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::util::{self, Head};
-use crate::{ConversationSummary, TranscriptEntry};
+use crate::util;
+#[cfg(test)]
+use crate::util::Head;
+#[cfg(test)]
+use crate::ConversationSummary;
+use crate::TranscriptEntry;
+#[cfg(test)]
 use agentdeck_core::AgentKind;
 
 /// User messages starting with these are injected context, not typed by the user.
@@ -80,17 +85,20 @@ pub(crate) fn clean_user_text(text: &str) -> Option<String> {
     (!is_noise(text)).then(|| text.trim().to_string())
 }
 
+#[cfg(test)]
 fn is_msg(it: &Value, role: &str) -> bool {
     it.get("type").and_then(Value::as_str) == Some("message")
         && it.get("role").and_then(Value::as_str) == Some(role)
 }
 
+#[cfg(test)]
 fn cwd_from_env_context(text: &str) -> Option<PathBuf> {
     let a = text.find("<cwd>")? + 5;
     let b = text[a..].find("</cwd>")? + a;
     Some(PathBuf::from(text[a..b].trim()))
 }
 
+#[cfg(test)]
 pub(crate) fn scan_file(path: &Path) -> Option<Head> {
     let mut id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
@@ -135,7 +143,19 @@ pub(crate) fn scan_file(path: &Path) -> Option<Head> {
     })
 }
 
+/// Rollout file for one Codex thread id, if it still exists. Read-only.
+pub(crate) fn find_by_id(root: &Path, id: &str) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    collect_rollouts(root, 0, &mut files);
+    files.into_iter().find(|fp| {
+        fp.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.ends_with(id) || stem.contains(id))
+    })
+}
+
 /// All Codex conversations under `root` (`~/.codex/sessions`), any depth.
+#[cfg(test)]
 pub(crate) fn list_all(root: &Path) -> Vec<ConversationSummary> {
     let mut files = Vec::new();
     collect_rollouts(root, 0, &mut files);

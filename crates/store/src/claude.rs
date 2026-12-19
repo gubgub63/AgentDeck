@@ -10,8 +10,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::util::{self, Head};
-use crate::{ConversationSummary, TranscriptEntry};
+use crate::util;
+#[cfg(test)]
+use crate::util::Head;
+#[cfg(test)]
+use crate::ConversationSummary;
+use crate::TranscriptEntry;
+#[cfg(test)]
 use agentdeck_core::AgentKind;
 
 const NOISE_PREFIXES: &[&str] = &[
@@ -62,6 +67,7 @@ fn is_sidechain(rec: &Value) -> bool {
     rec.get("isSidechain").and_then(Value::as_bool) == Some(true)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_file(path: &Path) -> Option<Head> {
     let id = path.file_stem()?.to_str()?.to_string();
     let mut cwd: Option<PathBuf> = None;
@@ -89,7 +95,21 @@ pub(crate) fn scan_file(path: &Path) -> Option<Head> {
     })
 }
 
+/// History file for one Claude session id, if it still exists. Read-only.
+pub(crate) fn find_by_id(root: &Path, id: &str) -> Option<PathBuf> {
+    let filename = format!("{id}.jsonl");
+    let dirs = std::fs::read_dir(root).ok()?;
+    for d in dirs.flatten() {
+        let candidate = d.path().join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// All Claude conversations under `root` (`~/.claude/projects`).
+#[cfg(test)]
 pub(crate) fn list_all(root: &Path) -> Vec<ConversationSummary> {
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(root) else { return out };

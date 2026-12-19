@@ -2,6 +2,7 @@
 //! Transcript rendering lives in `messages.rs`.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use agentdeck_core::{
     AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, ModelInfo, PermissionLevel,
@@ -181,6 +182,21 @@ impl ChatPane {
             .iter()
             .find_map(|i| if let Item::User(t) = i { Some(session::one_line(t, 80)) } else { None })
             .unwrap_or_else(|| "New chat".into())
+    }
+
+    /// Snapshot of this pane's conversation for AgentDeck's own history store.
+    pub fn conversation_record(&self) -> Option<ConversationSummary> {
+        let id = self.session_id()?;
+        let kind = self.kind?;
+        let project = self.project.as_ref()?;
+        Some(ConversationSummary {
+            agent: kind,
+            id,
+            cwd: project.path.clone(),
+            title: self.title(),
+            updated_at_ms: self.last_activity_ms.unwrap_or_else(crate::usage::now_ms),
+            source: PathBuf::new(),
+        })
     }
 
     /// The approval the user can answer with the keyboard (the latest pending one).
@@ -403,9 +419,13 @@ impl ChatPane {
         });
         self.send_command(Command::SendMessage(text.clone()));
         self.transcript.push_user(text);
+        self.last_activity_ms = Some(crate::usage::now_ms());
         self.sync_timer(cx);
         self.sync_transcript_view(cx);
         self.transcript_view.update(cx, |t, _| t.follow_tail());
+        if let Some(p) = &self.project {
+            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+        }
         cx.notify();
     }
 
@@ -413,8 +433,12 @@ impl ChatPane {
     pub fn autosend(&mut self, text: String, cx: &mut Context<Self>) {
         self.send_command(Command::SendMessage(text.clone()));
         self.transcript.push_user(text);
+        self.last_activity_ms = Some(crate::usage::now_ms());
         self.sync_timer(cx);
         self.sync_transcript_view(cx);
+        if let Some(p) = &self.project {
+            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+        }
         cx.notify();
     }
 
