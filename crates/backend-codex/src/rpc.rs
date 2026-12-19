@@ -8,10 +8,20 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
     /// Response to one of our requests.
-    Response { id: i64, result: Result<Value, RpcError> },
+    Response {
+        id: i64,
+        result: Result<Value, RpcError>,
+    },
     /// Server-initiated request: we must answer with the same `id`.
-    ServerRequest { id: Value, method: String, params: Value },
-    Notification { method: String, params: Value },
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,20 +38,34 @@ pub fn parse_line(line: &str) -> Option<Incoming> {
     let id = obj.get("id").filter(|i| !i.is_null());
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     match (method, id) {
-        (Some(m), Some(id)) => {
-            Some(Incoming::ServerRequest { id: id.clone(), method: m.to_string(), params })
-        }
-        (Some(m), None) => Some(Incoming::Notification { method: m.to_string(), params }),
+        (Some(m), Some(id)) => Some(Incoming::ServerRequest {
+            id: id.clone(),
+            method: m.to_string(),
+            params,
+        }),
+        (Some(m), None) => Some(Incoming::Notification {
+            method: m.to_string(),
+            params,
+        }),
         (None, Some(id)) => {
             let id = id.as_i64()?;
             if let Some(err) = obj.get("error") {
                 let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-                let message =
-                    err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string();
-                Some(Incoming::Response { id, result: Err(RpcError { code, message }) })
+                let message = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+                    .to_string();
+                Some(Incoming::Response {
+                    id,
+                    result: Err(RpcError { code, message }),
+                })
             } else {
                 let result = obj.get("result").cloned().unwrap_or(Value::Null);
-                Some(Incoming::Response { id, result: Ok(result) })
+                Some(Incoming::Response {
+                    id,
+                    result: Ok(result),
+                })
             }
         }
         (None, None) => None,
@@ -57,7 +81,10 @@ pub struct Requests<K> {
 
 impl<K> Default for Requests<K> {
     fn default() -> Self {
-        Self { next: 0, pending: HashMap::new() }
+        Self {
+            next: 0,
+            pending: HashMap::new(),
+        }
     }
 }
 
@@ -97,14 +124,22 @@ mod tests {
     fn parses_the_three_shapes() {
         assert!(matches!(
             parse_line(r#"{"id":1,"result":{"a":1}}"#),
-            Some(Incoming::Response { id: 1, result: Ok(_) })
+            Some(Incoming::Response {
+                id: 1,
+                result: Ok(_)
+            })
         ));
         assert!(matches!(
             parse_line(r#"{"id":2,"error":{"code":-1,"message":"boom"}}"#),
-            Some(Incoming::Response { id: 2, result: Err(RpcError { code: -1, .. }) })
+            Some(Incoming::Response {
+                id: 2,
+                result: Err(RpcError { code: -1, .. })
+            })
         ));
         assert!(matches!(
-            parse_line(r#"{"id":"x","method":"item/commandExecution/requestApproval","params":{}}"#),
+            parse_line(
+                r#"{"id":"x","method":"item/commandExecution/requestApproval","params":{}}"#
+            ),
             Some(Incoming::ServerRequest { .. })
         ));
         assert!(matches!(

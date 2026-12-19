@@ -288,6 +288,18 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(search)
         .child(section)
         .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
+        .child(crate::usage::footer(ws, cx))
+        .when(ws.usage_open, |d| {
+            d.child(
+                // Click-away layer under the card.
+                div()
+                    .id("usage-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_usage(cx))),
+            )
+            .child(crate::usage::card(ws, cx))
+        })
         .child(
             // Resize handle on the right edge.
             div()

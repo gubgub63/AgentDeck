@@ -3,14 +3,17 @@
 
 use std::collections::HashSet;
 
-use agentdeck_core::{AgentEvent, AgentKind, ApprovalDecision, Command, SessionConfig};
+use agentdeck_core::{
+    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, SessionConfig, UsageSnapshot,
+};
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
-use gpui_kit::component::input::{Escape, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::completion::{self, Popup, Token};
 use crate::session::{ApprovalState, Item, Status, Transcript};
 use crate::ui::{self, icon};
 use crate::{session, theme};
@@ -25,6 +28,8 @@ pub enum PaneEvent {
     Resume(ConversationSummary),
     /// The conversation list of this project may have changed.
     Activity(String),
+    /// Fresh subscription limits reported by this session.
+    Usage(UsageSnapshot),
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -48,6 +53,13 @@ pub struct ChatPane {
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<usize>,
     pump: Option<Task<()>>,
+    /// Latest slash commands / skills / agents / MCP of the session (`None` until received).
+    completions: Option<Vec<CompletionItem>>,
+    /// Highlighted row of the autocomplete popup.
+    menu_sel: usize,
+    /// Token whose popup was closed with Esc (stays closed until the token changes).
+    menu_dismissed: Option<(usize, String)>,
+    menu_scroll: ScrollHandle,
     _input_sub: Subscription,
 }
 
@@ -70,7 +82,10 @@ impl ChatPane {
                     this.send(window, cx);
                 }
             }
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                this.menu_sel = 0;
+                cx.notify();
+            }
             _ => {}
         });
         Self {
@@ -88,6 +103,10 @@ impl ChatPane {
             scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
             pump: None,
+            completions: None,
+            menu_sel: 0,
+            menu_dismissed: None,
+            menu_scroll: ScrollHandle::new(),
             _input_sub: sub,
         }
     }
@@ -137,7 +156,10 @@ impl ChatPane {
         self.kind = Some(kind);
         self.project = Some(project.clone());
         self.conv_id = conversation.as_ref().map(|c| c.id.clone());
-        let placeholder = format!("Message {}…", theme::agent_name(kind));
+        self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
+        self.menu_sel = 0;
+        self.menu_dismissed = None;
+        let placeholder = format!("Message {}…  ( / for commands )", theme::agent_name(kind));
         self.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
         let mut config = SessionConfig::new(project.path.clone());
@@ -168,6 +190,14 @@ impl ChatPane {
             })
             .detach();
         }
+        // Debug hook for visual tests: AGENTDECK_PREFILL puts text in the composer.
+        if let Ok(text) = std::env::var("AGENTDECK_PREFILL") {
+            let end = text.len();
+            self.input.update(cx, |s, cx| {
+                s.set_value(text, window, cx);
+                s.set_selected_range(end..end, cx);
+            });
+        }
         self.focus_input(window, cx);
         cx.notify();
     }
@@ -191,6 +221,11 @@ impl ChatPane {
     fn on_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
         if std::env::var_os("AGENTDECK_DEBUG").is_some() {
             eprintln!("[pane {}] {event:?}", self.index);
+        }
+        match &event {
+            AgentEvent::Usage(snap) => cx.emit(PaneEvent::Usage(snap.clone())),
+            AgentEvent::Completions { items } => self.completions = Some(items.clone()),
+            _ => {}
         }
         let stick = self.near_bottom();
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
@@ -250,6 +285,7 @@ impl ChatPane {
         self.kind = None;
         self.project = None;
         self.conv_id = None;
+        self.completions = None;
         self.transcript = Transcript::default();
         cx.notify();
     }
@@ -259,6 +295,77 @@ impl ChatPane {
             let _ = tx.send(Command::Shutdown);
         }
         self.pump = None;
+    }
+
+    // ---- autocomplete ----------------------------------------------------------------
+
+    /// The popup to show right now, with the token it completes.
+    fn menu(&self, window: &Window, cx: &App) -> Option<(Token, Popup)> {
+        self.kind?;
+        let input = self.input.read(cx);
+        if !input.focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let text = input.value();
+        let token = completion::token_at(&text, input.cursor())?;
+        if self.menu_dismissed.as_ref().is_some_and(|(s, q)| *s == token.start && *q == token.query) {
+            return None;
+        }
+        let popup = match &self.completions {
+            None => Popup::Loading,
+            Some(all) => {
+                let items = completion::filter(all, &token);
+                let selected = self.menu_sel.min(items.len().saturating_sub(1));
+                Popup::Items { items, selected }
+            }
+        };
+        Some((token, popup))
+    }
+
+    /// Items the keyboard can act on (menu open and non-empty).
+    fn menu_items(&self, window: &Window, cx: &App) -> Option<(Token, Vec<CompletionItem>, usize)> {
+        match self.menu(window, cx)? {
+            (token, Popup::Items { items, selected }) if !items.is_empty() => Some((token, items, selected)),
+            _ => None,
+        }
+    }
+
+    fn move_menu(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
+        if let Some((_, items, selected)) = self.menu_items(window, cx) {
+            let n = items.len() as isize;
+            self.menu_sel = (selected as isize + delta).rem_euclid(n) as usize;
+            self.menu_scroll.scroll_to_item(self.menu_sel);
+            cx.notify();
+        }
+    }
+
+    /// Replace the typed token with the item's insert text (MCP servers just close the menu).
+    fn accept_completion(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((token, items, _)) = self.menu_items(window, cx) else { return };
+        let Some(item) = items.get(ix) else { return };
+        if item.kind == CompletionKind::McpServer || item.insert.is_empty() {
+            self.menu_dismissed = Some((token.start, token.query));
+        } else {
+            let insert = item.insert.clone();
+            self.input.update(cx, |s, cx| {
+                s.set_selected_range(token.start..token.end, cx);
+                s.replace(insert, window, cx);
+            });
+            self.menu_sel = 0;
+        }
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    fn dismiss_menu(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        match self.menu(window, cx) {
+            Some((token, _)) => {
+                self.menu_dismissed = Some((token.start, token.query));
+                cx.notify();
+                true
+            }
+            None => false,
+        }
     }
 
     // ---- rendering -------------------------------------------------------------------
@@ -427,7 +534,7 @@ impl ChatPane {
         div().flex_1().min_h_0().v_flex().items_center().justify_center().child(col)
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let kind = self.kind;
@@ -484,7 +591,6 @@ impl ChatPane {
 
         let card = div()
             .w_full()
-            .max_w(px(theme::CONTENT_MAX_W))
             .v_flex()
             .gap_1()
             .pt_2()
@@ -506,6 +612,18 @@ impl ChatPane {
                             .h_flex()
                             .items_center()
                             .gap_3()
+                            .when(!has_text && !busy, |d| {
+                                d.child(
+                                    div()
+                                        .h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .text_size(px(theme::TEXT_TINY))
+                                        .text_color(theme::text_faint())
+                                        .child(ui::kbd("/"))
+                                        .child("for commands"),
+                                )
+                            })
                             .when(has_text && !busy, |d| {
                                 d.child(
                                     div()
@@ -523,12 +641,43 @@ impl ChatPane {
                             .child(button),
                     ),
             );
-        div().w_full().flex_none().h_flex().justify_center().px_4().pb_4().pt_1().child(card)
+        let menu = self.menu(window, cx).map(|(token, state)| {
+            let pane = cx.entity().downgrade();
+            let (p1, p2) = (pane.clone(), pane);
+            let pick: completion::OnPick = std::rc::Rc::new(move |ix, window, cx| {
+                p1.update(cx, |this, cx| this.accept_completion(ix, window, cx)).ok();
+            });
+            let hover: completion::OnHover = std::rc::Rc::new(move |ix, _, cx| {
+                p2.update(cx, |this, cx| {
+                    if this.menu_sel != ix {
+                        this.menu_sel = ix;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(relative(1.))
+                .pb_1()
+                .child(completion::popup(state, token.trigger, &self.menu_scroll, self.index, pick, hover))
+        });
+        div()
+            .w_full()
+            .flex_none()
+            .h_flex()
+            .justify_center()
+            .px_4()
+            .pb_4()
+            .pt_1()
+            .child(div().relative().w_full().max_w(px(theme::CONTENT_MAX_W)).child(card).children(menu))
     }
 }
 
 impl Render for ChatPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_session = self.kind.is_some();
         let ring = if self.multi {
             if self.focused {
@@ -561,6 +710,39 @@ impl Render for ChatPane {
                     cx.stop_propagation();
                 }
             }))
+            // Autocomplete keys run in the capture phase, before the input handles them.
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                if this.menu_items(window, cx).is_some() {
+                    this.move_menu(-1, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                if this.menu_items(window, cx).is_some() {
+                    this.move_menu(1, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if let Some((_, _, sel)) = this.menu_items(window, cx) {
+                    this.accept_completion(sel, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, ev: &Enter, window, cx| {
+                if !ev.shift
+                    && !ev.secondary
+                    && let Some((_, _, sel)) = this.menu_items(window, cx)
+                {
+                    this.accept_completion(sel, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.dismiss_menu(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Escape, _, cx| {
                 if let Some(id) = this.pending_approval() {
                     this.approve(id, ApprovalDecision::Deny { message: None }, cx);
@@ -575,10 +757,35 @@ impl Render for ChatPane {
                     .min_h_0()
                     .v_flex()
                     .child(self.render_messages(cx))
-                    .child(self.render_composer(cx))
+                    .child(self.render_composer(window, cx))
                     .into_any_element()
             } else {
                 self.render_empty(cx).into_any_element()
             })
     }
+}
+
+/// Fake autocomplete list for visual tests (`AGENTDECK_FAKE_USAGE=1`).
+fn fake_completions(kind: AgentKind) -> Vec<CompletionItem> {
+    let item = |ck: CompletionKind, name: &str, hint: Option<&str>, desc: &str, status: Option<&str>| CompletionItem {
+        kind: ck,
+        name: name.into(),
+        description: desc.into(),
+        argument_hint: hint.map(Into::into),
+        insert: format!("{}{name} ", if ck == CompletionKind::Skill && kind == AgentKind::Codex { '$' } else { '/' }),
+        status: status.map(Into::into),
+    };
+    vec![
+        item(CompletionKind::Command, "compact", Some("[instructions]"), "Clear history but keep a summary", None),
+        item(CompletionKind::Command, "clear", None, "Start a new conversation with empty context", None),
+        item(CompletionKind::Command, "usage", None, "Show plan usage limits", None),
+        item(CompletionKind::Command, "model", Some("[model]"), "Set the AI model for the current session", None),
+        item(CompletionKind::Skill, "impeccable", Some("[craft|shape|audit]"), "Design, redesign and polish frontend interfaces", None),
+        item(CompletionKind::Skill, "simplify", None, "Review changed code for reuse and quality, then fix", None),
+        item(CompletionKind::Agent, "Explore", None, "Read-only search agent for broad fan-out searches", None),
+        item(CompletionKind::McpPrompt, "mcp__github__create_issue", Some("<title>"), "Create a GitHub issue", None),
+        item(CompletionKind::McpServer, "context7", None, "MCP server", Some("connected")),
+        item(CompletionKind::McpServer, "figma", None, "MCP server", Some("needs-auth")),
+        item(CompletionKind::McpServer, "datadog", None, "MCP server", Some("failed")),
+    ]
 }

@@ -107,11 +107,86 @@ pub enum AgentEvent {
     ApprovalRequested(ApprovalRequest),
     /// Subscription usage info, as the CLI reports it (shape differs per agent).
     RateLimit { info: Value },
+    /// Normalized subscription limits (sent alongside `RateLimit` when they can be parsed).
+    Usage(UsageSnapshot),
+    /// What the user can invoke in this session: slash commands, skills, agents,
+    /// MCP prompts and servers. Sent once shortly after start (may be refreshed later).
+    Completions { items: Vec<CompletionItem> },
     TurnCompleted { is_error: bool, error: Option<String> },
     /// Non fatal problem reported by the agent or the backend.
     Error { message: String },
     /// The child process ended; no more events after this.
     Exited { code: Option<i32> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Severity {
+    #[default]
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// One rate-limit window of a subscription (e.g. Claude's 5-hour session, a weekly cap).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    /// Short human label: "Session", "Weekly", "Monthly"...
+    pub label: String,
+    /// 0–100.
+    pub used_percent: f32,
+    /// When the window resets, Unix milliseconds.
+    pub resets_at_ms: Option<i64>,
+    pub severity: Severity,
+}
+
+/// Subscription limits of one agent at a point in time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    pub agent: AgentKind,
+    /// Plan name if known ("pro", "max", "plus", "free"...).
+    pub plan: Option<String>,
+    /// Most constraining first is not required; the UI picks the max.
+    pub windows: Vec<UsageWindow>,
+    pub fetched_at_ms: i64,
+}
+
+impl UsageSnapshot {
+    /// The window closest to its limit, if any.
+    pub fn tightest(&self) -> Option<&UsageWindow> {
+        self.windows.iter().max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompletionKind {
+    /// Built-in or custom slash command.
+    Command,
+    Skill,
+    /// A subagent the user can address.
+    Agent,
+    /// An MCP prompt exposed as a command.
+    McpPrompt,
+    /// An MCP server (informational: shows its status).
+    McpServer,
+}
+
+/// One entry of the composer's autocomplete menu.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompletionItem {
+    pub kind: CompletionKind,
+    /// Name without trigger character, e.g. `compact`, `impeccable`, `context7`.
+    pub name: String,
+    /// One-line description (may be empty).
+    pub description: String,
+    /// Arguments hint shown after the name, e.g. `[instructions]`.
+    pub argument_hint: Option<String>,
+    /// Text to put in the composer when chosen, e.g. `/compact ` or `$impeccable `.
+    /// Sending that text as a normal message makes the backend invoke it.
+    pub insert: String,
+    /// For MCP servers: connection status ("connected", "needs-auth", "failed"...).
+    pub status: Option<String>,
 }
 
 /// A running session: send commands, receive events.
@@ -127,7 +202,14 @@ pub trait AgentBackend: Send + Sync {
     /// Spawn the agent's CLI and return the session channels.
     /// Must be called inside a tokio runtime.
     fn start(&self, config: SessionConfig) -> anyhow::Result<SessionHandle>;
+
+    /// Read the subscription limits without starting a conversation and without
+    /// spending quota (spawns the CLI briefly). Must be awaited inside a tokio runtime.
+    fn fetch_usage(&self) -> BoxFuture<anyhow::Result<UsageSnapshot>>;
 }
+
+/// Boxed `Send` future, so `AgentBackend` stays object safe.
+pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'static>>;
 
 #[cfg(test)]
 mod tests {

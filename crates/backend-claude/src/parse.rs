@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agentdeck_core::{AgentEvent, ApprovalDecision, ApprovalRequest};
+use agentdeck_core::{AgentEvent, ApprovalDecision, ApprovalRequest, CompletionItem};
+
+use crate::{completions, usage};
 use serde_json::{Value, json};
 
 /// What we remember about a pending `can_use_tool` request so the reply can echo it.
@@ -16,16 +18,28 @@ pub struct Pending {
 
 pub type PendingMap = Arc<Mutex<HashMap<String, Pending>>>;
 
+/// Request ids of the control requests sent at session start (answers are routed by id).
+pub const INIT_REQUEST_ID: &str = "agentdeck-init";
+pub const MCP_REQUEST_ID: &str = "agentdeck-mcp";
+
 /// Stateful line mapper (state: session announced once, pending approvals).
 #[derive(Debug)]
 pub struct Mapper {
     started: bool,
     pending: PendingMap,
+    /// Autocomplete items from `initialize` / `mcp_status`, re-sent in full on each answer.
+    init_items: Vec<CompletionItem>,
+    mcp_items: Vec<CompletionItem>,
 }
 
 impl Mapper {
     pub fn new(pending: PendingMap) -> Self {
-        Self { started: false, pending }
+        Self {
+            started: false,
+            pending,
+            init_items: vec![],
+            mcp_items: vec![],
+        }
     }
 
     pub fn map_line(&mut self, line: &str) -> Vec<AgentEvent> {
@@ -35,7 +49,9 @@ impl Mapper {
         }
         match serde_json::from_str::<Value>(line) {
             Ok(v) => self.map_value(&v),
-            Err(e) => vec![AgentEvent::Error { message: format!("malformed line from claude: {e}") }],
+            Err(e) => vec![AgentEvent::Error {
+                message: format!("malformed line from claude: {e}"),
+            }],
         }
     }
 
@@ -66,7 +82,9 @@ impl Mapper {
                     && let Some(t) = ev["delta"]["text"].as_str()
                     && !t.is_empty()
                 {
-                    out.push(AgentEvent::TextDelta { text: t.to_string() });
+                    out.push(AgentEvent::TextDelta {
+                        text: t.to_string(),
+                    });
                 }
             }
             Some("assistant") => {
@@ -113,11 +131,17 @@ impl Mapper {
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                         .unwrap_or_else(|| summarize_input(&tool, &input));
-                    let suggestions = req.get("permission_suggestions").filter(|s| !s.is_null()).cloned();
-                    self.pending
-                        .lock()
-                        .unwrap()
-                        .insert(request_id.clone(), Pending { input: input.clone(), suggestions });
+                    let suggestions = req
+                        .get("permission_suggestions")
+                        .filter(|s| !s.is_null())
+                        .cloned();
+                    self.pending.lock().unwrap().insert(
+                        request_id.clone(),
+                        Pending {
+                            input: input.clone(),
+                            suggestions,
+                        },
+                    );
                     out.push(AgentEvent::ApprovalRequested(ApprovalRequest {
                         request_id,
                         tool,
@@ -127,7 +151,13 @@ impl Mapper {
                 }
             }
             Some("rate_limit_event") => {
-                out.push(AgentEvent::RateLimit { info: v["rate_limit_info"].clone() });
+                out.push(AgentEvent::RateLimit {
+                    info: v["rate_limit_info"].clone(),
+                });
+                if let Some(u) = usage::from_rate_limit_info(&v["rate_limit_info"], usage::now_ms())
+                {
+                    out.push(AgentEvent::Usage(u));
+                }
             }
             Some("result") => {
                 let is_error = v["is_error"].as_bool().unwrap_or(false)
@@ -142,7 +172,22 @@ impl Mapper {
                 };
                 out.push(AgentEvent::TurnCompleted { is_error, error });
             }
-            // control_response (ack of our interrupt), keep_alive, unknown: ignored.
+            Some("control_response") => {
+                let resp = &v["response"];
+                let id = resp["request_id"].as_str().unwrap_or_default();
+                let body = &resp["response"];
+                if resp["subtype"] == "success" && (id == INIT_REQUEST_ID || id == MCP_REQUEST_ID) {
+                    if id == INIT_REQUEST_ID {
+                        self.init_items = completions::from_initialize(body);
+                    } else {
+                        self.mcp_items = completions::from_mcp_status(body);
+                    }
+                    let mut items = self.init_items.clone();
+                    items.extend(self.mcp_items.iter().cloned());
+                    out.push(AgentEvent::Completions { items });
+                }
+            }
+            // ack of our interrupt, keep_alive, unknown: ignored.
             _ => {}
         }
         out
@@ -166,7 +211,14 @@ fn flatten_content(c: &Value) -> String {
 }
 
 fn summarize_input(tool: &str, input: &Value) -> String {
-    for key in ["command", "file_path", "path", "url", "pattern", "description"] {
+    for key in [
+        "command",
+        "file_path",
+        "path",
+        "url",
+        "pattern",
+        "description",
+    ] {
         if let Some(s) = input[key].as_str() {
             return format!("{tool}: {s}");
         }
@@ -180,11 +232,21 @@ pub fn user_message_line(text: &str) -> String {
     json!({"type":"user","message":{"role":"user","content":text}}).to_string()
 }
 
-pub fn interrupt_line(request_id: &str) -> String {
-    json!({"type":"control_request","request_id":request_id,"request":{"subtype":"interrupt"}}).to_string()
+pub fn control_request_line(request_id: &str, subtype: &str) -> String {
+    json!({"type":"control_request","request_id":request_id,"request":{"subtype":subtype}})
+        .to_string()
 }
 
-pub fn approval_line(request_id: &str, decision: &ApprovalDecision, pending: Option<&Pending>) -> String {
+pub fn interrupt_line(request_id: &str) -> String {
+    json!({"type":"control_request","request_id":request_id,"request":{"subtype":"interrupt"}})
+        .to_string()
+}
+
+pub fn approval_line(
+    request_id: &str,
+    decision: &ApprovalDecision,
+    pending: Option<&Pending>,
+) -> String {
     let response = match decision {
         ApprovalDecision::Allow | ApprovalDecision::AllowForSession => {
             let mut r = json!({
@@ -220,38 +282,86 @@ mod tests {
 
     #[test]
     fn text_turn() {
-        let (evs, _) = run(include_str!("../../../docs/fixtures/claude-text-turn.jsonl"));
-        assert!(matches!(&evs[0], AgentEvent::SessionStarted { model: Some(_), .. }));
-        assert_eq!(evs.iter().filter(|e| matches!(e, AgentEvent::SessionStarted { .. })).count(), 1);
+        let (evs, _) = run(include_str!(
+            "../../../docs/fixtures/claude-text-turn.jsonl"
+        ));
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::SessionStarted { model: Some(_), .. }
+        ));
+        assert_eq!(
+            evs.iter()
+                .filter(|e| matches!(e, AgentEvent::SessionStarted { .. }))
+                .count(),
+            1
+        );
         let deltas: String = evs
             .iter()
-            .filter_map(|e| if let AgentEvent::TextDelta { text } = e { Some(text.as_str()) } else { None })
+            .filter_map(|e| {
+                if let AgentEvent::TextDelta { text } = e {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
             .collect();
         assert_eq!(deltas, "pong");
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::AssistantMessage { text } if text == "pong")));
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::RateLimit { .. })));
-        assert!(matches!(evs.last().unwrap(), AgentEvent::TurnCompleted { is_error: false, error: None }));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::AssistantMessage { text } if text == "pong"))
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::RateLimit { .. }))
+        );
+        assert!(matches!(
+            evs.last().unwrap(),
+            AgentEvent::TurnCompleted {
+                is_error: false,
+                error: None
+            }
+        ));
     }
 
     #[test]
     fn approval_turn() {
-        let (evs, pending) = run(include_str!("../../../docs/fixtures/claude-approval-turn.jsonl"));
+        let (evs, pending) = run(include_str!(
+            "../../../docs/fixtures/claude-approval-turn.jsonl"
+        ));
         let req = evs
             .iter()
-            .find_map(|e| if let AgentEvent::ApprovalRequested(r) = e { Some(r) } else { None })
+            .find_map(|e| {
+                if let AgentEvent::ApprovalRequested(r) = e {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
             .expect("approval request");
         assert_eq!(req.tool, "Write");
         assert!(!req.description.is_empty());
         assert!(pending.lock().unwrap().contains_key(&req.request_id));
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolCall { name, .. } if name == "Write")));
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolResult { .. })));
-        assert!(matches!(evs.last().unwrap(), AgentEvent::TurnCompleted { .. }));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::ToolCall { name, .. } if name == "Write"))
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::ToolResult { .. }))
+        );
+        assert!(matches!(
+            evs.last().unwrap(),
+            AgentEvent::TurnCompleted { .. }
+        ));
     }
 
     #[test]
     fn robust_to_garbage() {
         let mut m = Mapper::new(Default::default());
-        assert!(matches!(m.map_line("not json")[0], AgentEvent::Error { .. }));
+        assert!(matches!(
+            m.map_line("not json")[0],
+            AgentEvent::Error { .. }
+        ));
         assert!(m.map_line("{\"type\":\"whatever\"}").is_empty());
         assert!(m.map_line("{}").is_empty());
         assert!(m.map_line("[1,2]").is_empty());
@@ -266,19 +376,63 @@ mod tests {
     }
 
     #[test]
+    fn control_responses_become_completions() {
+        let mut m = Mapper::new(Default::default());
+        let init = r#"{"type":"control_response","response":{"subtype":"success","request_id":"agentdeck-init","response":{"commands":[{"name":"usage","description":"Show usage","builtin":true}],"agents":[]}}}"#;
+        let mcp = r#"{"type":"control_response","response":{"subtype":"success","request_id":"agentdeck-mcp","response":{"mcpServers":[{"name":"s","status":"connected"}]}}}"#;
+        let a = m.map_line(init);
+        assert!(matches!(&a[0], AgentEvent::Completions { items } if items.len() == 1));
+        let b = m.map_line(mcp);
+        assert!(matches!(&b[0], AgentEvent::Completions { items } if items.len() == 2));
+        assert!(
+            !a.iter()
+                .chain(&b)
+                .any(|e| matches!(e, AgentEvent::SessionStarted { .. }))
+        );
+        // unrelated control responses (interrupt ack) stay silent
+        let ack = r#"{"type":"control_response","response":{"subtype":"success","request_id":"zzz","response":{}}}"#;
+        assert!(m.map_line(ack).is_empty());
+    }
+
+    #[test]
+    fn rate_limit_event_also_emits_usage() {
+        let (evs, _) = run(include_str!(
+            "../../../docs/fixtures/claude-text-turn.jsonl"
+        ));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::Usage(_))));
+    }
+
+    #[test]
     fn approval_lines() {
-        let p = Pending { input: json!({"a":1}), suggestions: Some(json!([{"type":"addRules"}])) };
-        let v: Value = serde_json::from_str(&approval_line("r1", &ApprovalDecision::Allow, Some(&p))).unwrap();
+        let p = Pending {
+            input: json!({"a":1}),
+            suggestions: Some(json!([{"type":"addRules"}])),
+        };
+        let v: Value =
+            serde_json::from_str(&approval_line("r1", &ApprovalDecision::Allow, Some(&p))).unwrap();
         assert_eq!(v["response"]["request_id"], "r1");
         assert_eq!(v["response"]["response"]["behavior"], "allow");
         assert_eq!(v["response"]["response"]["updatedInput"]["a"], 1);
-        assert!(v["response"]["response"].get("updatedPermissions").is_none());
-        let v: Value =
-            serde_json::from_str(&approval_line("r1", &ApprovalDecision::AllowForSession, Some(&p))).unwrap();
-        assert_eq!(v["response"]["response"]["updatedPermissions"][0]["type"], "addRules");
+        assert!(
+            v["response"]["response"]
+                .get("updatedPermissions")
+                .is_none()
+        );
         let v: Value = serde_json::from_str(&approval_line(
             "r1",
-            &ApprovalDecision::Deny { message: Some("no".into()) },
+            &ApprovalDecision::AllowForSession,
+            Some(&p),
+        ))
+        .unwrap();
+        assert_eq!(
+            v["response"]["response"]["updatedPermissions"][0]["type"],
+            "addRules"
+        );
+        let v: Value = serde_json::from_str(&approval_line(
+            "r1",
+            &ApprovalDecision::Deny {
+                message: Some("no".into()),
+            },
             None,
         ))
         .unwrap();

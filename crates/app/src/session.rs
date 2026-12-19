@@ -121,6 +121,8 @@ impl Transcript {
     /// Fold one backend event into the transcript.
     pub fn apply(&mut self, event: AgentEvent) {
         match event {
+            // Handled by the usage indicator / composer autocomplete (TODO).
+            AgentEvent::Usage(_) | AgentEvent::Completions { .. } => {}
             AgentEvent::SessionStarted { session_id, model } => {
                 self.session_id = Some(session_id);
                 self.model = model.or(self.model.take());

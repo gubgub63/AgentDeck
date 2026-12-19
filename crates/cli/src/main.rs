@@ -2,7 +2,7 @@
 //!
 //! agentdeck-cli --agent claude|codex [--model M] [--cwd DIR] [--resume ID]
 //!               [--permission ask|accept-edits|plan] [--auto-approve]
-//!               [--prompt TEXT ...]
+//!               [--prompt TEXT ...] [--usage] [--list-completions]
 //!
 //! With one or more --prompt, sends them one turn after another and exits.
 //! Without, reads one prompt per stdin line. Approvals are asked on stdin
@@ -21,6 +21,8 @@ struct Args {
     config: SessionConfig,
     auto_approve: bool,
     prompts: Vec<String>,
+    usage: bool,
+    list_completions: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -28,6 +30,7 @@ fn parse_args() -> Result<Args> {
     let mut config = SessionConfig::new(std::env::current_dir()?);
     let mut auto_approve = false;
     let mut prompts = Vec::new();
+    let (mut usage, mut list_completions) = (false, false);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().with_context(|| format!("missing value for {a}"));
@@ -46,10 +49,19 @@ fn parse_args() -> Result<Args> {
             }
             "--auto-approve" => auto_approve = true,
             "--prompt" => prompts.push(val()?),
+            "--usage" => usage = true,
+            "--list-completions" => list_completions = true,
             other => bail!("unknown argument {other}"),
         }
     }
-    Ok(Args { agent: agent.context("--agent claude|codex is required")?, config, auto_approve, prompts })
+    Ok(Args {
+        agent: agent.context("--agent claude|codex is required")?,
+        config,
+        auto_approve,
+        prompts,
+        usage,
+        list_completions,
+    })
 }
 
 #[tokio::main]
@@ -60,6 +72,11 @@ async fn main() -> Result<()> {
         "codex" => Box::new(agentdeck_codex::CodexBackend::default()),
         other => bail!("unknown agent {other}"),
     };
+    if args.usage {
+        let snap = backend.fetch_usage().await?;
+        println!("{}", serde_json::to_string_pretty(&snap)?);
+        return Ok(());
+    }
     let mut session = backend.start(args.config)?;
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
 
@@ -112,6 +129,14 @@ async fn main() -> Result<()> {
                     AgentEvent::Exited { code } => {
                         println!("[exited] {code:?}");
                         break;
+                    }
+                    AgentEvent::Completions { items } => {
+                        println!("[completions] {} items", items.len());
+                        if args.list_completions {
+                            for i in items {
+                                println!("  {:?} {} {:?} {}", i.kind, i.name, i.status, i.description);
+                            }
+                        }
                     }
                     other => println!("[{}]", serde_json::to_string(&other)?),
                 }

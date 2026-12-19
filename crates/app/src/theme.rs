@@ -67,6 +67,10 @@ pub fn bg_hover() -> Hsla {
 pub fn bg_selected() -> Hsla {
     white(0.09)
 }
+/// Floating menus (autocomplete).
+pub fn popover() -> Hsla {
+    hex(0x232428)
+}
 pub fn border() -> Hsla {
     white(0.08)
 }
@@ -88,6 +92,11 @@ pub fn primary() -> Hsla {
 }
 pub fn on_primary() -> Hsla {
     hex(0x151618)
+}
+
+/// Usage ring at normal severity: a muted light accent.
+pub fn usage_normal() -> Hsla {
+    hex(0xA9ABB3)
 }
 
 pub fn green() -> Hsla {

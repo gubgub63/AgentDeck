@@ -32,21 +32,39 @@ pub fn map_notification(method: &str, params: &Value) -> Vec<AgentEvent> {
     match method {
         "turn/started" => vec![AgentEvent::TurnStarted],
         "item/agentMessage/delta" => match str_at(params, &["delta"]) {
-            Some(t) if !t.is_empty() => vec![AgentEvent::TextDelta { text: t.to_string() }],
+            Some(t) if !t.is_empty() => vec![AgentEvent::TextDelta {
+                text: t.to_string(),
+            }],
             _ => vec![],
         },
         "item/started" => map_item_started(params.get("item")),
         "item/completed" => map_item_completed(params.get("item")),
-        "account/rateLimits/updated" => vec![AgentEvent::RateLimit { info: params.clone() }],
+        "account/rateLimits/updated" => {
+            let mut v = vec![AgentEvent::RateLimit {
+                info: params.clone(),
+            }];
+            if let Some(u) = params
+                .get("rateLimits")
+                .and_then(|rl| crate::extras::usage_from_rate_limits(rl, crate::extras::now_ms()))
+            {
+                v.push(AgentEvent::Usage(u));
+            }
+            v
+        }
         "error" => {
             // `willRetry: true` errors are transient (the agent retries); still surface them.
             let msg = str_at(params, &["error", "message"]).unwrap_or("unknown error");
-            vec![AgentEvent::Error { message: msg.to_string() }]
+            vec![AgentEvent::Error {
+                message: msg.to_string(),
+            }]
         }
         "turn/completed" => {
             let failed = str_at(params, &["turn", "status"]) == Some("failed");
             let error = str_at(params, &["turn", "error", "message"]).map(str::to_string);
-            vec![AgentEvent::TurnCompleted { is_error: failed, error }]
+            vec![AgentEvent::TurnCompleted {
+                is_error: failed,
+                error,
+            }]
         }
         _ => vec![],
     }
@@ -60,7 +78,11 @@ fn map_item_started(item: Option<&Value>) -> Vec<AgentEvent> {
     if !TOOL_ITEMS.contains(&ty) {
         return vec![];
     }
-    vec![AgentEvent::ToolCall { id: id.to_string(), name: ty.to_string(), input: item.clone() }]
+    vec![AgentEvent::ToolCall {
+        id: id.to_string(),
+        name: ty.to_string(),
+        input: item.clone(),
+    }]
 }
 
 fn map_item_completed(item: Option<&Value>) -> Vec<AgentEvent> {
@@ -71,7 +93,9 @@ fn map_item_completed(item: Option<&Value>) -> Vec<AgentEvent> {
     if ty == "agentMessage" {
         // Both "commentary" and "final_answer" phases are visible text.
         return match str_at(item, &["text"]) {
-            Some(t) if !t.is_empty() => vec![AgentEvent::AssistantMessage { text: t.to_string() }],
+            Some(t) if !t.is_empty() => vec![AgentEvent::AssistantMessage {
+                text: t.to_string(),
+            }],
             _ => vec![],
         };
     }
@@ -79,8 +103,13 @@ fn map_item_completed(item: Option<&Value>) -> Vec<AgentEvent> {
         return vec![];
     }
     let status = str_at(item, &["status"]).unwrap_or("");
-    let is_error = matches!(status, "failed" | "declined") || item.get("error").is_some_and(|e| !e.is_null());
-    vec![AgentEvent::ToolResult { id: id.to_string(), output: tool_output(ty, item), is_error }]
+    let is_error =
+        matches!(status, "failed" | "declined") || item.get("error").is_some_and(|e| !e.is_null());
+    vec![AgentEvent::ToolResult {
+        id: id.to_string(),
+        output: tool_output(ty, item),
+        is_error,
+    }]
 }
 
 fn tool_output(ty: &str, item: &Value) -> String {
@@ -109,13 +138,22 @@ fn tool_output(ty: &str, item: &Value) -> String {
                         .collect()
                 })
                 .unwrap_or_default();
-            if lines.is_empty() { str_at(item, &["status"]).unwrap_or("").to_string() } else { lines.join("\n") }
+            if lines.is_empty() {
+                str_at(item, &["status"]).unwrap_or("").to_string()
+            } else {
+                lines.join("\n")
+            }
         }
         "mcpToolCall" => {
             if let Some(e) = item.get("error").filter(|e| !e.is_null()) {
-                return str_at(e, &["message"]).map(str::to_string).unwrap_or_else(|| e.to_string());
+                return str_at(e, &["message"])
+                    .map(str::to_string)
+                    .unwrap_or_else(|| e.to_string());
             }
-            item.get("result").filter(|r| !r.is_null()).map(Value::to_string).unwrap_or_default()
+            item.get("result")
+                .filter(|r| !r.is_null())
+                .map(Value::to_string)
+                .unwrap_or_default()
         }
         _ => str_at(item, &["status"]).unwrap_or("").to_string(),
     }
@@ -124,7 +162,11 @@ fn tool_output(ty: &str, item: &Value) -> String {
 fn kind_name(k: &Value) -> String {
     match k {
         Value::String(s) => s.clone(),
-        Value::Object(o) => o.get("type").and_then(Value::as_str).unwrap_or("change").to_string(),
+        Value::Object(o) => o
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("change")
+            .to_string(),
         _ => String::new(),
     }
 }
@@ -153,7 +195,10 @@ pub fn map_server_request(
         "item/commandExecution/requestApproval" => (
             ApprovalKind::Command,
             "commandExecution",
-            str_at(params, &["command"]).or(str_at(params, &["reason"])).unwrap_or("command").to_string(),
+            str_at(params, &["command"])
+                .or(str_at(params, &["reason"]))
+                .unwrap_or("command")
+                .to_string(),
         ),
         "item/fileChange/requestApproval" => (
             ApprovalKind::FileChange,
@@ -166,13 +211,20 @@ pub fn map_server_request(
         "item/permissions/requestApproval" => (
             ApprovalKind::Permissions,
             "permissions",
-            str_at(params, &["reason"]).unwrap_or("additional permissions").to_string(),
+            str_at(params, &["reason"])
+                .unwrap_or("additional permissions")
+                .to_string(),
         ),
         "execCommandApproval" => {
             let cmd = params
                 .get("command")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
                 .filter(|s| !s.is_empty())
                 .or_else(|| str_at(params, &["reason"]).map(str::to_string))
                 .unwrap_or_else(|| "command".into());
@@ -181,11 +233,21 @@ pub fn map_server_request(
         "applyPatchApproval" => (
             ApprovalKind::LegacyPatch,
             "fileChange",
-            str_at(params, &["reason"]).unwrap_or("file changes").to_string(),
+            str_at(params, &["reason"])
+                .unwrap_or("file changes")
+                .to_string(),
         ),
         _ => return None,
     };
-    Some((kind, ApprovalRequest { request_id, tool: tool.into(), description, input: params.clone() }))
+    Some((
+        kind,
+        ApprovalRequest {
+            request_id,
+            tool: tool.into(),
+            description,
+            input: params.clone(),
+        },
+    ))
 }
 
 /// Build the JSON-RPC `result` for an approval decision.
@@ -257,14 +319,30 @@ mod tests {
         assert!(matches!(evs.first(), Some(AgentEvent::TurnStarted)));
         let text: String = evs
             .iter()
-            .filter_map(|e| if let AgentEvent::TextDelta { text } = e { Some(text.as_str()) } else { None })
+            .filter_map(|e| {
+                if let AgentEvent::TextDelta { text } = e {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
             .collect();
         assert_eq!(text.trim(), "pong");
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::AssistantMessage { text } if text.trim() == "pong")));
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::RateLimit { .. })));
+        assert!(
+            evs.iter().any(
+                |e| matches!(e, AgentEvent::AssistantMessage { text } if text.trim() == "pong")
+            )
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::RateLimit { .. }))
+        );
         assert!(matches!(
             evs.last(),
-            Some(AgentEvent::TurnCompleted { is_error: false, error: None })
+            Some(AgentEvent::TurnCompleted {
+                is_error: false,
+                error: None
+            })
         ));
     }
 
@@ -276,7 +354,10 @@ mod tests {
         assert!(req.tool == "commandExecution" || req.tool == "fileChange");
         assert!(!req.description.is_empty());
         assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolCall { .. })));
-        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolResult { .. })));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AgentEvent::ToolResult { .. }))
+        );
         assert!(matches!(evs.last(), Some(AgentEvent::TurnCompleted { .. })));
     }
 
@@ -288,11 +369,19 @@ mod tests {
             json!({"decision": "accept"})
         );
         assert_eq!(
-            approval_result(&ApprovalKind::FileChange, &ApprovalDecision::AllowForSession, &p),
+            approval_result(
+                &ApprovalKind::FileChange,
+                &ApprovalDecision::AllowForSession,
+                &p
+            ),
             json!({"decision": "acceptForSession"})
         );
         assert_eq!(
-            approval_result(&ApprovalKind::Command, &ApprovalDecision::Deny { message: None }, &p),
+            approval_result(
+                &ApprovalKind::Command,
+                &ApprovalDecision::Deny { message: None },
+                &p
+            ),
             json!({"decision": "decline"})
         );
         assert_eq!(
@@ -306,13 +395,18 @@ mod tests {
 
     #[test]
     fn errors_and_failures() {
-        let e = map_notification("error", &json!({"error": {"message": "nope"}, "willRetry": false}));
+        let e = map_notification(
+            "error",
+            &json!({"error": {"message": "nope"}, "willRetry": false}),
+        );
         assert!(matches!(&e[0], AgentEvent::Error { message } if message == "nope"));
         let t = map_notification(
             "turn/completed",
             &json!({"turn": {"status": "failed", "error": {"message": "bad"}}}),
         );
-        assert!(matches!(&t[0], AgentEvent::TurnCompleted { is_error: true, error: Some(m) } if m == "bad"));
+        assert!(
+            matches!(&t[0], AgentEvent::TurnCompleted { is_error: true, error: Some(m) } if m == "bad")
+        );
     }
 
     #[test]
@@ -329,6 +423,9 @@ mod tests {
             "item/completed",
             &json!({"item": {"type": "commandExecution", "id": "c1", "status": "declined", "aggregatedOutput": ""}}),
         );
-        assert!(matches!(&ev[0], AgentEvent::ToolResult { is_error: true, .. }));
+        assert!(matches!(
+            &ev[0],
+            AgentEvent::ToolResult { is_error: true, .. }
+        ));
     }
 }

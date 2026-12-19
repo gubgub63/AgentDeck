@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use agentdeck_core::{
-    AgentEvent, AgentKind, ApprovalDecision, Command, PermissionLevel, SessionConfig, SessionHandle,
+    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, PermissionLevel,
+    SessionConfig, SessionHandle,
 };
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 
+use crate::extras::{self, Skill};
 use crate::mapping::{self, ApprovalKind};
 use crate::rpc::{self, Incoming, Requests};
 
@@ -23,6 +25,8 @@ enum Pending {
     ThreadStart,
     ThreadResume,
     TurnStart,
+    SkillsList,
+    McpStatusList,
     Other,
 }
 
@@ -73,7 +77,11 @@ pub fn start(bin: PathBuf, config: SessionConfig) -> anyhow::Result<SessionHandl
     });
 
     tokio::spawn(run(child, stdin, config, cmd_rx, line_rx, ev_tx));
-    Ok(SessionHandle { kind: AgentKind::Codex, commands: cmd_tx, events: ev_rx })
+    Ok(SessionHandle {
+        kind: AgentKind::Codex,
+        commands: cmd_tx,
+        events: ev_rx,
+    })
 }
 
 enum Line {
@@ -91,6 +99,11 @@ struct Driver {
     thread_id: Option<String>,
     turn_id: Option<String>,
     queue: VecDeque<Command>,
+    /// Known skills (for `$name` detection) and the autocomplete items built from `skills/list`
+    /// and `mcpServerStatus/list`.
+    skills: Vec<Skill>,
+    skill_items: Vec<CompletionItem>,
+    mcp_items: Vec<CompletionItem>,
     /// Server requests awaiting a user decision: jsonrpc id string -> (raw id, kind, params).
     approvals: HashMap<String, (Value, ApprovalKind, Value)>,
 }
@@ -112,6 +125,9 @@ async fn run(
         thread_id: None,
         turn_id: None,
         queue: VecDeque::new(),
+        skills: Vec::new(),
+        skill_items: Vec::new(),
+        mcp_items: Vec::new(),
         approvals: HashMap::new(),
     };
     let init = d.reqs.request(
@@ -136,7 +152,8 @@ async fn run(
     }
     let _ = d.stdin.shutdown().await;
     drop(d.stdin);
-    let code = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await {
+    let code = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await
+    {
         Ok(Ok(s)) => s.code(),
         _ => {
             let _ = child.kill().await;
@@ -149,6 +166,12 @@ async fn run(
 impl Driver {
     fn emit(&self, e: AgentEvent) {
         let _ = self.events.send(e);
+    }
+
+    fn emit_completions(&self) {
+        let mut items = self.skill_items.clone();
+        items.extend(self.mcp_items.iter().cloned());
+        self.emit(AgentEvent::Completions { items });
     }
 
     async fn write(&mut self, line: &str) {
@@ -175,11 +198,13 @@ impl Driver {
         }
         match cmd {
             Command::SendMessage(text) => {
-                let Some(thread) = self.thread_id.clone() else { return };
+                let Some(thread) = self.thread_id.clone() else {
+                    return;
+                };
                 self.send_request(
                     Pending::TurnStart,
                     "turn/start",
-                    json!({"threadId": thread, "input": [{"type": "text", "text": text}]}),
+                    json!({"threadId": thread, "input": extras::turn_input(&text, &self.skills)}),
                 )
                 .await;
             }
@@ -193,7 +218,10 @@ impl Driver {
                     .await;
                 }
             }
-            Command::Approve { request_id, decision } => self.approve(&request_id, &decision).await,
+            Command::Approve {
+                request_id,
+                decision,
+            } => self.approve(&request_id, &decision).await,
             Command::Shutdown => {}
         }
     }
@@ -204,7 +232,9 @@ impl Driver {
                 let line = rpc::response(&id, mapping::approval_result(&kind, decision, &params));
                 self.write(&line).await;
             }
-            None => self.emit(AgentEvent::Error { message: format!("unknown approval request {request_id}") }),
+            None => self.emit(AgentEvent::Error {
+                message: format!("unknown approval request {request_id}"),
+            }),
         }
     }
 
@@ -220,11 +250,16 @@ impl Driver {
             Some(Incoming::ServerRequest { id, method, params }) => {
                 match mapping::map_server_request(&id, &method, &params) {
                     Some((kind, req)) => {
-                        self.approvals.insert(req.request_id.clone(), (id, kind, params));
+                        self.approvals
+                            .insert(req.request_id.clone(), (id, kind, params));
                         self.emit(AgentEvent::ApprovalRequested(req));
                     }
                     None => {
-                        let line = rpc::error_response(&id, -32601, &format!("unsupported request: {method}"));
+                        let line = rpc::error_response(
+                            &id,
+                            -32601,
+                            &format!("unsupported request: {method}"),
+                        );
                         self.write(&line).await;
                     }
                 }
@@ -244,13 +279,20 @@ impl Driver {
     }
 
     async fn handle_response(&mut self, id: i64, result: Result<Value, rpc::RpcError>) {
-        let Some(kind) = self.reqs.take(id) else { return };
+        let Some(kind) = self.reqs.take(id) else {
+            return;
+        };
         let result = match result {
             Ok(v) => v,
             Err(e) => {
-                self.emit(AgentEvent::Error { message: format!("{:?} failed: {}", kind, e.message) });
+                self.emit(AgentEvent::Error {
+                    message: format!("{:?} failed: {}", kind, e.message),
+                });
                 if matches!(kind, Pending::TurnStart) {
-                    self.emit(AgentEvent::TurnCompleted { is_error: true, error: Some(e.message) });
+                    self.emit(AgentEvent::TurnCompleted {
+                        is_error: true,
+                        error: Some(e.message),
+                    });
                 }
                 return;
             }
@@ -261,34 +303,69 @@ impl Driver {
                 self.write(&n).await;
                 match self.model.clone() {
                     Some(_) => self.open_thread().await,
-                    None => self.send_request(Pending::ModelList, "model/list", json!({})).await,
+                    None => {
+                        self.send_request(Pending::ModelList, "model/list", json!({}))
+                            .await
+                    }
                 }
             }
             Pending::ModelList => {
                 let models = result.get("data").and_then(Value::as_array);
                 let pick = models.and_then(|m| {
-                    m.iter().find(|x| x.get("isDefault").and_then(Value::as_bool) == Some(true)).or(m.first())
+                    m.iter()
+                        .find(|x| x.get("isDefault").and_then(Value::as_bool) == Some(true))
+                        .or(m.first())
                 });
-                self.model = pick.and_then(|m| m.get("model").or(m.get("id"))).and_then(Value::as_str).map(str::to_string);
+                self.model = pick
+                    .and_then(|m| m.get("model").or(m.get("id")))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 if self.model.is_none() {
-                    self.emit(AgentEvent::Error { message: "model/list returned no model".into() });
+                    self.emit(AgentEvent::Error {
+                        message: "model/list returned no model".into(),
+                    });
                 }
                 self.open_thread().await;
             }
             Pending::ThreadStart | Pending::ThreadResume => {
                 let Some(tid) = result.pointer("/thread/id").and_then(Value::as_str) else {
-                    self.emit(AgentEvent::Error { message: "thread response without id".into() });
+                    self.emit(AgentEvent::Error {
+                        message: "thread response without id".into(),
+                    });
                     return;
                 };
                 self.thread_id = Some(tid.to_string());
-                let model = result.get("model").and_then(Value::as_str).map(str::to_string).or(self.model.clone());
-                self.emit(AgentEvent::SessionStarted { session_id: tid.to_string(), model });
+                let model = result
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or(self.model.clone());
+                self.emit(AgentEvent::SessionStarted {
+                    session_id: tid.to_string(),
+                    model,
+                });
+                let cwd = self.config.cwd.clone();
+                self.send_request(Pending::SkillsList, "skills/list", json!({"cwds": [cwd]}))
+                    .await;
+                self.send_request(Pending::McpStatusList, "mcpServerStatus/list", json!({}))
+                    .await;
                 self.flush_queue().await;
             }
             Pending::TurnStart => {
                 if let Some(t) = mapping::turn_id(&result) {
                     self.turn_id = Some(t);
                 }
+            }
+            Pending::SkillsList => {
+                let (skills, items): (Vec<_>, Vec<_>) =
+                    extras::skills_from_list(&result).into_iter().unzip();
+                self.skills = skills;
+                self.skill_items = items;
+                self.emit_completions();
+            }
+            Pending::McpStatusList => {
+                self.mcp_items = extras::mcp_from_list(&result);
+                self.emit_completions();
             }
             Pending::Other => {}
         }
@@ -306,9 +383,13 @@ impl Driver {
         match self.config.resume.clone() {
             Some(id) => {
                 params["threadId"] = json!(id);
-                self.send_request(Pending::ThreadResume, "thread/resume", params).await;
+                self.send_request(Pending::ThreadResume, "thread/resume", params)
+                    .await;
             }
-            None => self.send_request(Pending::ThreadStart, "thread/start", params).await,
+            None => {
+                self.send_request(Pending::ThreadStart, "thread/start", params)
+                    .await
+            }
         }
     }
 }

@@ -2,7 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use agentdeck_core::AgentKind;
+use std::time::Duration;
+
+use agentdeck_claude::ClaudeBackend;
+use agentdeck_codex::CodexBackend;
+use agentdeck_core::{AgentBackend, AgentKind};
 use agentdeck_store::{ConversationSummary, Project, Store};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::StyledExt as _;
@@ -12,6 +16,7 @@ use gpui_kit::*;
 use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::data;
 use crate::tiles::Layout;
+use crate::usage::{self, UsageModel};
 use crate::{sidebar, theme, tiles};
 
 actions!(agentdeck, [FocusPane1, FocusPane2, FocusPane3, FocusPane4, ToggleSidebar, Quit]);
@@ -50,6 +55,9 @@ pub struct Workspace {
     pub sidebar_width: f32,
     /// Sidebar filter field (projects and conversation titles).
     pub search: Entity<InputState>,
+    /// Subscription limits of both agents (sidebar footer).
+    pub usage: Entity<UsageModel>,
+    pub usage_open: bool,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -75,6 +83,7 @@ impl Workspace {
                     }
                 }
                 PaneEvent::Activity(path) => this.reload_path(PathBuf::from(path), cx),
+                PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
             }));
             panes.push(pane);
         }
@@ -92,6 +101,9 @@ impl Workspace {
             }
         }));
 
+        let usage = cx.new(|_| UsageModel::default());
+        subs.push(cx.observe(&usage, |_, _, cx| cx.notify()));
+
         let mut ws = Self {
             store: data::open_store(),
             projects: Vec::new(),
@@ -102,11 +114,23 @@ impl Workspace {
             sidebar_visible: true,
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
             search,
+            usage,
+            usage_open: false,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
         ws.apply_focus(cx);
         ws.load_projects(cx);
+        // Limits: now, then every 5 minutes.
+        cx.spawn(async move |this, cx| {
+            loop {
+                if this.update(cx, |ws, cx| ws.refresh_usage(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(300)).await;
+            }
+        })
+        .detach();
         // Debug hook: AGENTDECK_EXTRA_PROJECT + AGENTDECK_AUTOSEND start a Claude session
         // in pane 1 and send the text, to exercise the pipeline without driving the UI.
         if let (Ok(text), Some(ix)) = (std::env::var("AGENTDECK_AUTOSEND"), ws.projects.len().checked_sub(1)) {
@@ -316,6 +340,53 @@ impl Workspace {
         let pane = self.panes[self.focused].clone();
         let kind = conv.agent;
         self.start_in_pane(pane, project_ix, kind, Some(conv), window, cx);
+    }
+
+    // ---- usage -------------------------------------------------------------------------
+
+    /// Fetch the limits of both agents on the tokio runtime (no quota spent).
+    pub fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        if usage::fake_enabled() {
+            self.usage.update(cx, |u, cx| {
+                for kind in usage::KINDS {
+                    u.merge(usage::fake_snapshot(kind), cx);
+                }
+            });
+            return;
+        }
+        for kind in usage::KINDS {
+            self.usage.update(cx, |u, cx| u.set_loading(kind, cx));
+            let task = crate::session::runtime().spawn(async move {
+                match kind {
+                    AgentKind::Claude => ClaudeBackend::default().fetch_usage().await,
+                    AgentKind::Codex => CodexBackend::default().fetch_usage().await,
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |ws, cx| {
+                    ws.usage.update(cx, |u, cx| match result {
+                        Ok(Ok(snap)) => u.merge(snap, cx),
+                        Ok(Err(e)) => u.fail(kind, format!("{e:#}"), cx),
+                        Err(e) => u.fail(kind, e.to_string(), cx),
+                    })
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    pub fn toggle_usage(&mut self, cx: &mut Context<Self>) {
+        self.usage_open = !self.usage_open;
+        cx.notify();
+    }
+
+    pub fn close_usage(&mut self, cx: &mut Context<Self>) {
+        if self.usage_open {
+            self.usage_open = false;
+            cx.notify();
+        }
     }
 
     // ---- layout / focus ---------------------------------------------------------------

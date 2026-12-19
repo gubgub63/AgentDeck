@@ -67,3 +67,53 @@ accepted; the user's `~/.codex/config.toml` sets `model = "gpt-6.1-sol"`, which 
 ## Decision
 
 Native protocols for Claude and Codex (both are rich and validated). ACP kept for other agents later.
+
+## Usage limits and autocomplete (validated 2026-12-19)
+
+Normalized into `UsageSnapshot` / `CompletionItem` (see `crates/core`). `fetch_usage()` spawns the CLI
+briefly (cwd = `$HOME`, 15 s timeout, killed afterwards), sends no user message and spends no quota.
+Fixtures (sanitized): `docs/fixtures/claude-control-responses.jsonl`, `claude-get-usage.json`,
+`codex-rate-limits-read.json`, `codex-skills-list.json`, `codex-mcp-status-list.json`.
+
+### Claude (control requests on stdin, answered as `control_response` by `request_id`)
+
+Request shape: `{"type":"control_request","request_id":"<id>","request":{"subtype":"..."}}`; answer in
+`response.response`. All work before the first user message and cost no quota. Sent at session start with
+fixed ids `agentdeck-init` / `agentdeck-mcp`; they never emit `SessionStarted` (`system/init` still comes
+with the first user message).
+
+- `initialize` -> `commands[]` (`name`, `description`, `menuDescription`, `argumentHint`, `builtin`,
+  `source` user|synced|null, `aliases`), `agents[]`, `models[]`, `account` (personal: never logged/stored).
+- `mcp_status` -> `mcpServers[]` (`name`, `status` connected|needs-auth|failed|..., `transport`, `scope`).
+- `get_usage` (~1 s) -> `subscription_type`, `rate_limits.limits[]` (`kind` session|weekly_all|..., `group`,
+  `percent`, `percent_precise`, `resets_at` RFC 3339, `severity` normal|warning|critical, `scope`).
+  Labels: session -> "Session", `weekly_all` -> "Weekly", other weekly kinds -> "Weekly · <Kind>".
+  `fetch_usage` runs `claude -p --input-format stream-json --output-format stream-json --verbose` with no prompt.
+- In turns, `rate_limit_event.rate_limit_info.unifiedWindows.{five_hour,seven_day}` (`utilization` 0..1,
+  `resetsAt` unix s, `status` allowed|allowed_warning|rejected). Mapped to `Usage` (Session/Weekly,
+  allowed_warning or a `surpassedThreshold` -> Warning, rejected -> Critical); `RateLimit` is still emitted.
+
+Completion rules (`backend-claude/src/completions.rs`): names starting `__` hidden; `mcp__*` -> McpPrompt;
+`builtin` -> Command; `source` user/synced or `plugin:name` -> Skill; else Command; all insert `/name `
+(sent as a normal user message, Claude runs the command/skill). Agents -> Agent, insert
+`Use the <name> agent to ` (`@agent` does not exist with `-p`). MCP servers -> McpServer (empty insert, status
+as reported). Descriptions: `menuDescription` else `description`, first line, 120 chars max. Two
+`Completions` events are sent (after `initialize`, then again with MCP servers added): each is the full list.
+
+### Codex (`codex app-server`)
+
+- `account/rateLimits/read` `{}` -> `result.rateLimits` `{primary, secondary|null, planType}`, each window
+  `{usedPercent, windowDurationMins, resetsAt (unix s)}`; the same shape arrives in the
+  `account/rateLimits/updated` notification (`params.rateLimits`). Labels from the duration: 300 -> Session,
+  10080 -> Weekly, 43200 -> Monthly, else `<n>d`/`<n>h`/`<n>m`. Severity: >= 90 Critical, >= 75 Warning.
+  `fetch_usage`: `initialize` -> `initialized` -> `account/rateLimits/read`, no thread.
+- After `thread/start|resume`: `skills/list` `{cwds:[cwd]}` -> `data[].skills[]` (`name`, `description`,
+  `shortDescription`, `path`, `enabled`) -> enabled skills as Skill (insert `$name `);
+  `mcpServerStatus/list` `{}` -> `data[]` (`name`, `authStatus`, `runtimeStatus`) -> McpServer. Status =
+  `runtimeStatus` when set; `authenticationRequired`/`notLoggedIn` -> `needs-auth`; with no runtime info,
+  `unsupported`/`oAuth`/`bearerToken` -> `configured`. (`unsupported` is returned in practice for servers
+  without a login flow, though absent from the schema enum.) No slash commands exist over app-server, so
+  no Command items.
+- Skill invocation: for each `$name` token in the message (start of text or after whitespace/`([{"'` ,;`,
+  chars `[A-Za-z0-9_:-]`, exact match of a known skill), `turn/start.input` gets, after the unchanged text item,
+  `{"type":"skill","name":"<name>","path":"<path>"}`. A message sent before `skills/list` answers gets none.

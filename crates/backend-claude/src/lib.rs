@@ -1,7 +1,9 @@
 //! Claude Code backend: drives the official `claude` CLI over stream-json stdio,
 //! so the user's Claude subscription is used. No API key, no token handling.
 
+mod completions;
 mod parse;
+mod usage;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -78,7 +80,9 @@ impl AgentBackend for ClaudeBackend {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| anyhow::anyhow!("failed to spawn claude ({}): {e}", self.bin().display()))?;
+            .map_err(|e| {
+                anyhow::anyhow!("failed to spawn claude ({}): {e}", self.bin().display())
+            })?;
 
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
@@ -92,13 +96,29 @@ impl AgentBackend for ClaudeBackend {
         let ev_w = ev_tx.clone();
         let pending_w = pending.clone();
         tokio::spawn(async move {
+            // Autocomplete data: free control requests, answered before any user message.
+            for (id, sub) in [
+                (parse::INIT_REQUEST_ID, "initialize"),
+                (parse::MCP_REQUEST_ID, "mcp_status"),
+            ] {
+                let line = parse::control_request_line(id, sub);
+                if stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = stdin.flush().await;
             while let Some(cmd) = cmd_rx.recv().await {
                 let line = match cmd {
                     Command::SendMessage(text) => {
                         let _ = ev_w.send(AgentEvent::TurnStarted);
                         parse::user_message_line(&text)
                     }
-                    Command::Approve { request_id, decision } => {
+                    Command::Approve {
+                        request_id,
+                        decision,
+                    } => {
                         let p = pending_w.lock().unwrap().remove(&request_id);
                         parse::approval_line(&request_id, &decision, p.as_ref())
                     }
@@ -109,7 +129,9 @@ impl AgentBackend for ClaudeBackend {
                     || stdin.write_all(b"\n").await.is_err()
                     || stdin.flush().await.is_err()
                 {
-                    let _ = ev_w.send(AgentEvent::Error { message: "claude stdin closed".into() });
+                    let _ = ev_w.send(AgentEvent::Error {
+                        message: "claude stdin closed".into(),
+                    });
                     return;
                 }
             }
@@ -129,7 +151,9 @@ impl AgentBackend for ClaudeBackend {
                 }
                 if sent < 20 {
                     sent += 1;
-                    let _ = ev_e.send(AgentEvent::Error { message: format!("claude stderr: {l}") });
+                    let _ = ev_e.send(AgentEvent::Error {
+                        message: format!("claude stderr: {l}"),
+                    });
                 }
             }
         });
@@ -147,25 +171,97 @@ impl AgentBackend for ClaudeBackend {
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        let _ = ev_tx.send(AgentEvent::Error { message: format!("stdout read error: {e}") });
+                        let _ = ev_tx.send(AgentEvent::Error {
+                            message: format!("stdout read error: {e}"),
+                        });
                         break;
                     }
                 }
             }
             // Give a closed-stdin child a moment to exit on its own, then kill.
-            let code = match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
-                Ok(Ok(s)) => s.code(),
-                _ => {
-                    let _ = child.kill().await;
-                    child.wait().await.ok().and_then(|s| s.code())
-                }
-            };
+            let code =
+                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                    Ok(Ok(s)) => s.code(),
+                    _ => {
+                        let _ = child.kill().await;
+                        child.wait().await.ok().and_then(|s| s.code())
+                    }
+                };
             let _ = stderr_task.await;
             let _ = ev_tx.send(AgentEvent::Exited { code });
         });
 
-        Ok(SessionHandle { kind: AgentKind::Claude, commands: cmd_tx, events: ev_rx })
+        Ok(SessionHandle {
+            kind: AgentKind::Claude,
+            commands: cmd_tx,
+            events: ev_rx,
+        })
     }
+
+    fn fetch_usage(
+        &self,
+    ) -> agentdeck_core::BoxFuture<anyhow::Result<agentdeck_core::UsageSnapshot>> {
+        let bin = self.bin();
+        Box::pin(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(15), fetch_usage(bin))
+                .await
+                .map_err(|_| anyhow::anyhow!("claude get_usage timed out"))?
+        })
+    }
+}
+
+/// Spawn `claude` without any prompt, ask `get_usage`, kill it. Spends no quota.
+async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapshot> {
+    let cwd = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut child = Proc::new(&bin)
+        .args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("failed to spawn claude ({}): {e}", bin.display()))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let id = "agentdeck-usage";
+    let mut line = parse::control_request_line(id, "get_usage");
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.flush().await?;
+    let mut lines = BufReader::new(stdout).lines();
+    let result = loop {
+        let Some(l) = lines.next_line().await? else {
+            break Err(anyhow::anyhow!("claude exited before answering get_usage"));
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) else {
+            continue;
+        };
+        if v["type"] != "control_response" || v["response"]["request_id"] != id {
+            continue;
+        }
+        if v["response"]["subtype"] != "success" {
+            break Err(anyhow::anyhow!(
+                "get_usage failed: {}",
+                v["response"]["error"]
+            ));
+        }
+        break usage::from_get_usage(&v["response"]["response"], usage::now_ms()).ok_or_else(
+            || anyhow::anyhow!("get_usage: no rate limits available (not a subscription login?)"),
+        );
+    };
+    drop(stdin);
+    let _ = child.kill().await;
+    result
 }
 
 #[cfg(test)]
