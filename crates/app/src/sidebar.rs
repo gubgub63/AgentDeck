@@ -41,7 +41,7 @@ fn action_row(name: &str) -> Div {
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let query = ws.query(cx);
     let active_session: Option<String> = ws.panes.get(ws.focused).and_then(|p| p.read(cx).session_id());
-    // Conversations currently being worked on in a visible pane (spinner instead of the dot).
+    // Conversations currently being worked on in a visible pane (muted spinner instead of the mark).
     let running: Vec<String> = ws
         .panes
         .iter()
@@ -70,7 +70,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .filter_map(|(i, p)| p.read(cx).session_id().map(|id| (id, i + 1)))
         .collect();
 
-    // Conversations whose visible pane ended in an error (red dot).
+    // Conversations whose visible pane ended in an error.
     let errored: Vec<String> = ws
         .panes
         .iter()
@@ -372,8 +372,8 @@ struct ChatRowState {
     show_pane_badge: bool,
 }
 
-/// Nested conversation under a project. The status/agent dot is left unchanged
-/// so the follow-up pass can restyle it without fighting this layout.
+/// Nested conversation under a project. Agent identity is a quiet C/X mark;
+/// working and approval stay as discreet status, never a colored agent dot.
 fn conversation_row(
     pi: usize,
     ci: usize,
@@ -399,27 +399,7 @@ fn conversation_row(
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_conversation(pi, c.clone(), window, cx)
         }))
-        .child(
-            div()
-                .flex_none()
-                .size(px(12.))
-                .h_flex()
-                .items_center()
-                .justify_center()
-                .child(if state.awaiting {
-                    ui::dot(theme::amber(), 6.).into_any_element()
-                } else if state.busy {
-                    div()
-                        .size(px(10.))
-                        .child(Spinner::new().xsmall().color(theme::amber()))
-                        .into_any_element()
-                } else if state.failed {
-                    ui::dot(theme::red(), 6.).into_any_element()
-                } else {
-                    ui::dot(theme::agent_color(conv.agent).opacity(if current { 1. } else { 0.55 }), 6.)
-                        .into_any_element()
-                }),
-        )
+        .child(conversation_lead(conv.agent, &state))
         .child(
             div()
                 .flex_1()
@@ -431,7 +411,7 @@ fn conversation_row(
                 .child(conv.title.clone()),
         )
         .when(state.awaiting, |d| {
-            d.child(ui::badge("!", theme::amber()))
+            d.child(ui::badge("!", theme::text_muted()))
         })
         .when(state.show_pane_badge, |d| {
             d.children(state.pane_badge.map(|n| {
@@ -450,6 +430,32 @@ fn conversation_row(
                 .text_color(theme::text_faint())
                 .child(relative_time(conv.updated_at_ms)),
         )
+}
+
+/// 12px leading slot: muted agent letter, or a quiet status glyph.
+fn conversation_lead(agent: AgentKind, state: &ChatRowState) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(12.))
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .child(if state.busy {
+            div()
+                .size(px(10.))
+                .child(Spinner::new().xsmall().color(theme::text_muted()))
+                .into_any_element()
+        } else if state.failed {
+            icon("circle-alert").size(px(11.)).text_color(theme::text_muted()).into_any_element()
+        } else {
+            div()
+                .font_family(theme::MONO)
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if state.current { theme::text_muted() } else { theme::text_faint() })
+                .child(theme::agent_letter(agent))
+                .into_any_element()
+        })
 }
 
 /// "New chat" row with an agent choice, targeting the focused pane and the selected project.
