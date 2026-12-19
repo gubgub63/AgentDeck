@@ -78,6 +78,8 @@ pub enum Item {
     },
     Approval { request_id: String, tool: String, description: String, state: ApprovalState },
     Error(String),
+    /// Centered notice after a model / effort switch.
+    SystemNotice(String),
 }
 
 #[derive(Debug)]
@@ -134,7 +136,10 @@ impl Transcript {
     pub fn apply(&mut self, event: AgentEvent) {
         match event {
             // Handled by the usage indicator / composer autocomplete (TODO).
-            AgentEvent::Usage(_) | AgentEvent::Completions { .. } => {}
+            AgentEvent::Usage(_) | AgentEvent::Completions { .. } | AgentEvent::AvailableModels { .. } => {}
+            AgentEvent::ModelChanged { model, .. } => {
+                self.model = Some(model);
+            }
             AgentEvent::SessionStarted { session_id, model } => {
                 self.session_id = Some(session_id);
                 self.model = model.or(self.model.take());

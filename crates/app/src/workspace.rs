@@ -14,16 +14,38 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chat_pane::{ChatPane, PaneEvent};
+use crate::changes::{self, ChangesState};
 use crate::data;
+use crate::palette::{self, PaletteItem};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
 use crate::{sidebar, theme, tiles};
 
-actions!(agentdeck, [FocusPane1, FocusPane2, FocusPane3, FocusPane4, ToggleSidebar, Quit]);
+actions!(
+    agentdeck,
+    [
+        FocusPane1,
+        FocusPane2,
+        FocusPane3,
+        FocusPane4,
+        ToggleSidebar,
+        ToggleChanges,
+        TogglePalette,
+        NewClaude,
+        NewCodex,
+        OpenModelSwitcher,
+        CycleEffort,
+        Quit
+    ]
+);
 
 /// Drag payload of the sidebar resize handle.
 #[derive(Clone)]
 pub struct DragSidebar;
+
+/// Drag payload of the changes-panel resize handle.
+#[derive(Clone)]
+pub struct DragChanges;
 
 pub struct DragGhost;
 impl Render for DragGhost {
@@ -58,6 +80,11 @@ pub struct Workspace {
     /// Subscription limits of both agents (sidebar footer).
     pub usage: Entity<UsageModel>,
     pub usage_open: bool,
+    pub changes: ChangesState,
+    sidebar_before_changes: Option<bool>,
+    pub palette_open: bool,
+    pub palette_query: Entity<InputState>,
+    pub palette_sel: usize,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -80,7 +107,8 @@ impl Workspace {
                 }
                 PaneEvent::Activity(path) => this.reload_path(PathBuf::from(path), cx),
                 PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
-                PaneEvent::OpenChanges(_) | PaneEvent::GitDirty => {}
+                PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
+                PaneEvent::GitDirty => this.reload_changes(cx),
             }));
             panes.push(pane);
         }
@@ -97,6 +125,17 @@ impl Workspace {
                 cx.notify();
             }
         }));
+        let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions, actions, projects"));
+        subs.push(cx.subscribe_in(&palette_query, window, |this, _, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Change => {
+                    this.palette_sel = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.confirm_palette(window, cx),
+                _ => {}
+            }
+        }));
 
         let mut ws = Self {
             store: data::open_store(),
@@ -110,6 +149,11 @@ impl Workspace {
             search,
             usage,
             usage_open: false,
+            changes: ChangesState::default(),
+            sidebar_before_changes: None,
+            palette_open: false,
+            palette_query,
+            palette_sel: 0,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -453,6 +497,167 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn toggle_changes(&mut self, cx: &mut Context<Self>) {
+        if self.changes.visible {
+            self.changes.visible = false;
+            self.changes.overlay = false;
+            if let Some(was) = self.sidebar_before_changes.take() {
+                self.sidebar_visible = was;
+            }
+        } else {
+            self.changes.visible = true;
+            self.sidebar_before_changes = Some(self.sidebar_visible);
+            self.reload_changes(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_changes_on(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.changes.visible {
+            self.toggle_changes(cx);
+        }
+        let staged = self
+            .changes
+            .snapshot
+            .files
+            .iter()
+            .find(|f| f.path.ends_with(&path) || path.ends_with(&f.path))
+            .map(|f| f.staged)
+            .unwrap_or(false);
+        self.select_change(path, staged, cx);
+    }
+
+    pub fn select_change(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        if !self.changes.expanded.remove(&path) {
+            self.changes.expanded.insert(path.clone());
+        }
+        self.changes.selected = Some(path.clone());
+        let cwd = self.focused_cwd();
+        if let Some(cwd) = cwd {
+            let load = cx.background_spawn({
+                let path = path.clone();
+                async move { changes::load_diff(cwd, path, staged) }
+            });
+            cx.spawn(async move |this, cx| {
+                let diff = load.await;
+                this.update(cx, |ws, cx| {
+                    ws.changes.diff = diff;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_expand_all(&mut self, cx: &mut Context<Self>) {
+        self.changes.expand_all = !self.changes.expand_all;
+        cx.notify();
+    }
+
+    fn focused_cwd(&self) -> Option<std::path::PathBuf> {
+        // panes need cx to read; filled by reload_changes via selected project.
+        self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.path.clone())
+    }
+
+    pub fn reload_changes(&mut self, cx: &mut Context<Self>) {
+        let Some(cwd) = self.focused_cwd() else { return };
+        let session_paths = self.session_changed_paths(cx);
+        let load = cx.background_spawn(async move { git_snapshot(cwd) });
+        cx.spawn(async move |this, cx| {
+            let snap = load.await;
+            this.update(cx, |ws, cx| {
+                ws.changes.snapshot = snap;
+                ws.changes.session_paths = session_paths;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn session_changed_paths(&self, cx: &App) -> std::collections::HashSet<String> {
+        let pane = self.panes[self.focused].read(cx);
+        pane.transcript
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                crate::session::Item::Tool { summary, name, .. }
+                    if crate::messages::tool_icon(name) == "file-pen" && !summary.contains(' ') =>
+                {
+                    Some(summary.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.palette_sel = 0;
+            self.palette_query.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn close_palette(&mut self, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.palette_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.palette_query.read(cx).value().to_string();
+        let rows = palette::items(self, &query);
+        if let Some(item) = rows.get(self.palette_sel).cloned() {
+            self.run_palette(item, window, cx);
+        }
+    }
+
+    pub fn run_palette(&mut self, item: PaletteItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        match item {
+            PaletteItem::Action { id, .. } => palette::run_action(self, id, window, cx),
+            PaletteItem::Project { index, .. } => self.select(index, cx),
+            PaletteItem::Session { project, conv_id, .. } => {
+                if let Some(conv) = self.projects.get(project).and_then(|e| e.conversations.iter().find(|c| c.id == conv_id)).cloned()
+                {
+                    self.open_conversation(project, conv, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn layout_changes(&mut self, window_w: f32) {
+        if !self.changes.visible {
+            self.changes.overlay = false;
+            return;
+        }
+        let sidebar = if self.sidebar_visible { self.sidebar_width } else { 0.0 };
+        let chat_min = if self.layout == Layout::One { theme::CHAT_MIN_W } else { theme::CHAT_MIN_W_TWO };
+        if window_w - sidebar - self.changes.width < chat_min && self.sidebar_visible {
+            self.sidebar_visible = false;
+        }
+        let sidebar = if self.sidebar_visible { self.sidebar_width } else { 0.0 };
+        self.changes.overlay = window_w - sidebar - self.changes.width < chat_min;
+        let max_w = (window_w * 0.55).max(theme::CHANGES_MIN_W);
+        self.changes.width = self.changes.width.clamp(theme::CHANGES_MIN_W, max_w);
+    }
+}
+
+fn git_snapshot(cwd: std::path::PathBuf) -> crate::git::GitSnapshot {
+    crate::git::snapshot(&cwd)
+}
+
+impl Workspace {
+
     /// Lower-cased sidebar filter text.
     pub fn query(&self, cx: &App) -> String {
         self.search.read(cx).value().trim().to_lowercase()
@@ -470,7 +675,10 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::apply(cx);
+        let window_w = f32::from(window.bounds().size.width);
+        self.layout_changes(window_w);
         div()
             .id("workspace")
             .track_focus(&self.focus_handle)
@@ -480,17 +688,45 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusPane3, w, cx| this.set_focus(2, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane4, w, cx| this.set_focus(3, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleChanges, _, cx| this.toggle_changes(cx)))
+            .on_action(cx.listener(|this, _: &TogglePalette, w, cx| this.toggle_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &NewClaude, w, cx| {
+                if let Some(pi) = this.selected {
+                    this.new_session(pi, agentdeck_core::AgentKind::Claude, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewCodex, w, cx| {
+                if let Some(pi) = this.selected {
+                    this.new_session(pi, agentdeck_core::AgentKind::Codex, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenModelSwitcher, _, cx| {
+                this.panes[this.focused].update(cx, |p, cx| p.toggle_model_popover(cx));
+            }))
+            .on_action(cx.listener(|this, _: &CycleEffort, _, cx| {
+                this.panes[this.focused].update(cx, |p, cx| p.cycle_effort(cx));
+            }))
             .on_drag_move::<DragSidebar>(cx.listener(|this, ev: &DragMoveEvent<DragSidebar>, _, cx| {
                 let x = f32::from(ev.event.position.x);
                 this.sidebar_width = x.clamp(theme::SIDEBAR_MIN_W, theme::SIDEBAR_MAX_W);
                 cx.notify();
             }))
+            .on_drag_move::<DragChanges>(cx.listener(move |this, ev: &DragMoveEvent<DragChanges>, window, cx| {
+                let x = f32::from(ev.event.position.x);
+                let w = f32::from(window.bounds().size.width);
+                this.changes.width = (w - x).clamp(theme::CHANGES_MIN_W, w * 0.55);
+                cx.notify();
+            }))
+            .relative()
             .size_full()
             .h_flex()
-            .bg(theme::bg_app())
+            .bg(theme::bg_window())
             .text_color(theme::text())
             .text_size(px(theme::TEXT_UI))
             .when(self.sidebar_visible, |d| d.child(sidebar::render(self, cx)))
             .child(tiles::render(self, cx))
+            .when(self.changes.visible && !self.changes.overlay, |d| d.child(changes::render(self, cx)))
+            .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
+            .when(self.palette_open, |d| d.child(palette::render(self, cx)))
     }
 }

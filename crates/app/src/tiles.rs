@@ -59,6 +59,19 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         })
         .child(div().flex_1().min_w_0().h_flex().children(header))
         .child(switcher)
+        .child({
+            let n = ws.changes.snapshot.files.len();
+            div()
+                .id("toggle-changes")
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    ui::icon_button("changes-btn", "git-compare", "Changes  ⌘⇧D")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
+                )
+                .when(n > 0, |d| d.child(ui::badge(n.to_string(), theme::amber())))
+        })
 }
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {

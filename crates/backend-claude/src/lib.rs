@@ -60,6 +60,9 @@ fn build_args(config: &SessionConfig) -> Vec<String> {
     if let Some(m) = &config.model {
         a.extend(["--model".into(), m.clone()]);
     }
+    if let Some(e) = &config.effort {
+        a.extend(["--effort".into(), e.clone()]);
+    }
     if let Some(r) = &config.resume {
         a.extend(["--resume".into(), r.clone()]);
     }
@@ -123,6 +126,29 @@ impl AgentBackend for ClaudeBackend {
                         parse::approval_line(&request_id, &decision, p.as_ref())
                     }
                     Command::Interrupt => parse::interrupt_line(&uuid::Uuid::new_v4().to_string()),
+                    Command::SetModel { model, effort } => {
+                        let id = format!("agentdeck-model-{}", uuid::Uuid::new_v4());
+                        let mut req = serde_json::json!({"subtype":"set_model","model": model});
+                        if let Some(e) = &effort {
+                            req["effort"] = serde_json::json!(e);
+                        }
+                        let mut line = parse::control_request_with(&id, req);
+                        if let Some(e) = effort {
+                            line.push('\n');
+                            line.push_str(&parse::control_request_with(
+                                &format!("agentdeck-effort-{}", uuid::Uuid::new_v4()),
+                                serde_json::json!({"subtype":"set_effort","effort": e}),
+                            ));
+                        }
+                        line
+                    }
+                    Command::SetPermission { permission } => parse::control_request_with(
+                        &format!("agentdeck-perm-{}", uuid::Uuid::new_v4()),
+                        serde_json::json!({
+                            "subtype":"set_permission_mode",
+                            "mode": permission_mode(permission)
+                        }),
+                    ),
                     Command::Shutdown => break,
                 };
                 if stdin.write_all(line.as_bytes()).await.is_err()
@@ -276,10 +302,13 @@ mod tests {
         c.model = Some("haiku".into());
         c.resume = Some("abc".into());
         c.permission = PermissionLevel::AcceptEdits;
+        c.effort = Some("high".into());
         let a = build_args(&c).join(" ");
+        assert!(a.contains("--effort high"));
         assert!(a.contains("--permission-prompt-tool stdio"));
         assert!(a.contains("--permission-mode acceptEdits"));
-        assert!(a.ends_with("--model haiku --resume abc"));
+        assert!(a.contains("--model haiku"));
+        assert!(a.ends_with("--resume abc"));
         assert!(!a.contains("--append-system-prompt"));
         assert!(!a.contains("--system-prompt"));
         assert!(!a.contains("--system-prompt-file"));

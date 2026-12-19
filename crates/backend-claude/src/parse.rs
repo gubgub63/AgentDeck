@@ -179,12 +179,23 @@ impl Mapper {
                 if resp["subtype"] == "success" && (id == INIT_REQUEST_ID || id == MCP_REQUEST_ID) {
                     if id == INIT_REQUEST_ID {
                         self.init_items = completions::from_initialize(body);
+                        let models = completions::models_from_initialize(body);
+                        if !models.is_empty() {
+                            out.push(AgentEvent::AvailableModels { models });
+                        }
                     } else {
                         self.mcp_items = completions::from_mcp_status(body);
                     }
                     let mut items = self.init_items.clone();
                     items.extend(self.mcp_items.iter().cloned());
                     out.push(AgentEvent::Completions { items });
+                } else if resp["subtype"] == "success" && id.starts_with("agentdeck-model") {
+                    if let Some(model) = body.get("model").and_then(Value::as_str) {
+                        out.push(AgentEvent::ModelChanged {
+                            model: model.to_string(),
+                            effort: body.get("effort").and_then(Value::as_str).map(str::to_string),
+                        });
+                    }
                 }
             }
             // ack of our interrupt, keep_alive, unknown: ignored.
@@ -235,6 +246,11 @@ pub fn user_message_line(text: &str) -> String {
 pub fn control_request_line(request_id: &str, subtype: &str) -> String {
     json!({"type":"control_request","request_id":request_id,"request":{"subtype":subtype}})
         .to_string()
+}
+
+/// Control request with extra fields (`model`, `mode`, `max_thinking_tokens`, …).
+pub fn control_request_with(request_id: &str, request: Value) -> String {
+    json!({"type":"control_request","request_id":request_id,"request":request}).to_string()
 }
 
 pub fn interrupt_line(request_id: &str) -> String {

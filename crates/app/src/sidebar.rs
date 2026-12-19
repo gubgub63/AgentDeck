@@ -43,8 +43,26 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .take(ws.layout.count())
         .filter_map(|p| {
             let p = p.read(cx);
-            p.is_busy().then(|| p.session_id()).flatten()
+            (p.transcript.status == Status::Working || p.transcript.status == Status::Starting)
+                .then(|| p.session_id())
+                .flatten()
         })
+        .collect();
+    let waiting: Vec<String> = ws
+        .panes
+        .iter()
+        .take(ws.layout.count())
+        .filter_map(|p| {
+            let p = p.read(cx);
+            (p.transcript.status == Status::WaitingApproval).then(|| p.session_id()).flatten()
+        })
+        .collect();
+    let pane_of: Vec<(String, usize)> = ws
+        .panes
+        .iter()
+        .take(ws.layout.count())
+        .enumerate()
+        .filter_map(|(i, p)| p.read(cx).session_id().map(|id| (id, i + 1)))
         .collect();
 
     // Conversations whose visible pane ended in an error (red dot).
@@ -99,7 +117,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .h_flex()
                 .gap_0p5()
-                .opacity(0.)
+                .opacity(0.6)
                 .group_hover("projects-header", |s| s.opacity(1.))
                 .child(
                     ui::icon_button("refresh", "refresh-cw", "Refresh conversations")
@@ -163,6 +181,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             .cursor_pointer()
             .hover(|d| d.bg(theme::bg_hover()))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pi, cx)))
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }).size_3().text_color(theme::text_faint()))
             .child(
                 div()
                     .flex_1()
@@ -171,6 +190,12 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if selected { theme::text() } else { theme::text_muted() })
                     .child(entry.project.name.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child(format!("{}", entry.conversations.len())),
             )
             .child(
                 // "+" (new conversation) and "…": hover only, always shown on the selected project.
@@ -204,7 +229,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             for (ci, conv) in matching.iter().take(limit).enumerate() {
                 let current = active_session.as_deref() == Some(conv.id.as_str());
                 let busy = running.contains(&conv.id);
+                let awaiting = waiting.contains(&conv.id);
                 let failed = errored.contains(&conv.id);
+                let pane_badge = pane_of.iter().find(|(id, _)| id == &conv.id).map(|(_, n)| *n);
                 let c = (*conv).clone();
                 list = list.child(
                     div()
@@ -230,7 +257,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                                 .h_flex()
                                 .items_center()
                                 .justify_center()
-                                .child(if busy {
+                                .child(if awaiting {
+                                    ui::dot(theme::amber(), 6.).into_any_element()
+                                } else if busy {
                                     div()
                                         .size(px(10.))
                                         .child(Spinner::new().xsmall().color(theme::amber()))
@@ -238,7 +267,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                                 } else if failed {
                                     ui::dot(theme::red(), 6.).into_any_element()
                                 } else {
-                                    ui::dot(theme::white(0.26), 6.).into_any_element()
+                                    ui::dot(theme::agent_color(conv.agent).opacity(if current { 1. } else { 0.55 }), 6.)
+                                        .into_any_element()
                                 }),
                         )
                         .child(
@@ -249,6 +279,18 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                                 .text_color(if current { theme::text() } else { theme::text_muted() })
                                 .child(conv.title.clone()),
                         )
+                        .when(awaiting, |d| {
+                            d.child(ui::badge("!", theme::amber()))
+                        })
+                        .when(ws.layout.count() > 1, |d| {
+                            d.children(pane_badge.map(|n| {
+                                div()
+                                    .font_family(theme::MONO)
+                                    .text_size(px(theme::TEXT_TINY))
+                                    .text_color(theme::text_faint())
+                                    .child(n.to_string())
+                            }))
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -298,6 +340,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .h_full()
         .flex_none()
         .bg(theme::bg_app())
+        .border_r_1()
+        .border_color(theme::border())
         .child(top)
         .child(actions)
         .child(section)

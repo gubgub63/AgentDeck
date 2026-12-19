@@ -48,12 +48,23 @@ pub struct SessionConfig {
     /// Resume an existing conversation (Claude session id / Codex thread id).
     pub resume: Option<String>,
     pub permission: PermissionLevel,
+    /// Reasoning effort (`low` / `medium` / `high` / `xhigh` / `max`), if the user picked one.
+    pub effort: Option<String>,
 }
 
 impl SessionConfig {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into(), model: None, resume: None, permission: PermissionLevel::Ask }
+        Self { cwd: cwd.into(), model: None, resume: None, permission: PermissionLevel::Ask, effort: None }
     }
+}
+
+/// One model the backend can switch to mid-session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub is_default: bool,
+    pub efforts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +86,10 @@ pub enum Command {
     Interrupt,
     /// End the session and the child process.
     Shutdown,
+    /// Switch model and/or reasoning effort for subsequent turns. No extra prompt is sent.
+    SetModel { model: String, effort: Option<String> },
+    /// Change the permission / approval mode of the live session.
+    SetPermission { permission: PermissionLevel },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +132,10 @@ pub enum AgentEvent {
     Error { message: String },
     /// The child process ended; no more events after this.
     Exited { code: Option<i32> },
+    /// Models the live CLI advertised (Claude `initialize.models`, Codex `model/list`).
+    AvailableModels { models: Vec<ModelInfo> },
+    /// The active model or effort changed.
+    ModelChanged { model: String, effort: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

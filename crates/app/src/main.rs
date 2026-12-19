@@ -1,10 +1,13 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
 
+mod changes;
 mod chat_pane;
 mod completion;
 mod data;
+mod git;
 mod logos;
 mod messages;
+mod palette;
 mod session;
 mod sidebar;
 mod theme;
@@ -18,7 +21,10 @@ mod workspace;
 
 use gpui_kit::*;
 
-use workspace::{FocusPane1, FocusPane2, FocusPane3, FocusPane4, Quit, ToggleSidebar, Workspace};
+use workspace::{
+    CycleEffort, FocusPane1, FocusPane2, FocusPane3, FocusPane4, NewClaude, NewCodex, OpenModelSwitcher, Quit,
+    ToggleChanges, TogglePalette, ToggleSidebar, Workspace,
+};
 
 fn main() {
     logos::init();
@@ -35,6 +41,12 @@ fn main() {
             KeyBinding::new("cmd-3", FocusPane3, None),
             KeyBinding::new("cmd-4", FocusPane4, None),
             KeyBinding::new("cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-shift-d", ToggleChanges, None),
+            KeyBinding::new("cmd-k", TogglePalette, None),
+            KeyBinding::new("cmd-n", NewClaude, None),
+            KeyBinding::new("cmd-shift-n", NewCodex, None),
+            KeyBinding::new("cmd-/", OpenModelSwitcher, None),
+            KeyBinding::new("cmd-.", CycleEffort, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -50,10 +62,11 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(600.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("AgentDeck".into()),
+                title: None,
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(18.), px(15.))),
+                traffic_light_position: Some(point(px(16.), px(15.))),
             }),
+            window_background: WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {

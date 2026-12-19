@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 
 use agentdeck_core::{
-    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, SessionConfig, UsageSnapshot,
+    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, ModelInfo, PermissionLevel,
+    SessionConfig, UsageSnapshot,
 };
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
 use std::time::{Duration, Instant};
@@ -55,6 +56,7 @@ pub struct ChatPane {
     /// Project the empty pane offers to start a session in (the sidebar selection).
     pub suggested: Option<Project>,
     /// Subscription limits (the composer shows the agent's ring).
+    #[allow(dead_code)]
     usage: Entity<UsageModel>,
     /// When the running turn started (drives the "Working 12s" line).
     pub(crate) turn_started: Option<Instant>,
@@ -70,6 +72,7 @@ pub struct ChatPane {
     pub(crate) working: Entity<WorkingIndicator>,
     commands: Option<UnboundedSender<Command>>,
     pub(crate) input: Entity<TextareaState>,
+    #[allow(dead_code)]
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<usize>,
     pump: Option<Task<()>>,
@@ -84,6 +87,15 @@ pub struct ChatPane {
     menu_dismissed: Option<(usize, String)>,
     menu_scroll: ScrollHandle,
     _input_sub: Subscription,
+    pub(crate) models: Vec<ModelInfo>,
+    pub(crate) effort: String,
+    pub(crate) permission: PermissionLevel,
+    pub(crate) model_open: bool,
+    pub(crate) model_filter: String,
+    /// Tool-group starts the user expanded after auto-collapse.
+    pub(crate) expanded_groups: HashSet<usize>,
+    pub(crate) approval_expanded: bool,
+    pub(crate) deny_note: bool,
 }
 
 impl ChatPane {
@@ -142,6 +154,14 @@ impl ChatPane {
             menu_dismissed: None,
             menu_scroll: ScrollHandle::new(),
             _input_sub: sub,
+            models: Vec::new(),
+            effort: "high".into(),
+            permission: PermissionLevel::Ask,
+            model_open: false,
+            model_filter: String::new(),
+            expanded_groups: HashSet::new(),
+            approval_expanded: false,
+            deny_note: false,
         }
     }
 
@@ -198,6 +218,11 @@ impl ChatPane {
         self.conv_id = conversation.as_ref().map(|c| c.id.clone());
         self.last_activity_ms = conversation.as_ref().map(|c| c.updated_at_ms);
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
+        self.models = default_models(kind);
+        self.model_open = false;
+        self.expanded_groups.clear();
+        self.approval_expanded = false;
+        self.deny_note = false;
         self.menu_sel = 0;
         self.menu_dismissed = None;
         let placeholder = if conversation.is_some() {
@@ -209,6 +234,9 @@ impl ChatPane {
 
         let mut config = SessionConfig::new(project.path.clone());
         config.resume = conversation.as_ref().map(|c| c.id.clone());
+        config.permission = self.permission;
+        config.effort = Some(self.effort.clone());
+        config.model = self.transcript.model.clone();
         match session::start_backend(kind, config) {
             Ok(handle) => {
                 self.transcript.status = Status::Starting;
@@ -306,6 +334,13 @@ impl ChatPane {
         match &event {
             AgentEvent::Usage(snap) => cx.emit(PaneEvent::Usage(snap.clone())),
             AgentEvent::Completions { items } => self.completions = Some(items.clone()),
+            AgentEvent::AvailableModels { models } => self.models = models.clone(),
+            AgentEvent::ModelChanged { model, effort } => {
+                self.transcript.model = Some(model.clone());
+                if let Some(e) = effort {
+                    self.effort = e.clone();
+                }
+            }
             AgentEvent::ToolResult { .. } | AgentEvent::TurnCompleted { .. } => {
                 cx.emit(PaneEvent::GitDirty);
             }
@@ -316,6 +351,15 @@ impl ChatPane {
         }
         let stick = self.near_bottom(cx);
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
+        if let AgentEvent::ModelChanged { model, effort } = &event {
+            let effort = effort.clone().unwrap_or_else(|| self.effort.clone());
+            let kind = self.kind.map(theme::agent_name).unwrap_or("Agent");
+            self.transcript.items.push(Item::SystemNotice(format!(
+                "Switched to {kind} · {} ({})",
+                short_model(model),
+                effort
+            )));
+        }
         self.transcript.apply(event);
         self.sync_timer(cx);
         self.transcript_view.update(cx, |t, cx| {
@@ -488,6 +532,59 @@ impl ChatPane {
         }
     }
 
+    pub fn toggle_model_popover(&mut self, cx: &mut Context<Self>) {
+        if self.kind.is_some() {
+            self.model_open = !self.model_open;
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_effort(&mut self, cx: &mut Context<Self>) {
+        let efforts = self.current_efforts();
+        if efforts.is_empty() {
+            return;
+        }
+        let ix = efforts.iter().position(|e| e == &self.effort).unwrap_or(0);
+        self.effort = efforts[(ix + 1) % efforts.len()].clone();
+        self.apply_model(cx);
+    }
+
+    pub fn cycle_permission(&mut self, cx: &mut Context<Self>) {
+        self.permission = match self.permission {
+            PermissionLevel::Ask => PermissionLevel::AcceptEdits,
+            PermissionLevel::AcceptEdits => PermissionLevel::Plan,
+            PermissionLevel::Plan => PermissionLevel::Ask,
+        };
+        self.send_command(Command::SetPermission { permission: self.permission });
+        cx.notify();
+    }
+
+    fn current_efforts(&self) -> Vec<String> {
+        let id = self.transcript.model.clone().unwrap_or_default();
+        self.models
+            .iter()
+            .find(|m| m.id == id || short_model(&m.id) == short_model(&id))
+            .map(|m| m.efforts.clone())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| match self.kind {
+                Some(AgentKind::Codex) => vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                _ => vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            })
+    }
+
+    pub(crate) fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
+        self.transcript.model = Some(model);
+        self.model_open = false;
+        self.apply_model(cx);
+    }
+
+    fn apply_model(&mut self, cx: &mut Context<Self>) {
+        if let Some(model) = self.transcript.model.clone() {
+            self.send_command(Command::SetModel { model, effort: Some(self.effort.clone()) });
+        }
+        cx.notify();
+    }
+
     // ---- rendering -------------------------------------------------------------------
 
     /// Title chip (agent logo or spinner + conversation title) and the "…" menu. Used as the
@@ -583,30 +680,278 @@ impl ChatPane {
         )
     }
 
+    fn render_approval_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending: Vec<_> = self
+            .transcript
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Approval { request_id, tool, description, state: ApprovalState::Pending } => {
+                    Some((request_id.clone(), tool.clone(), description.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let (request_id, tool, description) = pending.last()?.clone();
+        let n = pending.len();
+        let agent = self.kind.map(theme::agent_name).unwrap_or("Agent");
+        let preview = if self.approval_expanded {
+            description.clone()
+        } else {
+            description.lines().take(3).collect::<Vec<_>>().join("\n")
+        };
+        let (a, b, c) = (request_id.clone(), request_id.clone(), request_id);
+        Some(
+            div()
+                .w_full()
+                .flex_none()
+                .h_flex()
+                .justify_center()
+                .px_4()
+                .child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .max_w(px(theme::CONTENT_MAX_W))
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(theme::bg_raised())
+                        .border_1()
+                        .border_color(theme::amber().opacity(0.45))
+                        .shadow_md()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
+                                .child(format!("{agent} wants to run {tool}"))
+                                .when(n > 1, |d| {
+                                    d.child(div().text_color(theme::text_faint()).child(format!("1 / {n}")))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .bg(theme::bg_field())
+                                .font_family(theme::MONO)
+                                .text_size(px(12.5))
+                                .child(preview),
+                        )
+                        .when(description.lines().count() > 3, |d| {
+                            d.child(
+                                div()
+                                    .id(("approval-expand", self.index))
+                                    .text_size(px(theme::TEXT_TINY))
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.approval_expanded = !this.approval_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.approval_expanded { "Collapse" } else { "Expand" }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(("allow-bar", self.index))
+                                        .h_flex()
+                                        .gap_1()
+                                        .px_2()
+                                        .h(px(28.))
+                                        .rounded(px(8.))
+                                        .bg(theme::primary())
+                                        .text_color(theme::on_primary())
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.approve(a.clone(), ApprovalDecision::Allow, cx)
+                                        }))
+                                        .child("Allow")
+                                        .child(ui::kbd("↵")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("session-bar", self.index))
+                                        .h_flex()
+                                        .gap_1()
+                                        .px_2()
+                                        .h(px(28.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(theme::border_strong())
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.approve(b.clone(), ApprovalDecision::AllowForSession, cx)
+                                        }))
+                                        .child("Allow for session")
+                                        .child(ui::kbd("⇧↵")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("deny-bar", self.index))
+                                        .h_flex()
+                                        .gap_1()
+                                        .px_2()
+                                        .h(px(28.))
+                                        .rounded(px(8.))
+                                        .text_color(theme::red())
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.approve(c.clone(), ApprovalDecision::Deny { message: None }, cx)
+                                        }))
+                                        .child("Deny")
+                                        .child(ui::kbd("Esc")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("deny-note", self.index))
+                                        .text_size(px(theme::TEXT_TINY))
+                                        .text_color(theme::text_faint())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.deny_note = true;
+                                            this.focus_input(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Deny with note…"),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_model_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.model_open {
+            return None;
+        }
+        let kind = self.kind?;
+        let current = self.transcript.model.clone().unwrap_or_default();
+        let filter = self.model_filter.to_lowercase();
+        let mut list = div().id("model-list").v_flex().gap_0p5().max_h(px(220.)).overflow_y_scroll();
+        list = list.child(
+            div()
+                .px_2()
+                .pt_1()
+                .text_size(px(theme::TEXT_TINY))
+                .text_color(theme::text_faint())
+                .child(theme::agent_name(kind).to_uppercase()),
+        );
+        for (i, m) in self.models.iter().enumerate() {
+            if !filter.is_empty()
+                && !m.display_name.to_lowercase().contains(&filter)
+                && !m.id.to_lowercase().contains(&filter)
+            {
+                continue;
+            }
+            let active = m.id == current || short_model(&m.id) == short_model(&current);
+            let id = m.id.clone();
+            list = list.child(
+                div()
+                    .id(("model-row", i))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme::bg_selected()))
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_model(id.clone(), cx)))
+                    .child(m.display_name.clone())
+                    .when(active, |d| d.child(icon("check").size_3p5())),
+            );
+        }
+        let efforts = self.current_efforts();
+        let segs = efforts
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ui::TextSegment {
+                id: effort_seg_id(i),
+                label: effort_label(e),
+                active: e == &self.effort,
+            })
+            .collect();
+        let pane = cx.entity().downgrade();
+        let effort_vals = efforts.clone();
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .bottom(relative(1.))
+                .mb_2()
+                .w(px(320.))
+                .v_flex()
+                .gap_2()
+                .p_2()
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(theme::bg_raised())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .child(list)
+                .child(div().h(px(1.)).bg(theme::border()))
+                .child(ui::segmented_text(segs, move |ix, _, cx| {
+                    pane.update(cx, |this, cx| {
+                        if let Some(e) = effort_vals.get(ix) {
+                            this.effort = e.clone();
+                            this.apply_model(cx);
+                        }
+                    })
+                    .ok();
+                }))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child("⌘/ Model  ·  ⇧Tab Mode"),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let kind = self.kind;
+        let model_name = self
+            .transcript
+            .model
+            .as_deref()
+            .map(short_model)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Model".into());
+        let effort = effort_label(&self.effort);
 
-        // Read-only agent / model label.
-        let label = kind.map(|k| {
-            let name = theme::agent_name(k);
-            let text = match self.transcript.model.as_deref().map(short_model).filter(|m| !m.is_empty()) {
-                Some(m) => format!("{name} · {m}"),
-                None => name.to_string(),
-            };
-            div()
-                .h_flex()
-                .items_center()
-                .gap_1p5()
-                .h(px(32.))
-                .flex_none()
-                .max_w(px(220.))
-                .px_1()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(theme::text_muted())
-                .child(div().min_w_0().truncate().child(text))
+        let model_pill = kind.map(|k| {
+            ui::pill_button(("model-pill", self.index), self.model_open)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_model_popover(cx)))
+                .child(ui::agent_logo(k, 14.))
+                .child(format!("{model_name} · {effort}"))
+                .child(icon("chevron-down").size_3())
         });
+        let (perm_icon, perm_label, perm_color) = match self.permission {
+            PermissionLevel::Ask => ("shield", "Ask", theme::text_muted()),
+            PermissionLevel::AcceptEdits => ("file-pen", "Auto-edit", theme::green()),
+            PermissionLevel::Plan => ("map", "Plan", theme::blue()),
+        };
+        let perm_pill = ui::pill_button(("perm-pill", self.index), false)
+            .text_color(perm_color)
+            .on_click(cx.listener(|this, _, _, cx| this.cycle_permission(cx)))
+            .child(icon(perm_icon).size_3p5())
+            .child(perm_label);
 
         let button = if busy {
             div()
@@ -632,7 +977,7 @@ impl ChatPane {
                 .bg(theme::white(0.08))
                 .child(icon("arrow-up").size_4().text_color(theme::text_faint()))
         }
-        .size(px(32.))
+        .size(px(28.))
         .flex_none()
         .rounded_full()
         .h_flex()
@@ -641,43 +986,42 @@ impl ChatPane {
 
         let field = div()
             .w_full()
-            .h_flex()
-            .items_end()
-            .gap_2()
-            .pl_5()
-            .pr(px(10.))
-            .py(px(10.))
+            .v_flex()
+            .gap_1p5()
+            .px(px(14.))
+            .pt(px(12.))
+            .pb(px(10.))
             .rounded(px(theme::RADIUS_COMPOSER))
-            .bg(theme::bg_field())
+            .bg(theme::bg_surface())
             .border_1()
-            .border_color(if self.focused { theme::border_strong() } else { theme::border_faint() })
-            .child(div().flex_1().min_w_0().min_h(px(32.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
-            .children(label)
-            .child(button);
-
-        let meta = div()
-            .h_flex()
-            .items_center()
-            .justify_between()
-            .h(px(28.))
-            .px_4()
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(theme::text_faint())
+            .border_color(if self.focused { theme::border_strong() } else { theme::border() })
+            .shadow_sm()
+            .child(div().w_full().min_h(px(32.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_1p5()
-                    .min_w_0()
-                    .child(icon("folder").size_3p5().flex_none())
+                    .justify_between()
+                    .h(px(30.))
+                    .child(div().h_flex().items_center().gap_1().children(model_pill).child(perm_pill))
                     .child(
                         div()
-                            .min_w_0()
-                            .truncate()
-                            .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_faint())
+                                    .child(icon("folder").size_3())
+                                    .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
+                            )
+                            .child(button),
                     ),
-            )
-            .children(kind.map(|k| crate::usage::mini_gauge(self.usage.read(cx), k, self.index)));
+            );
 
         let menu = self.menu(window, cx).map(|(token, state)| {
             let pane = cx.entity().downgrade();
@@ -707,9 +1051,43 @@ impl ChatPane {
                 .v_flex()
                 .w_full()
                 .max_w(px(theme::CONTENT_MAX_W))
-                .child(div().relative().w_full().child(field).children(menu))
-                .child(meta),
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(field)
+                        .children(menu)
+                        .children(self.render_model_popover(cx)),
+                ),
         )
+    }
+}
+
+fn default_models(kind: AgentKind) -> Vec<ModelInfo> {
+    match kind {
+        AgentKind::Claude => vec![
+            ModelInfo { id: "opus".into(), display_name: "Opus".into(), is_default: true, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
+            ModelInfo { id: "sonnet".into(), display_name: "Sonnet".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
+            ModelInfo { id: "haiku".into(), display_name: "Haiku".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
+        ],
+        AgentKind::Codex => vec![
+            ModelInfo { id: "gpt-5.3-codex".into(), display_name: "gpt-5.3-codex".into(), is_default: true, efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()] },
+        ],
+    }
+}
+
+fn effort_seg_id(i: usize) -> &'static str {
+    ["eff-0", "eff-1", "eff-2", "eff-3", "eff-4"].get(i).copied().unwrap_or("eff-x")
+}
+
+fn effort_label(e: &str) -> &'static str {
+    match e {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "xHigh",
+        "max" => "Max",
+        _ => "High",
     }
 }
 
@@ -734,16 +1112,27 @@ impl Render for ChatPane {
             .min_h_0()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Focus)))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                // Enter allows the pending approval when the composer is empty.
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "tab" && ev.keystroke.modifiers.shift {
+                    this.cycle_permission(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key == "enter"
-                    && !ev.keystroke.modifiers.shift
                     && let Some(id) = this.pending_approval()
                     && this.input.read(cx).value().trim().is_empty()
                 {
-                    this.approve(id, ApprovalDecision::Allow, cx);
+                    if this.deny_note {
+                        let note = this.input.read(cx).value().to_string();
+                        this.approve(id, ApprovalDecision::Deny { message: Some(note) }, cx);
+                    } else if ev.keystroke.modifiers.shift {
+                        this.approve(id, ApprovalDecision::AllowForSession, cx);
+                    } else {
+                        this.approve(id, ApprovalDecision::Allow, cx);
+                    }
                     cx.stop_propagation();
                 }
+                let _ = window;
             }))
             // Autocomplete keys run in the capture phase, before the input handles them.
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
@@ -788,12 +1177,22 @@ impl Render for ChatPane {
             .when(self.multi, |d| {
                 d.child(div().h_flex().items_center().h(px(40.)).px_3().flex_none().child(self.header(cx)))
             })
+            .when(self.multi && self.focused, |d| {
+                d.child(
+                    div()
+                        .h(px(2.))
+                        .w_full()
+                        .flex_none()
+                        .bg(self.kind.map(|k| theme::agent_color(k).opacity(0.65)).unwrap_or(theme::border_strong())),
+                )
+            })
             .child(if has_session {
                 div()
                     .flex_1()
                     .min_h_0()
                     .v_flex()
                     .child(self.render_messages(cx))
+                    .children(self.render_approval_bar(cx))
                     .child(self.render_composer(window, cx))
                     .into_any_element()
             } else {

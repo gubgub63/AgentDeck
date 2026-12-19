@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use agentdeck_core::{
-    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, PermissionLevel,
+    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, ModelInfo, PermissionLevel,
     SessionConfig, SessionHandle,
 };
 use anyhow::Context;
@@ -96,6 +96,8 @@ struct Driver {
     reqs: Requests<Pending>,
     config: SessionConfig,
     model: Option<String>,
+    effort: Option<String>,
+    models: Vec<ModelInfo>,
     thread_id: Option<String>,
     turn_id: Option<String>,
     queue: VecDeque<Command>,
@@ -121,6 +123,8 @@ async fn run(
         events,
         reqs: Requests::default(),
         model: config.model.clone(),
+        effort: config.effort.clone(),
+        models: Vec::new(),
         config,
         thread_id: None,
         turn_id: None,
@@ -192,7 +196,7 @@ impl Driver {
     }
 
     async fn handle_command(&mut self, cmd: Command) {
-        if !self.ready() && !matches!(cmd, Command::Approve { .. }) {
+        if !self.ready() && !matches!(cmd, Command::Approve { .. } | Command::SetModel { .. } | Command::SetPermission { .. }) {
             self.queue.push_back(cmd);
             return;
         }
@@ -201,12 +205,24 @@ impl Driver {
                 let Some(thread) = self.thread_id.clone() else {
                     return;
                 };
-                self.send_request(
-                    Pending::TurnStart,
-                    "turn/start",
-                    json!({"threadId": thread, "input": extras::turn_input(&text, &self.skills)}),
-                )
-                .await;
+                let mut params = json!({"threadId": thread, "input": extras::turn_input(&text, &self.skills)});
+                if let Some(m) = &self.model {
+                    params["model"] = json!(m);
+                }
+                if let Some(e) = &self.effort {
+                    params["effort"] = json!(e);
+                }
+                self.send_request(Pending::TurnStart, "turn/start", params).await;
+            }
+            Command::SetModel { model, effort } => {
+                self.model = Some(model.clone());
+                if effort.is_some() {
+                    self.effort = effort.clone();
+                }
+                self.emit(AgentEvent::ModelChanged { model, effort: self.effort.clone() });
+            }
+            Command::SetPermission { permission } => {
+                self.config.permission = permission;
             }
             Command::Interrupt => {
                 if let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) {
@@ -294,6 +310,9 @@ impl Driver {
                         error: Some(e.message),
                     });
                 }
+                if matches!(kind, Pending::ModelList) {
+                    self.open_thread().await;
+                }
                 return;
             }
         };
@@ -301,25 +320,24 @@ impl Driver {
             Pending::Initialize => {
                 let n = rpc::notification("initialized", None);
                 self.write(&n).await;
-                match self.model.clone() {
-                    Some(_) => self.open_thread().await,
-                    None => {
-                        self.send_request(Pending::ModelList, "model/list", json!({}))
-                            .await
-                    }
-                }
+                // Always list models so the switcher has the live catalog, even when a
+                // model was already chosen. No extra prompt is sent.
+                self.send_request(Pending::ModelList, "model/list", json!({}))
+                    .await;
             }
             Pending::ModelList => {
-                let models = result.get("data").and_then(Value::as_array);
-                let pick = models.and_then(|m| {
-                    m.iter()
-                        .find(|x| x.get("isDefault").and_then(Value::as_bool) == Some(true))
-                        .or(m.first())
-                });
-                self.model = pick
-                    .and_then(|m| m.get("model").or(m.get("id")))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                self.models = extras::models_from_list(&result);
+                if !self.models.is_empty() {
+                    self.emit(AgentEvent::AvailableModels { models: self.models.clone() });
+                }
+                if self.model.is_none() {
+                    self.model = self
+                        .models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .or(self.models.first())
+                        .map(|m| m.id.clone());
+                }
                 if self.model.is_none() {
                     self.emit(AgentEvent::Error {
                         message: "model/list returned no model".into(),

@@ -16,6 +16,36 @@ use crate::transcript::{self, Row};
 use crate::ui::{self, icon};
 use crate::theme;
 
+fn tool_group_summary(items: &[Item]) -> String {
+    let mut reads = 0;
+    let mut cmds = 0;
+    let mut edits = 0;
+    let mut other = 0;
+    for item in items {
+        let Item::Tool { name, .. } = item else { continue };
+        match tool_icon(name) {
+            "file-text" => reads += 1,
+            "terminal" => cmds += 1,
+            "file-pen" => edits += 1,
+            _ => other += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if reads > 0 {
+        parts.push(format!("Read {reads} file{}", if reads == 1 { "" } else { "s" }));
+    }
+    if cmds > 0 {
+        parts.push(format!("Ran {cmds} command{}", if cmds == 1 { "" } else { "s" }));
+    }
+    if edits > 0 {
+        parts.push(format!("Edited {edits} file{}", if edits == 1 { "" } else { "s" }));
+    }
+    if other > 0 {
+        parts.push(format!("{other} other"));
+    }
+    format!("{} steps · {}", items.len(), parts.join(", "))
+}
+
 fn markdown_style() -> TextViewStyle {
     TextViewStyle::default().paragraph_gap(rems(0.7)).code_block(
         StyleRefinement::default()
@@ -325,8 +355,45 @@ impl ChatPane {
     }
 
     pub(crate) fn render_tool_group(&self, start: usize, end: usize, cx: &mut Context<Self>) -> AnyElement {
+        let count = end.saturating_sub(start);
+        let tools: Vec<&Item> = self.transcript.items[start..end].iter().collect();
+        let running = tools.iter().any(|i| matches!(i, Item::Tool { state: ToolState::Running, .. }));
+        let failed = tools.iter().any(|i| matches!(i, Item::Tool { state: ToolState::Failed, .. }));
+        let expanded = self.expanded_groups.contains(&start);
+        if count >= 3 && !expanded && !running && !failed {
+            let summary = tool_group_summary(&self.transcript.items[start..end]);
+            return div()
+                .id(("tool-group", self.index * 100_000 + start))
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_hover()))
+                .text_size(px(theme::TEXT_UI))
+                .text_color(theme::text_muted())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.expanded_groups.insert(start);
+                    this.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
+                    cx.notify();
+                }))
+                .child(icon("chevron-right").size_3())
+                .child(summary)
+                .into_any_element();
+        }
+        let show_from = if count >= 3 && running && !expanded { end.saturating_sub(3).max(start) } else { start };
         let mut group = div().v_flex().gap_0p5();
-        for k in start..end {
+        if show_from > start {
+            group = group.child(
+                div()
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child(format!("+{} earlier", show_from - start)),
+            );
+        }
+        for k in show_from..end {
             if let Some(tool) = self.transcript.items.get(k) {
                 group = group.child(self.render_tool(k, tool, cx));
             }
@@ -455,17 +522,29 @@ impl ChatPane {
                 .px_3p5()
                 .py_2p5()
                 .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::bg_field())
-                .border_1()
-                .border_color(theme::border_faint())
-                .text_size(px(theme::TEXT_CHAT - 0.5))
-                .line_height(relative(1.5))
+                .bg(theme::bg_user_bubble())
+                .text_size(px(theme::TEXT_CHAT))
+                .line_height(relative(theme::LINE_CHAT))
                 .child(SharedString::from(text.clone()))
                 .into_any_element(),
             Item::Assistant(_) => div().into_any_element(),
             Item::Tool { .. } => self.render_tool(ix, item, cx).into_any_element(),
+            Item::SystemNotice(text) => div()
+                .w_full()
+                .h_flex()
+                .justify_center()
+                .py_1()
+                .font_family(theme::MONO)
+                .text_size(px(11.5))
+                .text_color(theme::text_faint())
+                .child(format!("────────  {text}  ────────"))
+                .into_any_element(),
             Item::Approval { request_id, tool, description, state } => {
-                self.render_approval(ix, request_id, tool, description, *state, cx)
+                if *state == ApprovalState::Pending {
+                    div().into_any_element()
+                } else {
+                    self.render_approval(ix, request_id, tool, description, *state, cx)
+                }
             }
             Item::Error(msg) => div()
                 .h_flex()
@@ -484,7 +563,7 @@ impl ChatPane {
     }
 
     fn render_tool(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
-        let Item::Tool { name, summary, state, output, .. } = item else { return div().into_any_element() };
+        let Item::Tool { name, summary, state, output, delta, .. } = item else { return div().into_any_element() };
         let open = self.expanded.contains(&ix);
         let can_expand = output.as_ref().is_some_and(|o| !o.trim().is_empty());
         let running = *state == ToolState::Running;
@@ -518,13 +597,20 @@ impl ChatPane {
                         let full = SharedString::from(summary.clone());
                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
                     })
-                    .when(can_expand, |d| {
+                    .when(can_expand || (ic == "file-pen" && !summary.contains(' ')), |d| {
+                        let path = summary.clone();
+                        let open_diff = ic == "file-pen" && !summary.contains(' ');
                         d.cursor_pointer().hover(|d| d.text_color(theme::text())).on_click(cx.listener(
                             move |this, _, _, cx| {
-                                if !this.expanded.remove(&ix) {
-                                    this.expanded.insert(ix);
+                                if open_diff {
+                                    this.open_changed_file(path.clone(), cx);
                                 }
-                                this.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
+                                if can_expand {
+                                    if !this.expanded.remove(&ix) {
+                                        this.expanded.insert(ix);
+                                    }
+                                    this.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
+                                }
                                 cx.notify();
                             },
                         ))
@@ -542,8 +628,12 @@ impl ChatPane {
                             .truncate()
                             .text_color(theme::text_faint())
                             .when(mono, |d| d.font_family(theme::MONO).text_size(px(theme::TEXT_SMALL)))
+                            .when(ic == "file-pen" && !summary.contains(' '), |d| {
+                                d.cursor_pointer()
+                            })
                             .child(target),
                     )
+                    .when_some(*delta, |d, (a, r)| d.child(delta_label(a, r)))
                     .when(can_expand, |d| {
                         d.child(
                             div()
@@ -576,6 +666,19 @@ impl ChatPane {
                         .text_size(px(theme::TEXT_SMALL))
                         .line_height(relative(1.45))
                         .text_color(theme::text_muted())
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_end()
+                                .child(
+                                    ui::icon_button(("copy-out", self.index * 100_000 + ix), "copy", "Copy output")
+                                        .size(px(22.))
+                                        .on_click({
+                                            let out = output.clone().unwrap_or_default();
+                                            move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(out.clone()))
+                                        }),
+                                ),
+                        )
                         .child(out),
                 )
             })

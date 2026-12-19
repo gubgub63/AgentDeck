@@ -5,8 +5,8 @@
 //! With `AGENTDECK_FAKE_USAGE=1` the model is filled with fake data and nothing is fetched.
 
 use agentdeck_core::{AgentKind, Severity, UsageWindow};
-use gpui_kit::component::StyledExt as _;
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -18,6 +18,15 @@ use crate::workspace::Workspace;
 pub use crate::usage_sync::{fake_enabled, fake_snapshot, now_ms, KINDS, SyncState, UsageModel};
 
 // ---- formatting -------------------------------------------------------------------------
+
+fn local_reset(ms: i64) -> String {
+    let secs = ms / 1000;
+    let out = std::process::Command::new("date").args(["-r", &secs.to_string(), "+%H:%M"]).output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => resets_in(ms),
+    }
+}
 
 fn resets_in(ms: i64) -> String {
     let mins = ((ms - now_ms()) / 60_000).max(0);
@@ -70,127 +79,82 @@ fn tightest(u: &AgentUsage) -> Option<&UsageWindow> {
     u.snapshot.as_ref().and_then(|s| s.tightest())
 }
 
-// ---- ring -------------------------------------------------------------------------------
-
-/// A circular progress ring: a faint track plus a progress arc drawn as a stroked polyline
-/// (GPUI `canvas` + `PathBuilder::stroke`), starting at 12 o'clock and going clockwise.
-fn ring(percent: Option<f32>, color: Hsla, size: f32, stroke: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let c = bounds.center();
-            let r = size / 2.0 - stroke / 2.0;
-            let arc = |frac: f32| -> Option<Path> {
-                let steps = ((frac * 72.0).ceil() as usize).max(2);
-                let mut b = PathBuilder::stroke(px(stroke));
-                for i in 0..=steps {
-                    let a = -std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::TAU * i as f32 / steps as f32;
-                    let p = point(c.x + px(r * a.cos()), c.y + px(r * a.sin()));
-                    if i == 0 { b.move_to(p) } else { b.line_to(p) }
-                }
-                b.build().ok()
-            };
-            if let Some(track) = arc(0.9999) {
-                window.paint_path(track, theme::white(0.14));
-            }
-            if let Some(p) = percent.map(|p| (p / 100.0).clamp(0.0, 1.0)).filter(|p| *p > 0.004)
-                && let Some(progress) = arc(p)
-            {
-                window.paint_path(progress, color);
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-}
-
-/// Small usage ring of one agent (its tightest window) with its percentage, for the composer.
-pub fn mini_gauge(model: &UsageModel, kind: AgentKind, id: usize) -> impl IntoElement {
-    let u = model.get(kind);
-    let top = tightest(u);
-    let (percent, color) = match top {
-        Some(w) => (Some(w.used_percent), severity_color(effective(w))),
-        None => (None, theme::text_faint()),
-    };
-    let tip = match top {
-        Some(w) => format!("{} · {} {}% used", theme::agent_name(kind), w.label, w.used_percent.round() as i32),
-        None => format!("{} · limits unavailable", theme::agent_name(kind)),
-    };
-    div()
-        .id(("gauge", id))
-        .h_flex()
-        .items_center()
-        .gap_1p5()
-        .text_size(px(theme::TEXT_TINY))
-        .text_color(theme::text_faint())
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .child(div().relative().flex_none().size(px(14.)).child(ring(percent, color, 14., 1.75)))
-        .when_some(top, |d, w| d.child(format!("{}%", w.used_percent.round() as i32)))
-}
-
 // ---- sidebar footer ---------------------------------------------------------------------
 
-/// Pinned footer: one ring chip per agent. Click opens the details card.
+fn window_pct(u: &AgentUsage, label: &str) -> Option<f32> {
+    u.snapshot.as_ref()?.windows.iter().find(|w| w.label == label || w.label.starts_with(label)).map(|w| w.used_percent)
+}
+
+/// Pinned footer: two linear rows (Claude, Codex). Click opens the details card.
 pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let model = ws.usage.read(cx);
-    let mut row = div()
-        .h_flex()
-        .items_center()
-        .gap_1()
-        .h(px(44.))
-        .px_2()
-        .flex_none();
+    let now = now_ms();
+    let mut col = div()
+        .v_flex()
+        .gap(px(6.))
+        .px_3()
+        .py(px(10.))
+        .flex_none()
+        .border_t_1()
+        .border_color(theme::border());
     for (i, kind) in KINDS.into_iter().enumerate() {
         let u = model.get(kind);
+        let state = u.sync_state(now);
         let top = tightest(u);
-        let (percent, color) = match top {
-            Some(w) => (Some(w.used_percent), severity_color(effective(w))),
-            None => (None, theme::text_faint()),
+        let pct = top.map(|w| w.used_percent).unwrap_or(0.0);
+        let bar_color = match top.map(effective) {
+            Some(Severity::Critical) => theme::red(),
+            Some(Severity::Warning) => theme::amber(),
+            Some(_) => theme::agent_color(kind).opacity(0.65),
+            None => theme::text_faint(),
         };
-        let label = match top {
-            Some(w) => format!("{}%", w.used_percent.round() as i32),
-            None if u.loading => "…".into(),
-            None => "–".into(),
+        let five = window_pct(u, "5h").map(|p| format!("5h {}%", p.round() as i32));
+        let seven = window_pct(u, "7d").map(|p| format!("7d {}%", p.round() as i32));
+        let values = match (five, seven, top) {
+            (Some(a), Some(b), _) => format!("{a} · {b}"),
+            (_, _, Some(w)) => format!("{}%", w.used_percent.round() as i32),
+            _ if matches!(state, SyncState::Unavailable) => "Offline".into(),
+            _ => "—".into(),
         };
-        let tip = match top {
-            Some(w) => format!("{} · {} {}%", theme::agent_name(kind), w.label, w.used_percent.round() as i32),
-            None => format!("{} · limits unavailable", theme::agent_name(kind)),
-        };
-        row = row.child(
+        let stale = matches!(state, SyncState::Stale);
+        col = col.child(
             div()
-                .id(("usage-chip", i))
-                .h_flex()
-                .items_center()
-                .gap_1p5()
-                .h(px(30.))
-                .px_1p5()
-                .rounded(px(theme::RADIUS_CONTROL))
+                .id(("usage-row", i))
+                .v_flex()
+                .gap_1()
                 .cursor_pointer()
-                .hover(|d| d.bg(theme::bg_hover()))
-                .when(ws.usage_open, |d| d.bg(theme::bg_hover()))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_usage(cx)))
                 .child(
                     div()
-                        .relative()
-                        .flex_none()
-                        .size(px(22.))
                         .h_flex()
                         .items_center()
-                        .justify_center()
-                        .child(ring(percent, color, 22., 2.))
-                        .child(ui::agent_logo(kind, 12.)),
+                        .gap_1p5()
+                        .h(px(16.))
+                        .child(ui::agent_logo(kind, 13.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_muted())
+                                .child(theme::agent_name(kind)),
+                        )
+                        .child(div().flex_1())
+                        .when(matches!(state, SyncState::Syncing), |d| {
+                            d.child(div().size(px(10.)).child(Spinner::new().xsmall()))
+                        })
+                        .when(stale, |d| d.child(crate::ui::icon("circle-alert").size_3().text_color(theme::amber())))
+                        .child(
+                            div()
+                                .font_family(theme::MONO)
+                                .text_size(px(11.5))
+                                .text_color(theme::text_faint())
+                                .child(values),
+                        ),
                 )
-                .child(
-                    div()
-                        .min_w(px(28.))
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(if top.is_some() { theme::text_muted() } else { theme::text_faint() })
-                        .child(label),
-                ),
+                .child(ui::progress_bar(pct, bar_color, 3.).when(stale, |d| d.opacity(0.55))),
         );
     }
-    row
+    col
 }
 
 // ---- details card -----------------------------------------------------------------------
@@ -198,7 +162,7 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
 fn window_row(w: &UsageWindow) -> impl IntoElement {
     let color = severity_color(effective(w));
     let pct = w.used_percent.clamp(0.0, 100.0);
-    let resets = w.resets_at_ms.map(|ms| format!("resets in {}", resets_in(ms)));
+    let resets = w.resets_at_ms.map(|ms| format!("Resets {} ({})", local_reset(ms), resets_in(ms)));
     div()
         .v_flex()
         .gap_1()
@@ -312,7 +276,7 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .absolute()
         .left(px(8.))
         .right(px(8.))
-        .bottom(px(50.))
+        .bottom(px(82.))
         .v_flex()
         .gap_3()
         .p_3()

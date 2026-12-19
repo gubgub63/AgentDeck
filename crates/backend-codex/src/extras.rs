@@ -4,7 +4,7 @@
 //! Skills are invoked with `$name`; MCP servers are informational.
 
 use agentdeck_core::{
-    AgentKind, CompletionItem, CompletionKind, Severity, UsageSnapshot, UsageWindow,
+    AgentKind, CompletionItem, CompletionKind, ModelInfo, Severity, UsageSnapshot, UsageWindow,
 };
 use serde_json::{Value, json};
 
@@ -205,6 +205,45 @@ pub fn detect_skill_tokens<'a>(text: &str, known: &'a [Skill]) -> Vec<&'a Skill>
     found
 }
 
+/// `model/list` `data[]` -> switcher entries. Hidden models are skipped.
+pub fn models_from_list(result: &Value) -> Vec<ModelInfo> {
+    let Some(arr) = result.get("data").and_then(Value::as_array) else {
+        return vec![];
+    };
+    arr.iter()
+        .filter(|m| m.get("hidden").and_then(Value::as_bool) != Some(true))
+        .filter_map(|m| {
+            let id = m
+                .get("model")
+                .or_else(|| m.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let display = m.get("displayName").and_then(Value::as_str).unwrap_or(id);
+            let efforts = m
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|xs| {
+                    xs.iter()
+                        .filter_map(|e| {
+                            e.get("reasoningEffort")
+                                .or_else(|| e.get("effort"))
+                                .and_then(Value::as_str)
+                                .or_else(|| e.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]);
+            Some(ModelInfo {
+                id: id.to_string(),
+                display_name: display.to_string(),
+                is_default: m.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+                efforts,
+            })
+        })
+        .collect()
+}
+
 /// `turn/start` input items: the text item unchanged, then one `skill` item per detected token.
 pub fn turn_input(text: &str, known: &[Skill]) -> Value {
     let mut items = vec![json!({"type": "text", "text": text})];
@@ -229,6 +268,21 @@ mod tests {
                 path: "/s/thing/SKILL.md".into(),
             },
         ]
+    }
+
+    #[test]
+    fn models_from_list_reads_catalog() {
+        let v = json!({"data":[
+            {"id":"o3","model":"o3","displayName":"o3","isDefault":true,"hidden":false,
+             "supportedReasoningEfforts":[{"reasoningEffort":"low","description":""},{"reasoningEffort":"high","description":""}]},
+            {"id":"hidden","model":"hidden","displayName":"Hidden","isDefault":false,"hidden":true,
+             "supportedReasoningEfforts":[]}
+        ]});
+        let m = models_from_list(&v);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].id, "o3");
+        assert_eq!(m[0].efforts, vec!["low", "high"]);
+        assert!(m[0].is_default);
     }
 
     #[test]

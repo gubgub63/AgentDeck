@@ -87,7 +87,7 @@ pub fn naive_frame_prep(items: &[Item], streaming: &str) -> usize {
     let mut cost = 0;
     for item in items {
         match item {
-            Item::Assistant(t) | Item::User(t) | Item::Error(t) => {
+            Item::Assistant(t) | Item::User(t) | Item::Error(t) | Item::SystemNotice(t) => {
                 cost += markdown_prep_cost(t);
                 cost += t.len();
             }
@@ -123,7 +123,7 @@ pub fn virtualized_frame_prep(
                 Some(Item::Assistant(t)) => {
                     cost += if cache_hits { 1 } else { markdown_prep_cost(t) + t.len() };
                 }
-                Some(Item::User(t) | Item::Error(t)) => cost += t.len(),
+                Some(Item::User(t) | Item::Error(t) | Item::SystemNotice(t)) => cost += t.len(),
                 Some(Item::Approval { description, .. }) => cost += description.len(),
                 Some(Item::Tool { summary, output, .. }) => {
                     cost += summary.len();
