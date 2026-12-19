@@ -1,0 +1,25 @@
+#!/bin/sh
+# Build the app and wrap it in target/AgentDeck.app (dev bundle, unsigned).
+# Usage: scripts/bundle.sh [--release]
+set -e
+cd "$(dirname "$0")/.."
+PROFILE=debug
+if [ "$1" = "--release" ]; then PROFILE=release; cargo build -p agentdeck-app --release; else cargo build -p agentdeck-app; fi
+APP=target/AgentDeck.app
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS"
+cp "target/$PROFILE/agentdeck" "$APP/Contents/MacOS/agentdeck"
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>AgentDeck</string>
+  <key>CFBundleIdentifier</key><string>dev.agentdeck.app</string>
+  <key>CFBundleExecutable</key><string>agentdeck</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict></plist>
+PLIST
+echo "$APP"

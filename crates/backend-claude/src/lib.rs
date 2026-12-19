@@ -1,0 +1,186 @@
+//! Claude Code backend: drives the official `claude` CLI over stream-json stdio,
+//! so the user's Claude subscription is used. No API key, no token handling.
+
+mod parse;
+
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use agentdeck_core::{
+    AgentBackend, AgentEvent, AgentKind, Command, PermissionLevel, SessionConfig, SessionHandle,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command as Proc;
+use tokio::sync::mpsc;
+
+use parse::{Mapper, PendingMap};
+
+#[derive(Debug, Default)]
+pub struct ClaudeBackend {
+    /// Override the `claude` binary (else env `AGENTDECK_CLAUDE_BIN`, else `claude`).
+    pub claude_bin: Option<PathBuf>,
+}
+
+impl ClaudeBackend {
+    fn bin(&self) -> PathBuf {
+        self.claude_bin
+            .clone()
+            .or_else(|| std::env::var_os("AGENTDECK_CLAUDE_BIN").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("claude"))
+    }
+}
+
+fn permission_mode(p: PermissionLevel) -> &'static str {
+    match p {
+        PermissionLevel::Ask => "default",
+        PermissionLevel::AcceptEdits => "acceptEdits",
+        PermissionLevel::Plan => "plan",
+    }
+}
+
+/// Command-line arguments for `claude` (exposed for tests).
+fn build_args(config: &SessionConfig) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+        permission_mode(config.permission),
+    ]
+    .map(String::from)
+    .to_vec();
+    if let Some(m) = &config.model {
+        a.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(r) = &config.resume {
+        a.extend(["--resume".into(), r.clone()]);
+    }
+    a
+}
+
+impl AgentBackend for ClaudeBackend {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Claude
+    }
+
+    fn start(&self, config: SessionConfig) -> anyhow::Result<SessionHandle> {
+        let mut child = Proc::new(self.bin())
+            .args(build_args(&config))
+            .current_dir(&config.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("failed to spawn claude ({}): {e}", self.bin().display()))?;
+
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let pending: PendingMap = Default::default();
+
+        // stdin writer
+        let ev_w = ev_tx.clone();
+        let pending_w = pending.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let line = match cmd {
+                    Command::SendMessage(text) => {
+                        let _ = ev_w.send(AgentEvent::TurnStarted);
+                        parse::user_message_line(&text)
+                    }
+                    Command::Approve { request_id, decision } => {
+                        let p = pending_w.lock().unwrap().remove(&request_id);
+                        parse::approval_line(&request_id, &decision, p.as_ref())
+                    }
+                    Command::Interrupt => parse::interrupt_line(&uuid::Uuid::new_v4().to_string()),
+                    Command::Shutdown => break,
+                };
+                if stdin.write_all(line.as_bytes()).await.is_err()
+                    || stdin.write_all(b"\n").await.is_err()
+                    || stdin.flush().await.is_err()
+                {
+                    let _ = ev_w.send(AgentEvent::Error { message: "claude stdin closed".into() });
+                    return;
+                }
+            }
+            // Shutdown or all senders dropped: closing stdin makes claude exit.
+            drop(stdin);
+        });
+
+        // stderr: forward non-empty lines as Error events, capped to avoid spam.
+        let ev_e = ev_tx.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut sent = 0;
+            while let Ok(Some(l)) = lines.next_line().await {
+                let l = l.trim();
+                if l.is_empty() {
+                    continue;
+                }
+                if sent < 20 {
+                    sent += 1;
+                    let _ = ev_e.send(AgentEvent::Error { message: format!("claude stderr: {l}") });
+                }
+            }
+        });
+
+        // stdout reader + process supervisor
+        tokio::spawn(async move {
+            let mut mapper = Mapper::new(pending);
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(l)) => {
+                        for ev in mapper.map_line(&l) {
+                            let _ = ev_tx.send(ev);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = ev_tx.send(AgentEvent::Error { message: format!("stdout read error: {e}") });
+                        break;
+                    }
+                }
+            }
+            // Give a closed-stdin child a moment to exit on its own, then kill.
+            let code = match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(s)) => s.code(),
+                _ => {
+                    let _ = child.kill().await;
+                    child.wait().await.ok().and_then(|s| s.code())
+                }
+            };
+            let _ = stderr_task.await;
+            let _ = ev_tx.send(AgentEvent::Exited { code });
+        });
+
+        Ok(SessionHandle { kind: AgentKind::Claude, commands: cmd_tx, events: ev_rx })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args() {
+        let mut c = SessionConfig::new("/tmp");
+        c.model = Some("haiku".into());
+        c.resume = Some("abc".into());
+        c.permission = PermissionLevel::AcceptEdits;
+        let a = build_args(&c).join(" ");
+        assert!(a.contains("--permission-prompt-tool stdio"));
+        assert!(a.contains("--permission-mode acceptEdits"));
+        assert!(a.ends_with("--model haiku --resume abc"));
+    }
+}

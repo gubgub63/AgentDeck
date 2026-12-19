@@ -1,0 +1,332 @@
+//! Root view: owns projects, panes, layout and focus; routes sidebar actions to panes.
+
+use std::path::{Path, PathBuf};
+
+use agentdeck_core::AgentKind;
+use agentdeck_store::{ConversationSummary, Project, Store};
+use gpui_kit::component::StyledExt as _;
+use gpui_kit::*;
+
+use crate::chat_pane::{ChatPane, PaneEvent};
+use crate::data;
+use crate::tiles::Layout;
+use crate::{sidebar, tiles};
+
+actions!(agentdeck, [FocusPane1, FocusPane2, FocusPane3, FocusPane4, Quit]);
+
+/// On first run (no project saved) the most recently used folders found in the agents'
+/// history are added automatically, up to this many.
+const AUTO_ADD_ON_FIRST_RUN: usize = 8;
+
+pub struct ProjectEntry {
+    pub project: Project,
+    pub expanded: bool,
+    pub show_all: bool,
+    pub loading: bool,
+    pub conversations: Vec<ConversationSummary>,
+}
+
+pub struct Workspace {
+    store: Option<Store>,
+    pub projects: Vec<ProjectEntry>,
+    pub selected: Option<usize>,
+    pub panes: Vec<Entity<ChatPane>>,
+    pub layout: Layout,
+    pub focused: usize,
+    focus_handle: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subs = Vec::new();
+        let mut panes = Vec::new();
+        for i in 0..4 {
+            let pane = cx.new(|cx| ChatPane::new(i, window, cx));
+            subs.push(cx.subscribe_in(&pane, window, move |this, pane, ev: &PaneEvent, window, cx| match ev {
+                PaneEvent::Focus => this.set_focus(i, window, cx),
+                PaneEvent::Start(kind) => {
+                    this.set_focus(i, window, cx);
+                    if let Some(pi) = this.selected {
+                        this.start_in_pane(pane.clone(), pi, *kind, None, window, cx);
+                    }
+                }
+                PaneEvent::Activity(path) => this.reload_path(PathBuf::from(path), cx),
+            }));
+            panes.push(pane);
+        }
+        subs.push(cx.on_app_quit(|this, cx| {
+            for pane in &this.panes {
+                pane.update(cx, |p, _| p.shutdown());
+            }
+            async {}
+        }));
+
+        let mut ws = Self {
+            store: data::open_store(),
+            projects: Vec::new(),
+            selected: None,
+            panes,
+            layout: Layout::Two,
+            focused: 0,
+            focus_handle: cx.focus_handle(),
+            _subs: subs,
+        };
+        ws.panes[0].update(cx, |p, _| p.focused = true);
+        ws.load_projects(cx);
+        // Debug hook: AGENTDECK_EXTRA_PROJECT + AGENTDECK_AUTOSEND start a Claude session
+        // in pane 1 and send the text, to exercise the pipeline without driving the UI.
+        if let (Ok(text), Some(ix)) = (std::env::var("AGENTDECK_AUTOSEND"), ws.projects.len().checked_sub(1)) {
+            let pane = ws.panes[0].clone();
+            ws.start_in_pane(pane.clone(), ix, AgentKind::Claude, None, window, cx);
+            pane.update(cx, |p, cx| p.autosend(text, cx));
+        }
+        ws
+    }
+
+    // ---- projects --------------------------------------------------------------------
+
+    fn load_projects(&mut self, cx: &mut Context<Self>) {
+        let saved = self.store.as_ref().map(data::store_projects).unwrap_or_default();
+        let first_run = saved.is_empty();
+        for p in saved {
+            self.push_project(p, cx);
+        }
+        if let Ok(extra) = std::env::var("AGENTDECK_EXTRA_PROJECT") {
+            self.add_project_path(Path::new(&extra), cx);
+        }
+        if first_run {
+            // Suggest the user's real projects: scan the agents' history off the UI thread.
+            let scan = cx.background_spawn(async { data::discover() });
+            cx.spawn(async move |this, cx| {
+                let found = scan.await;
+                this.update(cx, |this, cx| {
+                    for path in found.into_iter().take(AUTO_ADD_ON_FIRST_RUN) {
+                        this.add_project_path(&path, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn push_project(&mut self, project: Project, cx: &mut Context<Self>) -> usize {
+        if let Some(i) = self.projects.iter().position(|e| e.project.path == project.path) {
+            return i;
+        }
+        let path = project.path.clone();
+        self.projects.push(ProjectEntry {
+            project,
+            expanded: false,
+            show_all: false,
+            loading: true,
+            conversations: Vec::new(),
+        });
+        self.reload_path(path, cx);
+        let i = self.projects.len() - 1;
+        if self.selected.is_none() {
+            self.select(i, cx);
+        }
+        i
+    }
+
+    pub fn add_project_path(&mut self, path: &Path, cx: &mut Context<Self>) -> usize {
+        if !path.is_dir() {
+            return self.selected.unwrap_or(0);
+        }
+        let project = self
+            .store
+            .as_mut()
+            .and_then(|s| data::store_add(s, path))
+            .unwrap_or_else(|| data::ephemeral_project(path));
+        let i = self.push_project(project, cx);
+        cx.notify();
+        i
+    }
+
+    pub fn pick_project(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update(cx, |this, cx| {
+                    for p in paths {
+                        let i = this.add_project_path(&p, cx);
+                        this.select(i, cx);
+                        this.projects[i].expanded = true;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub fn remove_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.projects.len() {
+            return;
+        }
+        let entry = self.projects.remove(ix);
+        if let Some(store) = self.store.as_mut() {
+            data::store_remove(store, &entry.project.id);
+        }
+        self.selected = match self.selected {
+            Some(s) if s == ix => None,
+            Some(s) if s > ix => Some(s - 1),
+            other => other,
+        };
+        self.sync_suggestions(cx);
+        cx.notify();
+    }
+
+    pub fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.selected = Some(ix);
+        self.sync_suggestions(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(e) = self.projects.get_mut(ix) {
+            e.expanded = !e.expanded;
+        }
+        self.select(ix, cx);
+    }
+
+    pub fn toggle_show_all(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(e) = self.projects.get_mut(ix) {
+            e.show_all = !e.show_all;
+        }
+        cx.notify();
+    }
+
+    fn sync_suggestions(&mut self, cx: &mut Context<Self>) {
+        let project = self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.clone());
+        for pane in &self.panes {
+            pane.update(cx, |p, cx| {
+                p.suggested = project.clone();
+                cx.notify();
+            });
+        }
+    }
+
+    // ---- conversations ----------------------------------------------------------------
+
+    pub fn reload_all(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self.projects.iter().map(|e| e.project.path.clone()).collect();
+        for p in paths {
+            self.reload_path(p, cx);
+        }
+    }
+
+    pub fn reload_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let p = path.clone();
+        let scan = cx.background_spawn(async move { data::conversations(&p) });
+        cx.spawn(async move |this, cx| {
+            let list = scan.await;
+            this.update(cx, |this, cx| {
+                if let Some(e) = this.projects.iter_mut().find(|e| e.project.path == path) {
+                    e.conversations = list;
+                    e.loading = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---- sessions ---------------------------------------------------------------------
+
+    fn start_in_pane(
+        &mut self,
+        pane: Entity<ChatPane>,
+        project_ix: usize,
+        kind: AgentKind,
+        conv: Option<ConversationSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.projects.get_mut(project_ix) else { return };
+        entry.expanded = true;
+        let project = entry.project.clone();
+        pane.update(cx, |p, cx| p.begin(kind, project, conv, window, cx));
+        cx.notify();
+    }
+
+    /// Sidebar: new session in the focused pane.
+    pub fn new_session(&mut self, project_ix: usize, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(project_ix, cx);
+        let pane = self.panes[self.focused].clone();
+        self.start_in_pane(pane, project_ix, kind, None, window, cx);
+    }
+
+    /// Sidebar: resume a conversation in the focused pane (history shown first).
+    pub fn open_conversation(
+        &mut self,
+        project_ix: usize,
+        conv: ConversationSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(project_ix, cx);
+        let pane = self.panes[self.focused].clone();
+        let kind = conv.agent;
+        self.start_in_pane(pane, project_ix, kind, Some(conv), window, cx);
+    }
+
+    // ---- layout / focus ---------------------------------------------------------------
+
+    pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        self.layout = layout;
+        if self.focused >= layout.count() {
+            self.focused = 0;
+            self.apply_focus(cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_focus(&mut self, cx: &mut Context<Self>) {
+        for (i, pane) in self.panes.iter().enumerate() {
+            let on = i == self.focused;
+            pane.update(cx, |p, cx| {
+                if p.focused != on {
+                    p.focused = on;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub fn set_focus(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.layout.count() {
+            return;
+        }
+        self.focused = ix;
+        self.apply_focus(cx);
+        self.panes[ix].update(cx, |p, cx| p.focus_input(window, cx));
+        cx.notify();
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("workspace")
+            .track_focus(&self.focus_handle)
+            .key_context("Workspace")
+            .on_action(cx.listener(|this, _: &FocusPane1, w, cx| this.set_focus(0, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane2, w, cx| this.set_focus(1, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane3, w, cx| this.set_focus(2, w, cx)))
+            .on_action(cx.listener(|this, _: &FocusPane4, w, cx| this.set_focus(3, w, cx)))
+            .size_full()
+            .h_flex()
+            .child(sidebar::render(self, cx))
+            .child(tiles::render(self, cx))
+    }
+}

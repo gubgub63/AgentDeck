@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/backend-claude", "crates/backend-codex", "crates/cli", "crates/store", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+agentdeck-core = { path = "crates/core" }
+agentdeck-claude = { path = "crates/backend-claude" }
+agentdeck-codex = { path = "crates/backend-codex" }
+agentdeck-store = { path = "crates/store" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "io-std", "time"] }
+uuid = { version = "1", features = ["v4"] }

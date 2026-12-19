@@ -1,0 +1,314 @@
+//! Process driver: spawns `codex app-server`, runs the handshake, pumps messages.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use agentdeck_core::{
+    AgentEvent, AgentKind, ApprovalDecision, Command, PermissionLevel, SessionConfig, SessionHandle,
+};
+use anyhow::Context;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
+use tokio::sync::mpsc;
+
+use crate::mapping::{self, ApprovalKind};
+use crate::rpc::{self, Incoming, Requests};
+
+#[derive(Debug)]
+enum Pending {
+    Initialize,
+    ModelList,
+    ThreadStart,
+    ThreadResume,
+    TurnStart,
+    Other,
+}
+
+fn sandbox_for(p: PermissionLevel) -> &'static str {
+    match p {
+        PermissionLevel::Ask | PermissionLevel::Plan => "read-only",
+        PermissionLevel::AcceptEdits => "workspace-write",
+    }
+}
+
+pub fn start(bin: PathBuf, config: SessionConfig) -> anyhow::Result<SessionHandle> {
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("app-server")
+        .current_dir(&config.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("cannot spawn {}", bin.display()))?;
+    let stdin = child.stdin.take().context("no stdin")?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let stderr = child.stderr.take().context("no stderr")?;
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+
+    // stdout/stderr readers feed one channel so the main loop stays a single select.
+    let (line_tx, line_rx) = mpsc::unbounded_channel::<Line>();
+    let tx = line_tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if tx.send(Line::Out(l)).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Line::OutClosed);
+    });
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            // tracing output looks like "<ts>  INFO ..." / "WARN"; only forward real errors.
+            if l.contains(" ERROR ") && line_tx.send(Line::Err(l)).is_err() {
+                return;
+            }
+        }
+    });
+
+    tokio::spawn(run(child, stdin, config, cmd_rx, line_rx, ev_tx));
+    Ok(SessionHandle { kind: AgentKind::Codex, commands: cmd_tx, events: ev_rx })
+}
+
+enum Line {
+    Out(String),
+    OutClosed,
+    Err(String),
+}
+
+struct Driver {
+    stdin: ChildStdin,
+    events: mpsc::UnboundedSender<AgentEvent>,
+    reqs: Requests<Pending>,
+    config: SessionConfig,
+    model: Option<String>,
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    queue: VecDeque<Command>,
+    /// Server requests awaiting a user decision: jsonrpc id string -> (raw id, kind, params).
+    approvals: HashMap<String, (Value, ApprovalKind, Value)>,
+}
+
+async fn run(
+    mut child: Child,
+    stdin: ChildStdin,
+    config: SessionConfig,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    mut lines: mpsc::UnboundedReceiver<Line>,
+    events: mpsc::UnboundedSender<AgentEvent>,
+) {
+    let mut d = Driver {
+        stdin,
+        events,
+        reqs: Requests::default(),
+        model: config.model.clone(),
+        config,
+        thread_id: None,
+        turn_id: None,
+        queue: VecDeque::new(),
+        approvals: HashMap::new(),
+    };
+    let init = d.reqs.request(
+        Pending::Initialize,
+        "initialize",
+        json!({"clientInfo": {"name": "agentdeck", "title": "AgentDeck", "version": env!("CARGO_PKG_VERSION")}}),
+    );
+    d.write(&init).await;
+
+    loop {
+        tokio::select! {
+            cmd = commands.recv() => match cmd {
+                Some(Command::Shutdown) | None => break,
+                Some(c) => d.handle_command(c).await,
+            },
+            line = lines.recv() => match line {
+                Some(Line::Out(l)) => d.handle_line(&l).await,
+                Some(Line::Err(l)) => d.emit(AgentEvent::Error { message: l }),
+                Some(Line::OutClosed) | None => break,
+            },
+        }
+    }
+    let _ = d.stdin.shutdown().await;
+    drop(d.stdin);
+    let code = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await {
+        Ok(Ok(s)) => s.code(),
+        _ => {
+            let _ = child.kill().await;
+            child.wait().await.ok().and_then(|s| s.code())
+        }
+    };
+    let _ = d.events.send(AgentEvent::Exited { code });
+}
+
+impl Driver {
+    fn emit(&self, e: AgentEvent) {
+        let _ = self.events.send(e);
+    }
+
+    async fn write(&mut self, line: &str) {
+        let mut buf = line.as_bytes().to_vec();
+        buf.push(b'\n');
+        if self.stdin.write_all(&buf).await.is_err() || self.stdin.flush().await.is_err() {
+            // Child is gone; the stdout reader will end the session.
+        }
+    }
+
+    async fn send_request(&mut self, kind: Pending, method: &str, params: Value) {
+        let line = self.reqs.request(kind, method, params);
+        self.write(&line).await;
+    }
+
+    fn ready(&self) -> bool {
+        self.thread_id.is_some()
+    }
+
+    async fn handle_command(&mut self, cmd: Command) {
+        if !self.ready() && !matches!(cmd, Command::Approve { .. }) {
+            self.queue.push_back(cmd);
+            return;
+        }
+        match cmd {
+            Command::SendMessage(text) => {
+                let Some(thread) = self.thread_id.clone() else { return };
+                self.send_request(
+                    Pending::TurnStart,
+                    "turn/start",
+                    json!({"threadId": thread, "input": [{"type": "text", "text": text}]}),
+                )
+                .await;
+            }
+            Command::Interrupt => {
+                if let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) {
+                    self.send_request(
+                        Pending::Other,
+                        "turn/interrupt",
+                        json!({"threadId": thread, "turnId": turn}),
+                    )
+                    .await;
+                }
+            }
+            Command::Approve { request_id, decision } => self.approve(&request_id, &decision).await,
+            Command::Shutdown => {}
+        }
+    }
+
+    async fn approve(&mut self, request_id: &str, decision: &ApprovalDecision) {
+        match self.approvals.remove(request_id) {
+            Some((id, kind, params)) => {
+                let line = rpc::response(&id, mapping::approval_result(&kind, decision, &params));
+                self.write(&line).await;
+            }
+            None => self.emit(AgentEvent::Error { message: format!("unknown approval request {request_id}") }),
+        }
+    }
+
+    async fn flush_queue(&mut self) {
+        while let Some(c) = self.queue.pop_front() {
+            Box::pin(self.handle_command(c)).await;
+        }
+    }
+
+    async fn handle_line(&mut self, line: &str) {
+        match rpc::parse_line(line) {
+            Some(Incoming::Response { id, result }) => self.handle_response(id, result).await,
+            Some(Incoming::ServerRequest { id, method, params }) => {
+                match mapping::map_server_request(&id, &method, &params) {
+                    Some((kind, req)) => {
+                        self.approvals.insert(req.request_id.clone(), (id, kind, params));
+                        self.emit(AgentEvent::ApprovalRequested(req));
+                    }
+                    None => {
+                        let line = rpc::error_response(&id, -32601, &format!("unsupported request: {method}"));
+                        self.write(&line).await;
+                    }
+                }
+            }
+            Some(Incoming::Notification { method, params }) => {
+                if method == "turn/started" {
+                    self.turn_id = mapping::turn_id(&params);
+                } else if method == "turn/completed" {
+                    self.turn_id = None;
+                }
+                for e in mapping::map_notification(&method, &params) {
+                    self.emit(e);
+                }
+            }
+            None => {}
+        }
+    }
+
+    async fn handle_response(&mut self, id: i64, result: Result<Value, rpc::RpcError>) {
+        let Some(kind) = self.reqs.take(id) else { return };
+        let result = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.emit(AgentEvent::Error { message: format!("{:?} failed: {}", kind, e.message) });
+                if matches!(kind, Pending::TurnStart) {
+                    self.emit(AgentEvent::TurnCompleted { is_error: true, error: Some(e.message) });
+                }
+                return;
+            }
+        };
+        match kind {
+            Pending::Initialize => {
+                let n = rpc::notification("initialized", None);
+                self.write(&n).await;
+                match self.model.clone() {
+                    Some(_) => self.open_thread().await,
+                    None => self.send_request(Pending::ModelList, "model/list", json!({})).await,
+                }
+            }
+            Pending::ModelList => {
+                let models = result.get("data").and_then(Value::as_array);
+                let pick = models.and_then(|m| {
+                    m.iter().find(|x| x.get("isDefault").and_then(Value::as_bool) == Some(true)).or(m.first())
+                });
+                self.model = pick.and_then(|m| m.get("model").or(m.get("id"))).and_then(Value::as_str).map(str::to_string);
+                if self.model.is_none() {
+                    self.emit(AgentEvent::Error { message: "model/list returned no model".into() });
+                }
+                self.open_thread().await;
+            }
+            Pending::ThreadStart | Pending::ThreadResume => {
+                let Some(tid) = result.pointer("/thread/id").and_then(Value::as_str) else {
+                    self.emit(AgentEvent::Error { message: "thread response without id".into() });
+                    return;
+                };
+                self.thread_id = Some(tid.to_string());
+                let model = result.get("model").and_then(Value::as_str).map(str::to_string).or(self.model.clone());
+                self.emit(AgentEvent::SessionStarted { session_id: tid.to_string(), model });
+                self.flush_queue().await;
+            }
+            Pending::TurnStart => {
+                if let Some(t) = mapping::turn_id(&result) {
+                    self.turn_id = Some(t);
+                }
+            }
+            Pending::Other => {}
+        }
+    }
+
+    async fn open_thread(&mut self) {
+        let mut params = json!({
+            "cwd": self.config.cwd,
+            "approvalPolicy": "on-request",
+            "sandbox": sandbox_for(self.config.permission),
+        });
+        if let Some(m) = &self.model {
+            params["model"] = json!(m);
+        }
+        match self.config.resume.clone() {
+            Some(id) => {
+                params["threadId"] = json!(id);
+                self.send_request(Pending::ThreadResume, "thread/resume", params).await;
+            }
+            None => self.send_request(Pending::ThreadStart, "thread/start", params).await,
+        }
+    }
+}

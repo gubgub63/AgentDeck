@@ -1,0 +1,16 @@
+[package]
+name = "agentdeck-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agentdeck-cli"
+path = "src/main.rs"
+
+[dependencies]
+agentdeck-core.workspace = true
+agentdeck-claude.workspace = true
+agentdeck-codex.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "agentdeck-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agentdeck"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1.0.0"
+agentdeck-core.workspace = true
+agentdeck-claude.workspace = true
+agentdeck-codex.workspace = true
+agentdeck-store.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

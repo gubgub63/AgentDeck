@@ -1,0 +1,270 @@
+//! Conversation model of one pane, and the glue to the agent backends.
+//!
+//! [`Transcript`] is pure data: it folds [`AgentEvent`]s into a list of [`Item`]s the
+//! UI renders. Nothing here touches GPUI, so it is easy to reason about and test.
+
+use std::sync::OnceLock;
+
+use agentdeck_claude::ClaudeBackend;
+use agentdeck_codex::CodexBackend;
+use agentdeck_core::{AgentBackend, AgentEvent, AgentKind, SessionConfig, SessionHandle};
+use agentdeck_store::TranscriptEntry;
+use serde_json::Value;
+
+/// The one multi-thread tokio runtime of the app (backends spawn child processes on it).
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("agentdeck-rt")
+            .build()
+            .expect("tokio runtime")
+    })
+}
+
+/// Start a backend inside the runtime context (required by the backends).
+pub fn start_backend(kind: AgentKind, config: SessionConfig) -> anyhow::Result<SessionHandle> {
+    let _guard = runtime().enter();
+    match kind {
+        AgentKind::Claude => ClaudeBackend::default().start(config),
+        AgentKind::Codex => CodexBackend::default().start(config),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// No session yet.
+    Empty,
+    Starting,
+    Idle,
+    Working,
+    WaitingApproval,
+    Error,
+    Exited,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Empty => "no session",
+            Status::Starting => "starting",
+            Status::Idle => "idle",
+            Status::Working => "working",
+            Status::WaitingApproval => "waiting approval",
+            Status::Error => "error",
+            Status::Exited => "exited",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolState {
+    Running,
+    Ok,
+    Failed,
+    /// Replayed from history: outcome unknown.
+    History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalState {
+    Pending,
+    Allowed,
+    Denied,
+}
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    User(String),
+    Assistant(String),
+    Tool { id: String, name: String, summary: String, state: ToolState, output: Option<String> },
+    Approval { request_id: String, tool: String, description: String, state: ApprovalState },
+    Error(String),
+}
+
+#[derive(Debug)]
+pub struct Transcript {
+    pub items: Vec<Item>,
+    /// Text streamed so far for the answer being written.
+    pub streaming: String,
+    pub status: Status,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    /// Last rate-limit info reported by the CLI, if any.
+    pub rate_limit: Option<Value>,
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            streaming: String::new(),
+            status: Status::Empty,
+            model: None,
+            session_id: None,
+            rate_limit: None,
+        }
+    }
+}
+
+impl Transcript {
+    pub fn load_history(&mut self, entries: Vec<TranscriptEntry>) {
+        self.items = entries
+            .into_iter()
+            .map(|e| match e {
+                TranscriptEntry::User(t) => Item::User(t),
+                TranscriptEntry::Assistant(t) => Item::Assistant(t),
+                TranscriptEntry::Tool { name, summary } => Item::Tool {
+                    id: String::new(),
+                    name,
+                    summary,
+                    state: ToolState::History,
+                    output: None,
+                },
+            })
+            .collect();
+    }
+
+    pub fn push_user(&mut self, text: String) {
+        self.items.push(Item::User(text));
+        self.status = Status::Working;
+    }
+
+    /// Fold one backend event into the transcript.
+    pub fn apply(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::SessionStarted { session_id, model } => {
+                self.session_id = Some(session_id);
+                self.model = model.or(self.model.take());
+                if matches!(self.status, Status::Starting | Status::Empty) {
+                    self.status = Status::Idle;
+                }
+            }
+            AgentEvent::TurnStarted => self.status = Status::Working,
+            AgentEvent::TextDelta { text } => {
+                self.streaming.push_str(&text);
+                self.status = Status::Working;
+            }
+            AgentEvent::AssistantMessage { text } => {
+                // The final message replaces what was streamed: never show both.
+                self.streaming.clear();
+                if !text.trim().is_empty() {
+                    self.items.push(Item::Assistant(text));
+                }
+            }
+            AgentEvent::ToolCall { id, name, input } => {
+                self.flush_streaming();
+                let summary = summarize_input(&name, &input);
+                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None });
+            }
+            AgentEvent::ToolResult { id, output, is_error } => {
+                for item in self.items.iter_mut().rev() {
+                    if let Item::Tool { id: tid, state, output: out, .. } = item
+                        && *tid == id
+                    {
+                        *state = if is_error { ToolState::Failed } else { ToolState::Ok };
+                        *out = Some(output);
+                        break;
+                    }
+                }
+            }
+            AgentEvent::ApprovalRequested(req) => {
+                self.flush_streaming();
+                self.items.push(Item::Approval {
+                    request_id: req.request_id,
+                    tool: req.tool,
+                    description: req.description,
+                    state: ApprovalState::Pending,
+                });
+                self.status = Status::WaitingApproval;
+            }
+            AgentEvent::RateLimit { info } => self.rate_limit = Some(info),
+            AgentEvent::TurnCompleted { is_error, error } => {
+                self.flush_streaming();
+                if is_error {
+                    self.items.push(Item::Error(error.unwrap_or_else(|| "turn failed".into())));
+                    self.status = Status::Error;
+                } else {
+                    self.status = Status::Idle;
+                }
+            }
+            AgentEvent::Error { message } => {
+                self.flush_streaming();
+                self.items.push(Item::Error(message));
+                self.status = Status::Error;
+            }
+            AgentEvent::Exited { code } => {
+                self.flush_streaming();
+                if code.is_some_and(|c| c != 0) && self.status != Status::Error {
+                    self.items.push(Item::Error(format!("agent exited with code {}", code.unwrap_or(-1))));
+                }
+                self.status = Status::Exited;
+            }
+        }
+    }
+
+    /// Keep streamed text that never got its final message (interrupt, crash).
+    fn flush_streaming(&mut self) {
+        if !self.streaming.trim().is_empty() {
+            self.items.push(Item::Assistant(std::mem::take(&mut self.streaming)));
+        } else {
+            self.streaming.clear();
+        }
+    }
+
+    pub fn resolve_approval(&mut self, request_id: &str, allowed: bool) {
+        for item in self.items.iter_mut() {
+            if let Item::Approval { request_id: rid, state, .. } = item
+                && rid == request_id
+            {
+                *state = if allowed { ApprovalState::Allowed } else { ApprovalState::Denied };
+            }
+        }
+        if !self.items.iter().any(|i| matches!(i, Item::Approval { state: ApprovalState::Pending, .. }))
+            && self.status == Status::WaitingApproval
+        {
+            self.status = Status::Working;
+        }
+    }
+}
+
+/// One-line, human readable description of a tool input.
+pub fn summarize_input(name: &str, input: &Value) -> String {
+    let pick = |keys: &[&str]| {
+        keys.iter().find_map(|k| input.get(*k).and_then(Value::as_str)).map(str::to_owned)
+    };
+    let text = pick(&["command", "file_path", "path", "pattern", "url", "query", "description"])
+        .or_else(|| input.as_str().map(str::to_owned))
+        .unwrap_or_else(|| {
+            let raw = input.to_string();
+            if raw == "null" || raw == "{}" { name.to_owned() } else { raw }
+        });
+    one_line(&text, 140)
+}
+
+pub fn one_line(text: &str, max: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        let cut: String = flat.chars().take(max).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_message_replaces_stream() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::TextDelta { text: "po".into() });
+        t.apply(AgentEvent::TextDelta { text: "ng".into() });
+        t.apply(AgentEvent::AssistantMessage { text: "pong".into() });
+        assert!(t.streaming.is_empty());
+        assert_eq!(t.items.len(), 1);
+    }
+}
