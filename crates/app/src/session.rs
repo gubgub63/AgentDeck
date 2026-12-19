@@ -127,6 +127,16 @@ impl Transcript {
             .collect();
     }
 
+    /// Insert loaded history in front of any live items already on this transcript.
+    /// Used when a resumed conversation's store load finishes after the session started.
+    pub fn prepend_history(&mut self, entries: Vec<TranscriptEntry>) {
+        let mut history = Transcript::default();
+        history.load_history(entries);
+        let live = std::mem::take(&mut self.items);
+        self.items = history.items;
+        self.items.extend(live);
+    }
+
     pub fn push_user(&mut self, text: String) {
         self.items.push(Item::User(text));
         self.status = Status::Working;
@@ -324,5 +334,19 @@ mod tests {
         t.apply(AgentEvent::AssistantMessage { text: "pong".into() });
         assert!(t.streaming.is_empty());
         assert_eq!(t.items.len(), 1);
+    }
+
+    #[test]
+    fn prepend_history_keeps_live_tail() {
+        let mut t = Transcript::default();
+        t.push_user("live follow-up".into());
+        t.prepend_history(vec![
+            TranscriptEntry::User("hello".into()),
+            TranscriptEntry::Assistant("hi".into()),
+        ]);
+        assert_eq!(t.items.len(), 3);
+        assert!(matches!(&t.items[0], Item::User(s) if s == "hello"));
+        assert!(matches!(&t.items[1], Item::Assistant(s) if s == "hi"));
+        assert!(matches!(&t.items[2], Item::User(s) if s == "live follow-up"));
     }
 }

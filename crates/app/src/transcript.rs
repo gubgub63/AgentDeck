@@ -15,6 +15,38 @@ pub enum Row {
     Streaming,
 }
 
+/// Snapshot of the transcript fields the virtualized list needs. Built by the
+/// pane and passed into `TranscriptView` so sync never re-leases `ChatPane`.
+#[derive(Debug, Clone)]
+pub struct TranscriptSnapshot<'a> {
+    pub items: &'a [Item],
+    pub streaming: &'a str,
+    pub conv_gen: u64,
+}
+
+impl<'a> TranscriptSnapshot<'a> {
+    pub fn from_transcript(transcript: &'a crate::session::Transcript, conv_gen: u64) -> Self {
+        Self { items: &transcript.items, streaming: &transcript.streaming, conv_gen }
+    }
+
+    pub fn streaming_active(&self) -> bool {
+        !self.streaming.is_empty()
+    }
+
+    pub fn rows(&self) -> Vec<Row> {
+        layout_rows(self.items, self.streaming_active())
+    }
+}
+
+/// Rebuild the virtualized row list from a snapshot. Returns whether the row
+/// count changed (the list must be reset rather than spliced).
+pub fn apply_snapshot(rows: &mut Vec<Row>, snapshot: &TranscriptSnapshot<'_>) -> bool {
+    let next = snapshot.rows();
+    let changed = rows.len() != next.len();
+    *rows = next;
+    changed
+}
+
 /// Group the transcript into display rows. Consecutive tools share one row so a
 /// 20-step turn does not explode the list.
 pub fn layout_rows(items: &[Item], streaming: bool) -> Vec<Row> {
@@ -182,6 +214,35 @@ pub fn fixture_250() -> (Vec<Item>, String) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn prepend_history_then_sync_rows() {
+        let mut transcript = crate::session::Transcript::default();
+        transcript.push_user("and then?".into());
+        transcript.prepend_history(vec![
+            agentdeck_store::TranscriptEntry::User("open the file".into()),
+            agentdeck_store::TranscriptEntry::Tool { name: "Read".into(), summary: "a.rs".into() },
+            agentdeck_store::TranscriptEntry::Assistant("done".into()),
+        ]);
+        let snapshot = TranscriptSnapshot::from_transcript(&transcript, 1);
+        let mut rows = Vec::new();
+        assert!(apply_snapshot(&mut rows, &snapshot));
+        assert_eq!(
+            rows,
+            vec![
+                Row::Item { ix: 0 },
+                Row::Tools { start: 1, end: 2 },
+                Row::Item { ix: 2 },
+                Row::Item { ix: 3 },
+            ]
+        );
+        // Same snapshot: row count is stable, so the list can splice instead of reset.
+        assert!(!apply_snapshot(&mut rows, &snapshot));
+        transcript.streaming = "partial".into();
+        let streaming = TranscriptSnapshot::from_transcript(&transcript, 1);
+        assert!(apply_snapshot(&mut rows, &streaming));
+        assert_eq!(rows.last(), Some(&Row::Streaming));
+    }
 
     #[test]
     fn groups_consecutive_tools() {

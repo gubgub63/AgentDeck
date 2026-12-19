@@ -12,7 +12,7 @@ use gpui_kit::*;
 
 use crate::chat_pane::ChatPane;
 use crate::session::{self, ApprovalState, Item, Status, ToolState};
-use crate::transcript::{self, Row};
+use crate::transcript::{self, Row, TranscriptSnapshot};
 use crate::ui::{self, icon};
 use crate::theme;
 
@@ -158,30 +158,24 @@ impl TranscriptView {
 
     /// Rebuild row layout after the transcript changed. Markdown entities for
     /// unchanged `(conv_gen, ix)` keys are kept.
-    pub fn sync_from_pane(&mut self, cx: &mut Context<Self>) {
-        let Some(pane) = self.pane.upgrade() else { return };
-        let (items_len, streaming, conv_gen) = {
-            let p = pane.read(cx);
-            (p.transcript.items.len(), !p.transcript.streaming.is_empty(), p.conv_gen)
-        };
-        if conv_gen != self.conv_gen {
-            self.reset_conversation(conv_gen, cx);
+    ///
+    /// Callers must pass the snapshot. Reading `ChatPane` through `cx` here
+    /// double-leases the pane whenever sync runs from inside a `ChatPane` update
+    /// (`prepend_history`, stream flush, send, approval).
+    pub fn sync_from_pane(&mut self, snapshot: TranscriptSnapshot<'_>, cx: &mut Context<Self>) {
+        if snapshot.conv_gen != self.conv_gen {
+            self.reset_conversation(snapshot.conv_gen, cx);
         }
-        let rows = {
-            let p = pane.read(cx);
-            transcript::layout_rows(&p.transcript.items, streaming)
-        };
         let old = self.rows.len();
-        let new = rows.len();
-        self.rows = rows;
+        transcript::apply_snapshot(&mut self.rows, &snapshot);
+        let new = self.rows.len();
         if old != new {
             self.list.reset(new);
             self.list.set_follow_mode(FollowMode::Tail);
         } else if new > 0 {
             self.list.splice(new.saturating_sub(1)..new, 1);
         }
-        self.sync_stream(cx);
-        let _ = items_len;
+        self.push_stream(snapshot.streaming, cx);
         cx.notify();
     }
 
@@ -206,15 +200,6 @@ impl TranscriptView {
             self.stream = None;
         }
         cx.notify();
-    }
-
-    fn sync_stream(&mut self, cx: &mut Context<Self>) {
-        let text = self
-            .pane
-            .upgrade()
-            .map(|p| p.read(cx).transcript.streaming.clone())
-            .unwrap_or_default();
-        self.push_stream(&text, cx);
     }
 
     fn markdown_entity(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) -> Entity<TextViewState> {
@@ -376,7 +361,7 @@ impl ChatPane {
                 .text_color(theme::text_muted())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.expanded_groups.insert(start);
-                    this.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
+                    this.sync_transcript_view(cx);
                     cx.notify();
                 }))
                 .child(icon("chevron-right").size_3())
@@ -609,7 +594,7 @@ impl ChatPane {
                                     if !this.expanded.remove(&ix) {
                                         this.expanded.insert(ix);
                                     }
-                                    this.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
+                                    this.sync_transcript_view(cx);
                                 }
                                 cx.notify();
                             },

@@ -276,16 +276,18 @@ impl ChatPane {
     }
 
     fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, cx: &mut Context<Self>) {
-        let mut history = Transcript::default();
-        history.load_history(entries);
-        let live = std::mem::take(&mut self.transcript.items);
-        self.transcript.items = history.items;
-        self.transcript.items.extend(live);
-        self.transcript_view.update(cx, |t, cx| {
-            t.sync_from_pane(cx);
-            t.follow_tail();
-        });
+        self.transcript.prepend_history(entries);
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
         cx.notify();
+    }
+
+    /// Push the current transcript into the virtualized view without leasing
+    /// `ChatPane` a second time. The snapshot is borrowed from `self`.
+    pub(crate) fn sync_transcript_view(&mut self, cx: &mut Context<Self>) {
+        let conv_gen = self.conv_gen;
+        let snapshot = crate::transcript::TranscriptSnapshot::from_transcript(&self.transcript, conv_gen);
+        self.transcript_view.update(cx, |t, cx| t.sync_from_pane(snapshot, cx));
     }
 
     fn near_bottom(&self, cx: &App) -> bool {
@@ -310,14 +312,10 @@ impl ChatPane {
         let chunk = std::mem::take(&mut self.pending_delta);
         let stick = self.near_bottom(cx);
         self.transcript.apply(AgentEvent::TextDelta { text: chunk });
-        let streaming = self.transcript.streaming.clone();
-        self.transcript_view.update(cx, |t, cx| {
-            t.sync_from_pane(cx);
-            t.push_stream(&streaming, cx);
-            if stick {
-                t.follow_tail();
-            }
-        });
+        self.sync_transcript_view(cx);
+        if stick {
+            self.transcript_view.update(cx, |t, _| t.follow_tail());
+        }
         cx.notify();
     }
 
@@ -362,12 +360,10 @@ impl ChatPane {
         }
         self.transcript.apply(event);
         self.sync_timer(cx);
-        self.transcript_view.update(cx, |t, cx| {
-            t.sync_from_pane(cx);
-            if stick {
-                t.follow_tail();
-            }
-        });
+        self.sync_transcript_view(cx);
+        if stick {
+            self.transcript_view.update(cx, |t, _| t.follow_tail());
+        }
         if activity && let Some(p) = &self.project {
             cx.emit(PaneEvent::Activity(p.path.display().to_string()));
         }
@@ -395,10 +391,8 @@ impl ChatPane {
         self.send_command(Command::SendMessage(text.clone()));
         self.transcript.push_user(text);
         self.sync_timer(cx);
-        self.transcript_view.update(cx, |t, cx| {
-            t.sync_from_pane(cx);
-            t.follow_tail();
-        });
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
         cx.notify();
     }
 
@@ -407,6 +401,7 @@ impl ChatPane {
         self.send_command(Command::SendMessage(text.clone()));
         self.transcript.push_user(text);
         self.sync_timer(cx);
+        self.sync_transcript_view(cx);
         cx.notify();
     }
 
@@ -429,7 +424,7 @@ impl ChatPane {
         let allowed = !matches!(decision, ApprovalDecision::Deny { .. });
         self.transcript.resolve_approval(&request_id, allowed);
         self.send_command(Command::Approve { request_id, decision });
-        self.transcript_view.update(cx, |t, cx| t.sync_from_pane(cx));
+        self.sync_transcript_view(cx);
         cx.notify();
     }
 
