@@ -54,10 +54,6 @@ impl Render for DragGhost {
     }
 }
 
-/// On first run (no project saved) the most recently used folders found in the agents'
-/// history are added automatically, up to this many.
-const AUTO_ADD_ON_FIRST_RUN: usize = 8;
-
 pub struct ProjectEntry {
     pub project: Project,
     pub expanded: bool,
@@ -109,7 +105,10 @@ impl Workspace {
                         this.start_in_pane(pane.clone(), pi, *kind, None, window, cx);
                     }
                 }
-                PaneEvent::Activity(path) => this.reload_path(PathBuf::from(path), cx),
+                PaneEvent::Activity(path) => {
+                    this.remember_pane_conversation(pane, cx);
+                    this.reload_path(PathBuf::from(path), cx);
+                }
                 PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
                 PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
                 PaneEvent::GitDirty => this.reload_changes(cx),
@@ -192,30 +191,13 @@ impl Workspace {
 
     fn load_projects(&mut self, cx: &mut Context<Self>) {
         let saved = self.store.as_ref().map(data::store_projects).unwrap_or_default();
-        let first_run = saved.is_empty();
         for p in saved {
             self.push_project(p, cx);
         }
         if let Ok(extra) = std::env::var("AGENTDECK_EXTRA_PROJECT") {
             self.add_project_path(Path::new(&extra), cx);
         }
-        if first_run {
-            // Suggest the user's real projects: scan the agents' history off the UI thread.
-            let scan = cx.background_spawn(async { data::discover() });
-            cx.spawn(async move |this, cx| {
-                let found = scan.await;
-                this.update(cx, |this, cx| {
-                    for path in found.into_iter().take(AUTO_ADD_ON_FIRST_RUN) {
-                        this.add_project_path(&path, cx);
-                    }
-                    this.reload_all(cx);
-                })
-                .ok();
-            })
-            .detach();
-        } else {
-            self.reload_all(cx);
-        }
+        self.reload_all(cx);
     }
 
     fn push_project(&mut self, project: Project, cx: &mut Context<Self>) -> usize {
@@ -242,22 +224,22 @@ impl Workspace {
         if paths.is_empty() {
             return;
         }
-        let scan = cx.background_spawn(async move { data::conversations_batch(&paths) });
-        cx.spawn(async move |this, cx| {
-            let map = scan.await;
-            this.update(cx, |this, cx| {
-                for e in &mut this.projects {
-                    if let Some(list) = map.get(&e.project.path) {
-                        e.conversations = list.clone();
-                        e.loading = false;
-                    }
-                }
-                this.sync_suggestions(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        let map = data::conversations_batch(self.store.as_ref(), &paths);
+        for e in &mut self.projects {
+            if let Some(list) = map.get(&e.project.path) {
+                e.conversations = list.clone();
+                e.loading = false;
+            }
+        }
+        self.sync_suggestions(cx);
+        cx.notify();
+    }
+
+    fn remember_pane_conversation(&mut self, pane: &Entity<ChatPane>, cx: &mut Context<Self>) {
+        let Some(conv) = pane.read(cx).conversation_record() else { return };
+        if let Some(store) = self.store.as_mut() {
+            data::store_upsert_conversation(store, conv);
+        }
     }
 
     pub fn add_project_path(&mut self, path: &Path, cx: &mut Context<Self>) -> usize {
@@ -385,8 +367,6 @@ impl Workspace {
     }
 
     pub fn reload_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        // Activity on one project still uses the batch scanner so a refresh never
-        // re-walks history once per remaining project.
         let _ = path;
         self.reload_all(cx);
     }

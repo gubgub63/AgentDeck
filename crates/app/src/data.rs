@@ -29,6 +29,10 @@ pub fn store_remove(store: &mut Store, id: &str) {
     let _ = guard(|| store.remove_project(id));
 }
 
+pub fn store_upsert_conversation(store: &mut Store, conv: ConversationSummary) {
+    let _ = guard(|| store.upsert_conversation(conv));
+}
+
 /// Fallback project when the store cannot persist it (kept in memory only).
 pub fn ephemeral_project(path: &Path) -> Project {
     let name = path
@@ -38,27 +42,14 @@ pub fn ephemeral_project(path: &Path) -> Project {
     Project { id: path.display().to_string(), name, path: path.to_path_buf() }
 }
 
-/// Recently used folders from the agents' history, minus throwaway ones
-/// (temp dirs, Claude app scratch workspaces) that make poor projects.
-pub fn discover() -> Vec<PathBuf> {
-    let found = guard(agentdeck_store::discover_projects).unwrap_or_default();
-    found.into_iter().filter(|p| !is_throwaway(p)).collect()
-}
-
-fn is_throwaway(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/Library/Application Support/Claude/scratch-workspaces/"]
-        .iter()
-        .any(|prefix| s.starts_with(prefix) || s.contains(prefix))
-        || s == "/tmp"
-}
-
-pub fn conversations(path: &Path) -> Vec<ConversationSummary> {
-    guard(|| agentdeck_store::list_conversations(path).ok()).flatten().unwrap_or_default()
-}
-
-pub fn conversations_batch(paths: &[PathBuf]) -> std::collections::HashMap<PathBuf, Vec<ConversationSummary>> {
-    guard(|| agentdeck_store::list_conversations_batch(paths)).unwrap_or_default()
+pub fn conversations_batch(
+    store: Option<&Store>,
+    paths: &[PathBuf],
+) -> std::collections::HashMap<PathBuf, Vec<ConversationSummary>> {
+    let Some(store) = store else {
+        return paths.iter().map(|p| (p.clone(), Vec::new())).collect();
+    };
+    guard(|| store.conversations_batch(paths)).unwrap_or_default()
 }
 
 pub fn transcript(conv: &ConversationSummary) -> Vec<TranscriptEntry> {

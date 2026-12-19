@@ -1,17 +1,18 @@
-//! Scan the real ~/.claude and ~/.codex history; prints counts and timings only.
+//! Print AgentDeck's saved conversations. CLI history is not imported.
 use std::time::Instant;
 
 fn main() {
     let t = Instant::now();
-    let projects = agentdeck_store::discover_projects();
-    println!("discover_projects: {} folders in {:?}", projects.len(), t.elapsed());
+    let store = agentdeck_store::Store::open_default().expect("open AgentDeck store");
+    let projects = store.projects();
+    println!("saved projects: {} in {:?}", projects.len(), t.elapsed());
 
     let t = Instant::now();
     let mut n = 0;
     let (mut cl, mut cx) = (0, 0);
     let mut samples = Vec::new();
-    for p in &projects {
-        for c in agentdeck_store::list_conversations(p).unwrap() {
+    for p in projects {
+        for c in store.conversations_for(&p.path) {
             n += 1;
             match c.agent {
                 agentdeck_core::AgentKind::Claude => cl += 1,
@@ -23,16 +24,10 @@ fn main() {
         }
     }
     println!(
-        "list_conversations over all projects (cache warm): {n} (claude {cl}, codex {cx}) in {:?}",
+        "app conversations over all projects: {n} (claude {cl}, codex {cx}) in {:?}",
         t.elapsed()
     );
     for (a, t) in samples {
         println!("sample [{a}] {t}");
     }
-    let t = Instant::now();
-    if let Some(p) = projects.first()
-        && let Some(c) = agentdeck_store::list_conversations(p).unwrap().first() {
-            let tr = agentdeck_store::load_transcript(c).unwrap();
-            println!("load_transcript: {} entries in {:?}", tr.len(), t.elapsed());
-        }
 }
