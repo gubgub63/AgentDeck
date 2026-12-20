@@ -17,6 +17,23 @@ use crate::workspace::Workspace;
 
 pub use crate::usage_sync::{fake_enabled, fake_snapshot, now_ms, KINDS, SyncState, UsageModel};
 
+pub const FOOTER_PAD_Y: f32 = 10.0;
+pub const FOOTER_GAP: f32 = 6.0;
+pub const FOOTER_ROW_LABEL_H: f32 = 16.0;
+pub const FOOTER_ROW_GAP: f32 = 4.0;
+pub const FOOTER_BAR_H: f32 = 3.0;
+pub const FOOTER_BORDER_T: f32 = 1.0;
+pub const USAGE_CARD_BOTTOM: f32 = 120.0;
+
+#[cfg(test)]
+pub fn footer_height() -> f32 {
+    let rows = KINDS.len() as f32;
+    FOOTER_BORDER_T
+        + FOOTER_PAD_Y * 2.0
+        + rows * (FOOTER_ROW_LABEL_H + FOOTER_ROW_GAP + FOOTER_BAR_H)
+        + (rows - 1.0).max(0.0) * FOOTER_GAP
+}
+
 // ---- formatting -------------------------------------------------------------------------
 
 fn local_reset(ms: i64) -> String {
@@ -91,11 +108,11 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let now = now_ms();
     let mut col = div()
         .v_flex()
-        .gap(px(6.))
+        .gap(px(FOOTER_GAP))
         .px_3()
-        .py(px(10.))
+        .py(px(FOOTER_PAD_Y))
         .flex_none()
-        .border_t_1()
+        .border_t(px(FOOTER_BORDER_T))
         .border_color(theme::border());
     for (i, kind) in KINDS.into_iter().enumerate() {
         let u = model.get(kind);
@@ -121,7 +138,7 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .id(("usage-row", i))
                 .v_flex()
-                .gap_1()
+                .gap(px(FOOTER_ROW_GAP))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_usage(cx)))
                 .child(
@@ -129,7 +146,7 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .h_flex()
                         .items_center()
                         .gap_1p5()
-                        .h(px(16.))
+                        .h(px(FOOTER_ROW_LABEL_H))
                         .child(ui::agent_logo(kind, 13.))
                         .child(
                             div()
@@ -151,7 +168,7 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                                 .child(values),
                         ),
                 )
-                .child(ui::progress_bar(pct, bar_color, 3.).when(stale, |d| d.opacity(0.55))),
+                .child(ui::progress_bar(pct, bar_color, FOOTER_BAR_H).when(stale, |d| d.opacity(0.55))),
         );
     }
     col
@@ -276,7 +293,7 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .absolute()
         .left(px(8.))
         .right(px(8.))
-        .bottom(px(120.))
+        .bottom(px(USAGE_CARD_BOTTOM))
         .v_flex()
         .gap_3()
         .p_3()

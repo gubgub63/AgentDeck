@@ -288,4 +288,15 @@ mod tests {
         m.merge_snapshot(b);
         assert_eq!(m.next_reset_ms(), Some(20));
     }
+
+    #[test]
+    fn usage_card_does_not_cover_settings_row() {
+        let clearance =
+            crate::usage::footer_height() + crate::sidebar::SETTINGS_ROW_H + crate::sidebar::SETTINGS_MB;
+        assert!(
+            crate::usage::USAGE_CARD_BOTTOM >= clearance,
+            "usage card bottom {} is below footer+settings clearance {clearance}",
+            crate::usage::USAGE_CARD_BOTTOM
+        );
+    }
 }

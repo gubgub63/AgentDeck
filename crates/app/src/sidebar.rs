@@ -20,6 +20,8 @@ use crate::workspace::{DragSidebar, Workspace};
 const COLLAPSED_LIMIT: usize = 5;
 const ROW_H: f32 = 30.0;
 const CHAT_ROW_H: f32 = 28.0;
+pub const SETTINGS_ROW_H: f32 = 30.0;
+pub const SETTINGS_MB: f32 = 8.0;
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
 /// Nested chats start under the project name (chevron + gap).
 const CHAT_INDENT: f32 = 26.0;
@@ -343,9 +345,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .h_flex()
                 .items_center()
                 .gap_2p5()
-                .h(px(30.))
+                .h(px(SETTINGS_ROW_H))
                 .mx_2()
-                .mb_2()
+                .mb(px(SETTINGS_MB))
                 .px_2()
                 .rounded(px(theme::RADIUS_CONTROL))
                 .cursor_pointer()
