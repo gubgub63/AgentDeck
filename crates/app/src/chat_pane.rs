@@ -645,36 +645,6 @@ impl ChatPane {
         cx.notify();
     }
 
-    pub(crate) fn set_composer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let end = text.len();
-        self.input.update(cx, |s, cx| {
-            s.set_value(text, window, cx);
-            s.set_selected_range(end..end, cx);
-        });
-    }
-
-    pub(crate) fn composer_text(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
-    }
-
-    pub(crate) fn bash_runs(&self) -> Vec<BashRun> {
-        self.transcript
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Bash(run) => Some(run.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub(crate) fn last_bash_id(&self) -> Option<String> {
-        self.transcript.items.iter().rev().find_map(|i| match i {
-            Item::Bash(run) => Some(run.id.clone()),
-            _ => None,
-        })
-    }
-
     /// Drive the isolated WorkingIndicator; ChatPane itself is not ticked.
     fn sync_timer(&mut self, cx: &mut Context<Self>) {
         if self.transcript.status == Status::Working {
