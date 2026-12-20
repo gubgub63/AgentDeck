@@ -8,7 +8,8 @@ use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
 use agentdeck_core::{AgentBackend, AgentKind};
 use agentdeck_store::{ConversationSummary, Project, Store};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Escape, InputEvent, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,8 +18,10 @@ use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::changes::{self, ChangesState};
 use crate::data;
 use crate::palette::{self, PaletteItem};
+use crate::settings::{self, Settings};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
+use crate::ui;
 use crate::{sidebar, theme, tiles};
 
 actions!(
@@ -34,6 +37,7 @@ actions!(
         NewClaude,
         NewCodex,
         OpenModelSwitcher,
+        OpenSettings,
         CycleEffort,
         Quit
     ]
@@ -85,6 +89,8 @@ pub struct Workspace {
     pub palette_open: bool,
     pub palette_query: Entity<InputState>,
     pub palette_sel: usize,
+    pub settings_open: bool,
+    pub alpha_slider: Entity<SliderState>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -139,6 +145,21 @@ impl Workspace {
                 _ => {}
             }
         }));
+        let alpha_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.01)
+                .default_value(settings::effective_alpha(settings::chat_alpha_override(), theme::is_dark()))
+        });
+        subs.push(cx.subscribe(&alpha_slider, |this, _, ev: &SliderEvent, cx| {
+            if this.settings_open
+                && let SliderEvent::Change(value) = ev
+            {
+                settings::persist(Settings { chat_alpha: Some(settings::clamp_alpha(value.end())) });
+                cx.notify();
+            }
+        }));
 
         let mut ws = Self {
             store: data::open_store(),
@@ -159,6 +180,8 @@ impl Workspace {
             palette_open: false,
             palette_query,
             palette_sel: 0,
+            settings_open: false,
+            alpha_slider,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -682,6 +705,125 @@ impl Workspace {
         self.panes[ix].update(cx, |p, cx| p.focus_input(window, cx));
         cx.notify();
     }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        sync_alpha_slider(&self.alpha_slider, window, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        self.settings_open = false;
+        self.panes[self.focused].update(cx, |p, cx| p.focus_input(window, cx));
+        cx.notify();
+    }
+
+    pub fn restore_chat_alpha(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        settings::persist(Settings { chat_alpha: None });
+        sync_alpha_slider(&self.alpha_slider, window, cx);
+        cx.notify();
+    }
+}
+
+fn sync_alpha_slider(slider: &Entity<SliderState>, window: &mut Window, cx: &mut App) {
+    let alpha = settings::effective_alpha(settings::chat_alpha_override(), theme::is_dark());
+    slider.update(cx, |s, cx| s.set_value(alpha, window, cx));
+}
+
+fn render_settings(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let alpha = ws.alpha_slider.read(cx).value().end();
+    let pct = (alpha * 100.0).round() as i32;
+    div()
+        .id("settings-page")
+        .flex_1()
+        .min_w_0()
+        .v_flex()
+        .h_full()
+        .bg(theme::bg_chat())
+        .child(
+            div()
+                .h(px(theme::TOPBAR_H))
+                .flex_none()
+                .window_control_area(WindowControlArea::Drag)
+                .when(!ws.sidebar_visible, |d| d.pl(px(78.))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .v_flex()
+                .items_center()
+                .pt(px(28.))
+                .px_6()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(theme::CONTENT_MAX_W))
+                        .v_flex()
+                        .gap_4()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    ui::icon_button("settings-back", "arrow-left", "Back")
+                                        .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text())
+                                        .child("Réglages"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::TEXT_UI))
+                                                .text_color(theme::text())
+                                                .child("Transparence du fond"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO)
+                                                .text_size(px(theme::TEXT_SMALL))
+                                                .text_color(theme::text_muted())
+                                                .child(format!("{pct}%")),
+                                        ),
+                                )
+                                .child(Slider::new(&ws.alpha_slider).horizontal()),
+                        )
+                        .child(
+                            div()
+                                .id("restore-chat-alpha")
+                                .h(px(30.))
+                                .px_3()
+                                .rounded(px(theme::RADIUS_CONTROL))
+                                .h_flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(theme::text_muted())
+                                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                                .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
+                                .child("Rétablir la valeur par défaut"),
+                        ),
+                ),
+        )
 }
 
 impl Render for Workspace {
@@ -716,6 +858,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CycleEffort, _, cx| {
                 this.panes[this.focused].update(cx, |p, cx| p.cycle_effort(cx));
             }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.settings_open {
+                    this.close_settings(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_drag_move::<DragSidebar>(cx.listener(|this, ev: &DragMoveEvent<DragSidebar>, _, cx| {
                 let x = f32::from(ev.event.position.x);
                 this.sidebar_width = x.clamp(theme::SIDEBAR_MIN_W, theme::SIDEBAR_MAX_W);
@@ -737,7 +886,11 @@ impl Render for Workspace {
                 // `bg_window` across the chat would hide the native blur.
                 d.child(div().h_full().flex_none().bg(theme::bg_window()).child(sidebar::render(self, cx)))
             })
-            .child(tiles::render(self, cx))
+            .child(if self.settings_open {
+                render_settings(self, cx).into_any_element()
+            } else {
+                tiles::render(self, cx).into_any_element()
+            })
             .when(self.changes.visible && !self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))

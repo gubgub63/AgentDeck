@@ -201,8 +201,15 @@ pub fn bg_window() -> Hsla {
 pub fn bg_pane() -> Hsla {
     current().bg_pane
 }
+pub fn is_dark() -> bool {
+    current().dark
+}
 pub fn bg_chat() -> Hsla {
-    current().bg_chat
+    let mut c = current().bg_chat;
+    if let Some(a) = crate::settings::chat_alpha_override() {
+        c.a = crate::settings::clamp_alpha(a);
+    }
+    c
 }
 pub fn bg_field() -> Hsla {
     current().bg_surface

@@ -276,7 +276,7 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .absolute()
         .left(px(8.))
         .right(px(8.))
-        .bottom(px(82.))
+        .bottom(px(120.))
         .v_flex()
         .gap_3()
         .p_3()

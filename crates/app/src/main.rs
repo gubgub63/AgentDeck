@@ -10,6 +10,7 @@ mod logos;
 mod messages;
 mod palette;
 mod session;
+mod settings;
 mod sidebar;
 mod theme;
 mod transcript;
@@ -23,12 +24,13 @@ mod workspace;
 use gpui_kit::*;
 
 use workspace::{
-    CycleEffort, FocusPane1, FocusPane2, FocusPane3, FocusPane4, NewClaude, NewCodex, OpenModelSwitcher, Quit,
-    ToggleChanges, TogglePalette, ToggleSidebar, Workspace,
+    CycleEffort, FocusPane1, FocusPane2, FocusPane3, FocusPane4, NewClaude, NewCodex, OpenModelSwitcher, OpenSettings,
+    Quit, ToggleChanges, TogglePalette, ToggleSidebar, Workspace,
 };
 
 fn main() {
     logos::init();
+    settings::load_startup();
     // Create the runtime up front: backends need it, and a failure should be immediate.
     session::runtime();
 
@@ -48,6 +50,7 @@ fn main() {
             KeyBinding::new("cmd-shift-n", NewCodex, None),
             KeyBinding::new("cmd-/", OpenModelSwitcher, None),
             KeyBinding::new("cmd-.", CycleEffort, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());

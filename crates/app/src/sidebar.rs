@@ -337,6 +337,24 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(section)
         .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
         .child(crate::usage::footer(ws, cx))
+        .child(
+            div()
+                .id("open-settings")
+                .h_flex()
+                .items_center()
+                .gap_2p5()
+                .h(px(30.))
+                .mx_2()
+                .mb_2()
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .text_color(theme::text_muted())
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+                .child(icon("settings").size_4().flex_none())
+                .child("Réglages"),
+        )
         .when(ws.usage_open, |d| {
             d.child(
                 // Click-away layer under the card.
