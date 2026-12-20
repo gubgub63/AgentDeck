@@ -101,7 +101,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .min_w_0()
         .v_flex()
         .h_full()
-        .bg(theme::bg_pane())
+        .bg(theme::bg_chat())
         .child(top_bar(ws, cx))
         .child(div().flex_1().min_h_0().flex().child(grid))
 }

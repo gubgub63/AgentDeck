@@ -730,10 +730,13 @@ impl Render for Workspace {
             .relative()
             .size_full()
             .h_flex()
-            .bg(theme::bg_window())
             .text_color(theme::text())
             .text_size(px(theme::TEXT_UI))
-            .when(self.sidebar_visible, |d| d.child(sidebar::render(self, cx)))
+            .when(self.sidebar_visible, |d| {
+                // Keep the previous wash under the sidebar only. Painting
+                // `bg_window` across the chat would hide the native blur.
+                d.child(div().h_full().flex_none().bg(theme::bg_window()).child(sidebar::render(self, cx)))
+            })
             .child(tiles::render(self, cx))
             .when(self.changes.visible && !self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))

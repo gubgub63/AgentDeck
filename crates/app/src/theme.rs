@@ -49,6 +49,7 @@ pub struct Palette {
     pub bg_window: Hsla,
     pub bg_sidebar: Hsla,
     pub bg_pane: Hsla,
+    pub bg_chat: Hsla,
     pub bg_surface: Hsla,
     pub bg_user_bubble: Hsla,
     pub bg_elevated: Hsla,
@@ -87,6 +88,10 @@ fn dark_palette() -> Palette {
         bg_window: rgba(24, 23, 21, 0.72),
         bg_sidebar: rgba(30, 29, 26, 0.68),
         bg_pane: rgba(22, 21, 19, 0.96),
+        // Chat sits on the native blurred window. Keep it lighter and more
+        // transparent than `bg_pane` so the desktop reads through without
+        // washing out `text_primary`.
+        bg_chat: rgba(46, 44, 40, 0.55),
         bg_surface: hex(0x1E1D1A),
         bg_user_bubble: hex(0x252420),
         bg_elevated: hex(0x272622),
@@ -116,6 +121,7 @@ fn light_palette() -> Palette {
         bg_window: rgba(244, 243, 240, 0.76),
         bg_sidebar: rgba(238, 236, 231, 0.72),
         bg_pane: rgba(252, 251, 249, 0.98),
+        bg_chat: rgba(248, 246, 242, 0.58),
         bg_surface: hex(0xF5F4F0),
         bg_user_bubble: hex(0xECEAE4),
         bg_elevated: hex(0xFFFFFF),
@@ -194,6 +200,9 @@ pub fn bg_window() -> Hsla {
 }
 pub fn bg_pane() -> Hsla {
     current().bg_pane
+}
+pub fn bg_chat() -> Hsla {
+    current().bg_chat
 }
 pub fn bg_field() -> Hsla {
     current().bg_surface
