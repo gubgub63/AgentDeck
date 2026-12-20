@@ -504,13 +504,17 @@ impl ChatPane {
         match item {
             Item::User(text) => div()
                 .w_full()
-                .px_3p5()
-                .py_2p5()
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::bg_user_bubble())
-                .text_size(px(theme::TEXT_CHAT))
-                .line_height(relative(theme::LINE_CHAT))
-                .child(SharedString::from(text.clone()))
+                .h_flex()
+                .justify_end()
+                .child(
+                    div()
+                        .max_w(relative(0.80))
+                        .min_w_0()
+                        .text_size(px(theme::TEXT_CHAT))
+                        .line_height(relative(theme::LINE_CHAT))
+                        .text_color(theme::text())
+                        .child(SharedString::from(text.clone())),
+                )
                 .into_any_element(),
             Item::Assistant(_) => div().into_any_element(),
             Item::Tool { .. } => self.render_tool(ix, item, cx).into_any_element(),
