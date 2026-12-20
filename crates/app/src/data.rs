@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use agentdeck_store::{ConversationSummary, Project, Store, TranscriptEntry};
 
+use crate::session::BashRun;
+
 fn guard<T>(f: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(f)).ok()
 }
@@ -54,6 +56,27 @@ pub fn conversations_batch(
 
 pub fn transcript(conv: &ConversationSummary) -> Vec<TranscriptEntry> {
     guard(|| agentdeck_store::load_transcript(conv).ok()).flatten().unwrap_or_default()
+}
+
+fn state_path() -> Option<std::path::PathBuf> {
+    agentdeck_store::default_state_path().ok()
+}
+
+pub fn load_bash_runs(conv_id: &str) -> Vec<BashRun> {
+    let Some(path) = state_path() else { return Vec::new() };
+    guard(|| {
+        let bytes = agentdeck_store::load_bash_sidecar(&path, conv_id).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+pub fn save_bash_runs(conv_id: &str, runs: &[BashRun]) {
+    let Some(path) = state_path() else { return };
+    let finished: Vec<&BashRun> = runs.iter().filter(|r| r.status != crate::session::BashStatus::Running).collect();
+    let Ok(json) = serde_json::to_vec(&finished) else { return };
+    let _ = guard(|| agentdeck_store::save_bash_sidecar(&path, conv_id, &json));
 }
 
 /// "3m", "2h", "5d" ... relative to now.

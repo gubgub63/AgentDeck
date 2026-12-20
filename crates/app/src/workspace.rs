@@ -184,7 +184,41 @@ impl Workspace {
             ws.start_in_pane(pane.clone(), ix, AgentKind::Claude, None, window, cx);
             pane.update(cx, |p, cx| p.autosend(text, cx));
         }
+        if let Ok(mode) = std::env::var("AGENTDECK_BASH_QA") {
+            ws.start_bash_qa(mode, window, cx);
+        }
         ws
+    }
+
+    fn start_bash_qa(&mut self, mode: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pi) = self.selected.or_else(|| (!self.projects.is_empty()).then_some(0)) else { return };
+        if mode == "resume" {
+            cx.spawn_in(window, async move |this, cx| {
+                for _ in 0..50 {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    let opened = this
+                        .update_in(cx, |ws, window, cx| {
+                            let Some(conv) = ws.projects.get(pi).and_then(|e| e.conversations.first()).cloned() else {
+                                return false;
+                            };
+                            ws.open_conversation(pi, conv, window, cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if opened {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+        let pane = self.panes[0].clone();
+        self.start_in_pane(pane.clone(), pi, AgentKind::Claude, None, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            run_bash_qa(this, pane, cx).await;
+        })
+        .detach();
     }
 
     // ---- projects --------------------------------------------------------------------
@@ -742,4 +776,129 @@ impl Render for Workspace {
             .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))
     }
+}
+
+fn qa_phase(text: &str) {
+    let path = std::env::var("AGENTDECK_BASH_QA_PHASE").unwrap_or_else(|_| "/tmp/agentdeck-bash-qa/phase.txt".into());
+    let _ = std::fs::write(path, text);
+}
+
+fn qa_send(pane: &Entity<ChatPane>, text: &str, cx: &mut AsyncWindowContext) -> Option<String> {
+    pane.update_in(cx, |p, window, cx| {
+        p.set_composer(text.to_string(), window, cx);
+        p.send(window, cx);
+        p.last_bash_id()
+    })
+    .ok()
+    .flatten()
+}
+
+async fn qa_wait(pane: &Entity<ChatPane>, id: &str, limit: Duration, cx: &mut AsyncWindowContext) -> Option<crate::session::BashRun> {
+    let started = std::time::Instant::now();
+    loop {
+        let run = pane.update(cx, |p, _| p.bash_runs().into_iter().find(|r| r.id == id));
+        if run.as_ref().is_some_and(|r| r.status != crate::session::BashStatus::Running) {
+            return run;
+        }
+        if started.elapsed() > limit {
+            return run;
+        }
+        cx.background_executor().timer(Duration::from_millis(40)).await;
+    }
+}
+
+async fn run_bash_qa(this: WeakEntity<Workspace>, pane: Entity<ChatPane>, cx: &mut AsyncWindowContext) {
+    let _ = this;
+    let mut proof = serde_json::json!({});
+    for _ in 0..100 {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+        if pane.update(cx, |p, _| p.session_id().is_some()) {
+            break;
+        }
+    }
+    let session = pane.update(cx, |p, _| p.session_id());
+    proof["session_id"] = serde_json::json!(session);
+
+    let pwd_id = qa_send(&pane, "!pwd", cx);
+    let pwd = if let Some(id) = &pwd_id { qa_wait(&pane, id, Duration::from_secs(5), cx).await } else { None };
+    proof["pwd"] = serde_json::json!(pwd.as_ref().map(|r| serde_json::json!({
+        "stdout": r.stdout,
+        "code": match r.status { crate::session::BashStatus::Exited { code } => Some(code), _ => None },
+        "status": format!("{:?}", r.status),
+    })));
+
+    let loop_id = qa_send(&pane, "!for i in 1 2 3; do echo $i; sleep 1; done", cx);
+    let mut saw_one_early = false;
+    let mut snapshots = Vec::new();
+    if let Some(id) = &loop_id {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            let stdout = pane.update(cx, |p, _| {
+                p.bash_runs().into_iter().find(|r| r.id == *id).map(|r| r.stdout).unwrap_or_default()
+            });
+            snapshots.push(stdout.clone());
+            if stdout.contains('1') && !stdout.contains('3') {
+                saw_one_early = true;
+                qa_phase("STREAMING");
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                break;
+            }
+            let finished = pane.update(cx, |p, _| {
+                p.bash_runs()
+                    .into_iter()
+                    .find(|r| r.id == *id)
+                    .is_some_and(|r| r.status != crate::session::BashStatus::Running)
+            });
+            if finished {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+        }
+    }
+    let loop_run = if let Some(id) = &loop_id { qa_wait(&pane, id, Duration::from_secs(8), cx).await } else { None };
+    proof["stream_saw_one_before_three"] = serde_json::json!(saw_one_early);
+    proof["stream_stdout"] = serde_json::json!(loop_run.as_ref().map(|r| r.stdout.clone()));
+    proof["stream_snapshots"] = serde_json::json!(snapshots.len());
+
+    let exit_id = qa_send(&pane, "!exit 3", cx);
+    let exit_run = if let Some(id) = &exit_id { qa_wait(&pane, id, Duration::from_secs(4), cx).await } else { None };
+    proof["exit3"] = serde_json::json!(match exit_run.as_ref().map(|r| r.status) {
+        Some(crate::session::BashStatus::Exited { code }) => code,
+        _ => -1,
+    });
+
+    let sleep_id = qa_send(&pane, "!sleep 60", cx);
+    cx.background_executor().timer(Duration::from_millis(400)).await;
+    let t_stop = std::time::Instant::now();
+    if let Some(id) = &sleep_id {
+        pane.update(cx, |p, cx| p.stop_bash(id, cx));
+    }
+    let sleep_run = if let Some(id) = &sleep_id { qa_wait(&pane, id, Duration::from_secs(4), cx).await } else { None };
+    proof["stop_status"] = serde_json::json!(format!("{:?}", sleep_run.as_ref().map(|r| r.status)));
+    proof["stop_elapsed_ms"] = serde_json::json!(t_stop.elapsed().as_millis() as u64);
+
+    if let Some(id) = &pwd_id {
+        pane.update(cx, |p, cx| p.copy_bash(id, cx));
+    }
+    let clip = pane.update(cx, |_, cx| cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default());
+    proof["clipboard"] = serde_json::json!(clip);
+
+    if let Some(id) = &pwd_id {
+        pane.update(cx, |p, cx| p.rerun_bash(id, cx));
+    }
+    let rerun_id = pane.update(cx, |p, _| p.last_bash_id());
+    let rerun = if let Some(id) = &rerun_id { qa_wait(&pane, id, Duration::from_secs(5), cx).await } else { None };
+    proof["rerun_stdout"] = serde_json::json!(rerun.as_ref().map(|r| r.stdout.clone()));
+    proof["rerun_is_new"] = serde_json::json!(rerun_id.as_ref() != pwd_id.as_ref());
+
+    if let Some(id) = &pwd_id {
+        let _ = pane.update_in(cx, |p, window, cx| p.send_bash_to_agent(id, window, cx));
+    }
+    let draft = pane.update(cx, |p, cx| p.composer_text(cx));
+    proof["composer_after_send_to_agent"] = serde_json::json!(draft);
+    proof["composer_not_empty"] = serde_json::json!(!draft.trim().is_empty());
+
+    let out = std::env::var("AGENTDECK_BASH_QA_OUT").unwrap_or_else(|_| "/tmp/agentdeck-bash-qa/proof.json".into());
+    let _ = std::fs::write(&out, serde_json::to_vec_pretty(&proof).unwrap_or_default());
+    qa_phase("DONE");
 }

@@ -77,7 +77,7 @@ pub fn is_final_reply(items: &[Item], ix: usize, streaming: bool, status: Status
     }
     match items.get(ix + 1) {
         None => !streaming && !matches!(status, Status::Working | Status::WaitingApproval),
-        Some(next) => matches!(next, Item::User(_)),
+        Some(next) => matches!(next, Item::User(_) | Item::Bash(_)),
     }
 }
 
@@ -130,6 +130,9 @@ pub fn naive_frame_prep(items: &[Item], streaming: &str) -> usize {
                 }
             }
             Item::Approval { description, .. } => cost += description.len(),
+            Item::Bash(run) => {
+                cost += run.command.len() + run.stdout.len() + run.stderr.len();
+            }
         }
     }
     if !streaming.is_empty() {
@@ -162,6 +165,9 @@ pub fn virtualized_frame_prep(
                     if let Some(o) = output {
                         cost += o.len().min(4000);
                     }
+                }
+                Some(Item::Bash(run)) => {
+                    cost += run.command.len() + run.stdout.len() + run.stderr.len();
                 }
                 None => {}
             },

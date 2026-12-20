@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chat_pane::ChatPane;
-use crate::session::{self, ApprovalState, Item, Status, ToolState};
+use crate::session::{self, ApprovalState, BashStatus, Item, Status, ToolState};
 use crate::transcript::{self, Row, TranscriptSnapshot};
 use crate::ui::{self, icon};
 use crate::theme;
@@ -548,7 +548,106 @@ impl ChatPane {
                 .child(icon("circle-alert").size_4().flex_none().mt(px(1.)))
                 .child(div().flex_1().min_w_0().child(SharedString::from(msg.clone())))
                 .into_any_element(),
+            Item::Bash(run) => self.render_bash(ix, run, cx),
         }
+    }
+
+    fn render_bash(&self, ix: usize, run: &crate::session::BashRun, cx: &mut Context<Self>) -> AnyElement {
+        let running = run.status == BashStatus::Running;
+        let id = run.id.clone();
+        let meta = crate::bash::status_label(run, crate::usage::now_ms());
+        let output = crate::bash::run_output(run);
+        let stop_id = id.clone();
+        let copy_id = id.clone();
+        let rerun_id = id.clone();
+        let send_id = id.clone();
+        let action = |label: &'static str, eid: (&'static str, usize)| {
+            div()
+                .id(eid)
+                .h_flex()
+                .items_center()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(theme::TEXT_TINY))
+                .text_color(theme::text_muted())
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                .child(label)
+        };
+        div()
+            .w_full()
+            .v_flex()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .bg(theme::bg_field())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_family(theme::MONO)
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(theme::text())
+                            .child(format!("!{}", run.command)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme::MONO)
+                            .text_size(px(theme::TEXT_TINY))
+                            .text_color(if matches!(run.status, BashStatus::Exited { code } if code != 0) {
+                                theme::red()
+                            } else {
+                                theme::text_faint()
+                            })
+                            .child(meta),
+                    ),
+            )
+            .when(!output.is_empty() || running, |d| {
+                d.child(
+                    div()
+                        .id(("bash-out", self.index * 100_000 + ix))
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .font_family(theme::MONO)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .line_height(relative(1.45))
+                        .text_color(theme::text_muted())
+                        .child(if output.is_empty() { " ".to_string() } else { output }),
+                )
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .when(running, |d| {
+                        d.child(action("Arrêter", ("bash-stop", self.index * 100_000 + ix)).on_click(
+                            cx.listener(move |this, _, _, cx| this.stop_bash(&stop_id, cx)),
+                        ))
+                    })
+                    .child(action("Copier", ("bash-copy", self.index * 100_000 + ix)).on_click(
+                        cx.listener(move |this, _, _, cx| this.copy_bash(&copy_id, cx)),
+                    ))
+                    .child(action("Relancer", ("bash-rerun", self.index * 100_000 + ix)).on_click(
+                        cx.listener(move |this, _, _, cx| this.rerun_bash(&rerun_id, cx)),
+                    ))
+                    .child(
+                        action("Envoyer à l'agent", ("bash-send", self.index * 100_000 + ix)).on_click(
+                            cx.listener(move |this, _, window, cx| this.send_bash_to_agent(&send_id, window, cx)),
+                        ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_tool(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {

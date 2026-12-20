@@ -1,5 +1,6 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
 
+mod bash;
 mod changes;
 mod chat_pane;
 mod completion;

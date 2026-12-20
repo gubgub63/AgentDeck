@@ -199,6 +199,8 @@ dependencies = [
  "agentdeck-store",
  "anyhow",
  "gpui-kit",
+ "libc",
+ "serde",
  "serde_json",
  "tokio",
 ]

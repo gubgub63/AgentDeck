@@ -1,7 +1,7 @@
 //! One chat pane: state and behaviour, plus the pane chrome (title chip, empty state, composer).
 //! Transcript rendering lives in `messages.rs`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use agentdeck_core::{
@@ -19,9 +19,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::bash::{self, BashControl, BashEvent, ComposerLine};
 use crate::completion::{self, Popup, Token};
 use crate::messages::TranscriptView;
-use crate::session::{ApprovalState, Item, Status, Transcript};
+use crate::session::{ApprovalState, BashRun, BashStatus, Item, Status, Transcript};
 use crate::usage::UsageModel;
 use crate::ui::{self, icon};
 use crate::working::WorkingIndicator;
@@ -97,6 +98,11 @@ pub struct ChatPane {
     pub(crate) expanded_groups: HashSet<usize>,
     pub(crate) approval_expanded: bool,
     pub(crate) deny_note: bool,
+    bash_handles: HashMap<String, BashControl>,
+    bash_tasks: Vec<Task<()>>,
+    bash_seq: u64,
+    bash_ticker: Option<Task<()>>,
+    history_ready: bool,
 }
 
 impl ChatPane {
@@ -163,6 +169,11 @@ impl ChatPane {
             expanded_groups: HashSet::new(),
             approval_expanded: false,
             deny_note: false,
+            bash_handles: HashMap::new(),
+            bash_tasks: Vec::new(),
+            bash_seq: 0,
+            bash_ticker: None,
+            history_ready: true,
         }
     }
 
@@ -239,6 +250,7 @@ impl ChatPane {
         self.expanded_groups.clear();
         self.approval_expanded = false;
         self.deny_note = false;
+        self.history_ready = conversation.is_none();
         self.menu_sel = 0;
         self.menu_dismissed = None;
         let placeholder = if conversation.is_some() {
@@ -285,10 +297,15 @@ impl ChatPane {
         }
 
         if let Some(conv) = conversation {
-            let load = cx.background_spawn(async move { crate::data::transcript(&conv) });
+            let conv_id = conv.id.clone();
+            let load = cx.background_spawn(async move {
+                let entries = crate::data::transcript(&conv);
+                let bash = crate::data::load_bash_runs(&conv_id);
+                (entries, bash)
+            });
             cx.spawn(async move |this, cx| {
-                let entries = load.await;
-                this.update(cx, |this, cx| this.prepend_history(entries, cx)).ok();
+                let (entries, bash) = load.await;
+                this.update(cx, |this, cx| this.prepend_history(entries, bash, cx)).ok();
             })
             .detach();
         }
@@ -304,8 +321,10 @@ impl ChatPane {
         cx.notify();
     }
 
-    fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, cx: &mut Context<Self>) {
-        self.transcript.prepend_history(entries);
+    fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, bash: Vec<BashRun>, cx: &mut Context<Self>) {
+        self.transcript.prepend_history_with_bash(entries, bash);
+        self.history_ready = true;
+        self.persist_bash();
         self.sync_transcript_view(cx);
         self.transcript_view.update(cx, |t, _| t.follow_tail());
         cx.notify();
@@ -387,7 +406,11 @@ impl ChatPane {
                 effort
             )));
         }
+        let started = matches!(event, AgentEvent::SessionStarted { .. });
         self.transcript.apply(event);
+        if started {
+            self.persist_bash();
+        }
         self.sync_timer(cx);
         self.sync_transcript_view(cx);
         if stick {
@@ -406,21 +429,97 @@ impl ChatPane {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kind.is_none() || self.is_busy() {
-            return;
-        }
         let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            return;
+        match bash::parse_composer(&text) {
+            ComposerLine::Empty => {}
+            ComposerLine::Bash { command } => {
+                if self.project.is_none() {
+                    return;
+                }
+                self.input.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.set_placeholder(FOLLOW_UP, window, cx);
+                });
+                if !command.is_empty() {
+                    self.start_bash(command, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ComposerLine::Agent(text) => {
+                if self.kind.is_none() || self.is_busy() {
+                    return;
+                }
+                if text.trim().is_empty() {
+                    return;
+                }
+                self.input.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.set_placeholder(FOLLOW_UP, window, cx);
+                });
+                self.send_command(Command::SendMessage(text.clone()));
+                self.transcript.push_user(text);
+                self.last_activity_ms = Some(crate::usage::now_ms());
+                self.sync_timer(cx);
+                self.sync_transcript_view(cx);
+                self.transcript_view.update(cx, |t, _| t.follow_tail());
+                if let Some(p) = &self.project {
+                    cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+                }
+                cx.notify();
+            }
         }
-        self.input.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.set_placeholder(FOLLOW_UP, window, cx);
-        });
-        self.send_command(Command::SendMessage(text.clone()));
-        self.transcript.push_user(text);
+    }
+
+    /// Debug hook (AGENTDECK_AUTOSEND): send a message without the UI.
+    pub fn autosend(&mut self, text: String, cx: &mut Context<Self>) {
+        match bash::parse_composer(&text) {
+            ComposerLine::Empty => {}
+            ComposerLine::Bash { command } => {
+                if !command.is_empty() {
+                    self.start_bash(command, cx);
+                }
+            }
+            ComposerLine::Agent(text) => {
+                self.send_command(Command::SendMessage(text.clone()));
+                self.transcript.push_user(text);
+                self.last_activity_ms = Some(crate::usage::now_ms());
+                self.sync_timer(cx);
+                self.sync_transcript_view(cx);
+                if let Some(p) = &self.project {
+                    cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn start_bash(&mut self, command: String, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else { return };
+        self.bash_seq = self.bash_seq.wrapping_add(1);
+        let id = format!("bash-{}-{}", crate::usage::now_ms(), self.bash_seq);
+        let run = BashRun {
+            id: id.clone(),
+            command: command.clone(),
+            stdout: String::new(),
+            stderr: String::new(),
+            started_at_ms: crate::usage::now_ms(),
+            duration_ms: 0,
+            status: BashStatus::Running,
+            after_cli_items: 0,
+        };
+        self.transcript.push_bash(run);
+        let (control, mut rx) = bash::spawn(id.clone(), project.path, command);
+        self.bash_handles.insert(id, control);
+        self.sync_bash_ticker(cx);
+        self.bash_tasks.push(cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.recv().await {
+                if this.update(cx, |this, cx| this.on_bash_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
         self.last_activity_ms = Some(crate::usage::now_ms());
-        self.sync_timer(cx);
         self.sync_transcript_view(cx);
         self.transcript_view.update(cx, |t, _| t.follow_tail());
         if let Some(p) = &self.project {
@@ -429,17 +528,136 @@ impl ChatPane {
         cx.notify();
     }
 
-    /// Debug hook (AGENTDECK_AUTOSEND): send a message without the UI.
-    pub fn autosend(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send_command(Command::SendMessage(text.clone()));
-        self.transcript.push_user(text);
-        self.last_activity_ms = Some(crate::usage::now_ms());
-        self.sync_timer(cx);
+    fn on_bash_event(&mut self, event: BashEvent, cx: &mut Context<Self>) {
+        let stick = self.near_bottom(cx);
+        match event {
+            BashEvent::Stdout { id, chunk } => {
+                if let Some(run) = self.transcript.bash_mut(&id) {
+                    run.stdout.push_str(&chunk);
+                }
+            }
+            BashEvent::Stderr { id, chunk } => {
+                if let Some(run) = self.transcript.bash_mut(&id) {
+                    run.stderr.push_str(&chunk);
+                }
+            }
+            BashEvent::Finished { id, status, duration_ms } => {
+                if let Some(run) = self.transcript.bash_mut(&id) {
+                    run.status = status;
+                    run.duration_ms = duration_ms;
+                }
+                self.bash_handles.remove(&id);
+                self.persist_bash();
+                self.sync_bash_ticker(cx);
+            }
+        }
         self.sync_transcript_view(cx);
-        if let Some(p) = &self.project {
-            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+        if stick {
+            self.transcript_view.update(cx, |t, _| t.follow_tail());
         }
         cx.notify();
+    }
+
+    fn persist_bash(&mut self) {
+        if !self.history_ready {
+            return;
+        }
+        crate::session::recompute_after_cli_items(&mut self.transcript.items);
+        let Some(id) = self.session_id() else { return };
+        let runs = self.transcript.finished_bash_runs();
+        crate::data::save_bash_runs(&id, &runs);
+    }
+
+    fn sync_bash_ticker(&mut self, cx: &mut Context<Self>) {
+        let running = self.transcript.items.iter().any(|i| matches!(i, Item::Bash(run) if run.status == BashStatus::Running));
+        if !running {
+            self.bash_ticker = None;
+            return;
+        }
+        if self.bash_ticker.is_some() {
+            return;
+        }
+        self.bash_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let keep = this
+                    .update(cx, |pane, cx| {
+                        let running = pane
+                            .transcript
+                            .items
+                            .iter()
+                            .any(|i| matches!(i, Item::Bash(run) if run.status == BashStatus::Running));
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn stop_bash(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(handle) = self.bash_handles.get(id) {
+            handle.stop();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_bash(&self, id: &str, cx: &mut Context<Self>) {
+        if let Some(run) = self.transcript.bash(id) {
+            cx.write_to_clipboard(ClipboardItem::new_string(bash::run_output(run)));
+        }
+    }
+
+    pub(crate) fn rerun_bash(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(command) = self.transcript.bash(id).map(|r| r.command.clone()) else { return };
+        self.start_bash(command, cx);
+    }
+
+    pub(crate) fn send_bash_to_agent(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.transcript.bash(id) else { return };
+        let draft = bash::agent_draft(run);
+        let end = draft.len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(draft, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_composer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let end = text.len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+    }
+
+    pub(crate) fn composer_text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    pub(crate) fn bash_runs(&self) -> Vec<BashRun> {
+        self.transcript
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Bash(run) => Some(run.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn last_bash_id(&self) -> Option<String> {
+        self.transcript.items.iter().rev().find_map(|i| match i {
+            Item::Bash(run) => Some(run.id.clone()),
+            _ => None,
+        })
     }
 
     /// Drive the isolated WorkingIndicator; ChatPane itself is not ticked.
@@ -491,6 +709,12 @@ impl ChatPane {
             let _ = tx.send(Command::Shutdown);
         }
         self.pump = None;
+        for handle in self.bash_handles.values() {
+            handle.stop();
+        }
+        self.bash_handles.clear();
+        self.bash_tasks.clear();
+        self.bash_ticker = None;
     }
 
     // ---- autocomplete ----------------------------------------------------------------
@@ -957,7 +1181,9 @@ impl ChatPane {
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
-        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let input_value = self.input.read(cx).value();
+        let has_text = !input_value.trim().is_empty();
+        let bash_line = matches!(bash::parse_composer(&input_value), ComposerLine::Bash { .. }) && self.project.is_some();
         let kind = self.kind;
         let model_name = self
             .transcript
@@ -986,7 +1212,16 @@ impl ChatPane {
             .child(icon(perm_icon).size_3p5())
             .child(perm_label);
 
-        let button = if busy {
+        let button = if bash_line {
+            div()
+                .id(("send", self.index))
+                .tooltip(ui::tip("Send"))
+                .cursor_pointer()
+                .bg(theme::primary())
+                .hover(|d| d.opacity(0.85))
+                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                .child(icon("arrow-up").size_4().text_color(theme::on_primary()))
+        } else if busy {
             div()
                 .id(("stop", self.index))
                 .tooltip(ui::tip("Stop"))

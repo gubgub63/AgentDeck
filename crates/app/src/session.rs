@@ -9,6 +9,7 @@ use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
 use agentdeck_core::{AgentBackend, AgentEvent, AgentKind, SessionConfig, SessionHandle};
 use agentdeck_store::TranscriptEntry;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The one multi-thread tokio runtime of the app (backends spawn child processes on it).
@@ -61,6 +62,27 @@ pub enum ApprovalState {
     Denied,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum BashStatus {
+    Running,
+    Exited { code: i32 },
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashRun {
+    pub id: String,
+    pub command: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub started_at_ms: i64,
+    pub duration_ms: u64,
+    pub status: BashStatus,
+    /// Count of User/Assistant/Tool items that preceded this run.
+    pub after_cli_items: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum Item {
     User(String),
@@ -80,6 +102,54 @@ pub enum Item {
     Error(String),
     /// Centered notice after a model / effort switch.
     SystemNotice(String),
+    Bash(BashRun),
+}
+
+pub fn is_cli_item(item: &Item) -> bool {
+    matches!(item, Item::User(_) | Item::Assistant(_) | Item::Tool { .. })
+}
+
+pub fn cli_item_count(items: &[Item]) -> usize {
+    items.iter().filter(|i| is_cli_item(i)).count()
+}
+
+pub fn merge_bash_runs(cli_items: Vec<Item>, mut runs: Vec<BashRun>) -> Vec<Item> {
+    runs.retain(|r| r.status != BashStatus::Running);
+    runs.sort_by(|a, b| a.after_cli_items.cmp(&b.after_cli_items).then(a.started_at_ms.cmp(&b.started_at_ms)));
+    let mut out = Vec::with_capacity(cli_items.len() + runs.len());
+    let mut cli_seen = 0usize;
+    let mut ri = 0usize;
+    while ri < runs.len() && runs[ri].after_cli_items == 0 {
+        out.push(Item::Bash(runs[ri].clone()));
+        ri += 1;
+    }
+    for item in cli_items {
+        let cli = is_cli_item(&item);
+        out.push(item);
+        if cli {
+            cli_seen += 1;
+            while ri < runs.len() && runs[ri].after_cli_items == cli_seen {
+                out.push(Item::Bash(runs[ri].clone()));
+                ri += 1;
+            }
+        }
+    }
+    while ri < runs.len() {
+        out.push(Item::Bash(runs[ri].clone()));
+        ri += 1;
+    }
+    out
+}
+
+pub fn recompute_after_cli_items(items: &mut [Item]) {
+    let mut n = 0usize;
+    for item in items {
+        match item {
+            Item::Bash(run) => run.after_cli_items = n,
+            other if is_cli_item(other) => n += 1,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -130,16 +200,59 @@ impl Transcript {
     /// Insert loaded history in front of any live items already on this transcript.
     /// Used when a resumed conversation's store load finishes after the session started.
     pub fn prepend_history(&mut self, entries: Vec<TranscriptEntry>) {
+        self.prepend_history_with_bash(entries, Vec::new());
+    }
+
+    pub fn prepend_history_with_bash(&mut self, entries: Vec<TranscriptEntry>, runs: Vec<BashRun>) {
         let mut history = Transcript::default();
         history.load_history(entries);
         let live = std::mem::take(&mut self.items);
-        self.items = history.items;
+        let live_ids: std::collections::HashSet<String> = live
+            .iter()
+            .filter_map(|i| match i {
+                Item::Bash(run) => Some(run.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let runs: Vec<BashRun> = runs.into_iter().filter(|r| !live_ids.contains(&r.id)).collect();
+        self.items = merge_bash_runs(history.items, runs);
         self.items.extend(live);
+        recompute_after_cli_items(&mut self.items);
     }
 
     pub fn push_user(&mut self, text: String) {
         self.items.push(Item::User(text));
         self.status = Status::Working;
+    }
+
+    /// Append a bash run. Does not change transcript status.
+    pub fn push_bash(&mut self, mut run: BashRun) {
+        run.after_cli_items = cli_item_count(&self.items);
+        self.items.push(Item::Bash(run));
+    }
+
+    pub fn bash_mut(&mut self, id: &str) -> Option<&mut BashRun> {
+        self.items.iter_mut().rev().find_map(|i| match i {
+            Item::Bash(run) if run.id == id => Some(run),
+            _ => None,
+        })
+    }
+
+    pub fn bash(&self, id: &str) -> Option<&BashRun> {
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Bash(run) if run.id == id => Some(run),
+            _ => None,
+        })
+    }
+
+    pub fn finished_bash_runs(&self) -> Vec<BashRun> {
+        self.items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Bash(run) if run.status != BashStatus::Running => Some(run.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Fold one backend event into the transcript.
@@ -369,5 +482,46 @@ mod tests {
         t.apply(AgentEvent::SessionStarted { session_id: "s1".into(), model: None });
         assert_eq!(t.status, Status::Idle);
         assert_eq!(t.session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn merge_bash_runs_after_cli_history() {
+        let history = vec![
+            Item::User("hello".into()),
+            Item::Assistant("hi".into()),
+            Item::User("again".into()),
+        ];
+        let run = BashRun {
+            id: "b1".into(),
+            command: "pwd".into(),
+            stdout: "/proj\n".into(),
+            stderr: String::new(),
+            started_at_ms: 1,
+            duration_ms: 2,
+            status: BashStatus::Exited { code: 0 },
+            after_cli_items: 2,
+        };
+        let merged = merge_bash_runs(history, vec![run]);
+        assert_eq!(merged.len(), 4);
+        assert!(matches!(&merged[2], Item::Bash(r) if r.command == "pwd" && r.after_cli_items == 2));
+        assert!(matches!(&merged[3], Item::User(s) if s == "again"));
+    }
+
+    #[test]
+    fn push_bash_does_not_mark_working() {
+        let mut t = Transcript::default();
+        t.status = Status::Idle;
+        t.push_bash(BashRun {
+            id: "b1".into(),
+            command: "pwd".into(),
+            stdout: String::new(),
+            stderr: String::new(),
+            started_at_ms: 1,
+            duration_ms: 0,
+            status: BashStatus::Running,
+            after_cli_items: 0,
+        });
+        assert_eq!(t.status, Status::Idle);
+        assert!(matches!(&t.items[0], Item::Bash(_)));
     }
 }

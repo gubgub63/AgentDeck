@@ -3,6 +3,8 @@
 //!
 //! - [`Store`]: the user's project list and AgentDeck conversations, persisted as
 //!   JSON in `~/Library/Application Support/AgentDeck/state.json`.
+//!   `AGENTDECK_STATE` overrides that path. Finished bash runs live in sidecar
+//!   files under the same directory, keyed by conversation id.
 //! - [`list_conversations`] returns only conversations recorded by AgentDeck.
 //!   Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`, SQLite)
 //!   history is never imported into the sidebar.
@@ -84,10 +86,12 @@ fn project_id(path: &Path) -> String {
 }
 
 impl Store {
-    /// Open (or create empty) `~/Library/Application Support/AgentDeck/state.json`.
+    /// Open (or create empty) the default state file.
+    ///
+    /// `AGENTDECK_STATE` overrides the path so a test instance can avoid the user's store.
+    /// Default: `~/Library/Application Support/AgentDeck/state.json`.
     pub fn open_default() -> anyhow::Result<Self> {
-        let home = util::home_dir().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
-        Self::open_at(home.join("Library/Application Support/AgentDeck/state.json"))
+        Self::open_at(default_state_path()?)
     }
 
     /// Open (or create empty) the state file at `path`.
@@ -255,6 +259,60 @@ fn locate_source(agent: AgentKind, id: &str) -> Option<PathBuf> {
             }
             None
         }
+    }
+}
+
+/// Path of AgentDeck's `state.json`. Honors `AGENTDECK_STATE` when set.
+pub fn default_state_path() -> anyhow::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("AGENTDECK_STATE") {
+        return Ok(PathBuf::from(path));
+    }
+    let home = util::home_dir().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    Ok(home.join("Library/Application Support/AgentDeck/state.json"))
+}
+
+pub fn state_dir(state_path: &Path) -> PathBuf {
+    state_path.parent().unwrap_or(state_path).to_path_buf()
+}
+
+fn bash_sidecar_path(state_path: &Path, conv_id: &str) -> PathBuf {
+    state_dir(state_path).join("bash").join(format!("{}.json", sanitize_conv_id(conv_id)))
+}
+
+fn sanitize_conv_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() { "_".into() } else { cleaned }
+}
+
+/// Write finished bash runs for one AgentDeck conversation. Never touches CLI history.
+pub fn save_bash_sidecar(state_path: &Path, conv_id: &str, json: &[u8]) -> anyhow::Result<()> {
+    if conv_id.is_empty() {
+        return Ok(());
+    }
+    let path = bash_sidecar_path(state_path, conv_id);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Load the bash sidecar for one conversation. Missing file is an empty list.
+pub fn load_bash_sidecar(state_path: &Path, conv_id: &str) -> anyhow::Result<Vec<u8>> {
+    if conv_id.is_empty() {
+        return Ok(b"[]".to_vec());
+    }
+    let path = bash_sidecar_path(state_path, conv_id);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(b"[]".to_vec()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -461,5 +519,21 @@ mod tests {
         assert_eq!(store.projects().len(), 1);
         assert_eq!(store.projects()[0].name, "kept");
         assert!(store.conversations_for(&proj).is_empty());
+    }
+
+    #[test]
+    fn bash_sidecar_roundtrip_stays_beside_state() {
+        let t = TempDir::new("bash-sidecar");
+        let state = t.0.join("AgentDeck/state.json");
+        Store::open_at(&state).unwrap();
+        let payload = br#"[{"id":"b1","command":"pwd"}]"#;
+        save_bash_sidecar(&state, "conv-1", payload).unwrap();
+        let loaded = load_bash_sidecar(&state, "conv-1").unwrap();
+        assert_eq!(loaded, payload);
+        let sidecar = t.0.join("AgentDeck/bash/conv-1.json");
+        assert!(sidecar.is_file());
+        assert!(!t.0.join(".claude").exists());
+        assert!(!t.0.join(".codex").exists());
+        assert_eq!(load_bash_sidecar(&state, "missing").unwrap(), b"[]");
     }
 }
