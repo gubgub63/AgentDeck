@@ -20,6 +20,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSMicrophoneUsageDescription</key><string>AgentDeck uses the microphone so dictation can fill the chat input.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>AgentDeck uses speech recognition so dictation can fill the chat input.</string>
 </dict></plist>
 PLIST
 echo "$APP"

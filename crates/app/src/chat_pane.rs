@@ -17,10 +17,12 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tokio::sync::mpsc::UnboundedSender;
+use speech::{LiveRecognition, LiveUpdate};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::bash::{self, BashControl, BashEvent, ComposerLine};
 use crate::completion::{self, Popup, Token};
+use crate::dictation::{self, Dictation};
 use crate::messages::TranscriptView;
 use crate::session::{ApprovalState, BashRun, BashStatus, Item, Status, Transcript};
 use crate::usage::UsageModel;
@@ -104,6 +106,11 @@ pub struct ChatPane {
     bash_seq: u64,
     bash_ticker: Option<Task<()>>,
     history_ready: bool,
+    dictation: Dictation,
+    dictation_prefix: String,
+    dictation_live: Option<LiveRecognition>,
+    dictation_gen: u64,
+    dictation_pump: Option<Task<()>>,
 }
 
 impl ChatPane {
@@ -176,6 +183,11 @@ impl ChatPane {
             bash_seq: 0,
             bash_ticker: None,
             history_ready: true,
+            dictation: Dictation::Idle,
+            dictation_prefix: String::new(),
+            dictation_live: None,
+            dictation_gen: 0,
+            dictation_pump: None,
         }
     }
 
@@ -233,6 +245,7 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stop_dictation(cx);
         self.shutdown();
         self.transcript = Transcript::default();
         self.conv_gen = self.conv_gen.wrapping_add(1);
@@ -444,6 +457,7 @@ impl ChatPane {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_dictation(cx);
         let text = self.input.read(cx).value().to_string();
         match bash::parse_composer(&text) {
             ComposerLine::Empty => {}
@@ -690,6 +704,10 @@ impl ChatPane {
     }
 
     pub fn shutdown(&mut self) {
+        self.dictation_live = None;
+        self.dictation_pump = None;
+        self.dictation_gen = self.dictation_gen.wrapping_add(1);
+        self.dictation = Dictation::Idle;
         if let Some(tx) = self.commands.take() {
             let _ = tx.send(Command::Shutdown);
         }
@@ -700,6 +718,121 @@ impl ChatPane {
         self.bash_handles.clear();
         self.bash_tasks.clear();
         self.bash_ticker = None;
+    }
+
+    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match dictation::click(self.dictation.clone()) {
+            Dictation::Starting => self.start_dictation(window, cx),
+            _ => self.stop_dictation(cx),
+        }
+    }
+
+    fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation_prefix = self.input.read(cx).value().to_string();
+        self.dictation = Dictation::Starting;
+        self.dictation_gen = self.dictation_gen.wrapping_add(1);
+        let session = self.dictation_gen;
+        cx.notify();
+
+        let (tx, mut rx) = unbounded_channel::<LiveUpdate>();
+        self.dictation_pump = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(update) = rx.recv().await {
+                if this
+                    .update_in(cx, |pane, window, cx| pane.apply_dictation_update(session, update, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+
+        let auth = cx.background_spawn(async move { dictation::authorize() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = auth.await;
+            this.update_in(cx, |pane, _, cx| pane.finish_dictation_auth(session, result, tx, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn finish_dictation_auth(
+        &mut self,
+        session: u64,
+        result: Result<(), String>,
+        tx: UnboundedSender<LiveUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        if session != self.dictation_gen || !matches!(self.dictation, Dictation::Starting) {
+            return;
+        }
+        match result {
+            Err(message) => {
+                self.dictation_live = None;
+                self.dictation_pump = None;
+                self.dictation = Dictation::Blocked { message };
+                cx.notify();
+            }
+            Ok(()) => match dictation::start_live(tx) {
+                Ok(live) => {
+                    self.dictation_live = Some(live);
+                    self.dictation = Dictation::Listening;
+                    cx.notify();
+                }
+                Err(message) => {
+                    self.dictation_live = None;
+                    self.dictation_pump = None;
+                    self.dictation = Dictation::Blocked { message };
+                    cx.notify();
+                }
+            },
+        }
+    }
+
+    fn apply_dictation_update(
+        &mut self,
+        session: u64,
+        update: LiveUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session != self.dictation_gen {
+            return;
+        }
+        if !matches!(self.dictation, Dictation::Starting | Dictation::Listening) {
+            return;
+        }
+        match dictation::spoken_update(&update.transcript) {
+            Err(message) => {
+                self.dictation_live = None;
+                self.dictation_pump = None;
+                self.dictation_gen = self.dictation_gen.wrapping_add(1);
+                self.dictation = Dictation::Blocked { message };
+                cx.notify();
+            }
+            Ok(spoken) => {
+                let text = dictation::composed(&self.dictation_prefix, spoken);
+                let end = text.len();
+                self.input.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                    s.set_selected_range(end..end, cx);
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn stop_dictation(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.dictation, Dictation::Idle) && self.dictation_live.is_none() && self.dictation_pump.is_none()
+        {
+            return;
+        }
+        self.dictation_live = None;
+        self.dictation_pump = None;
+        self.dictation_gen = self.dictation_gen.wrapping_add(1);
+        if !matches!(self.dictation, Dictation::Blocked { .. }) {
+            self.dictation = Dictation::Idle;
+        }
+        cx.notify();
     }
 
     // ---- autocomplete ----------------------------------------------------------------
@@ -1237,6 +1370,27 @@ impl ChatPane {
         .items_center()
         .justify_center();
 
+        let listening = matches!(self.dictation, Dictation::Starting | Dictation::Listening);
+        let mic = div()
+            .id(("mic", self.index))
+            .tooltip(ui::tip(if listening { "Stop dictation" } else { "Dictate" }))
+            .cursor_pointer()
+            .size(px(28.))
+            .flex_none()
+            .rounded_full()
+            .h_flex()
+            .items_center()
+            .justify_center()
+            .when(listening, |d| d.bg(theme::red()))
+            .when(!listening, |d| d.hover(|d| d.bg(theme::bg_hover())))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)))
+            .child(icon("mic").size_4().text_color(if listening { theme::on_primary() } else { theme::text_muted() }));
+
+        let blocked = match &self.dictation {
+            Dictation::Blocked { message } => Some(message.clone()),
+            _ => None,
+        };
+
         let field = div()
             .w_full()
             .v_flex()
@@ -1250,6 +1404,14 @@ impl ChatPane {
             .border_color(if self.focused { theme::border_strong() } else { theme::border() })
             .shadow_sm()
             .child(div().w_full().min_h(px(32.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
+            .when_some(blocked, |d, message| {
+                d.child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::red())
+                        .child(message),
+                )
+            })
             .child(
                 div()
                     .h_flex()
@@ -1272,6 +1434,15 @@ impl ChatPane {
                                     .child(icon("folder").size_3())
                                     .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
                             )
+                            .when(listening, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::red())
+                                        .child("Listening"),
+                                )
+                            })
+                            .child(mic)
                             .child(button),
                     ),
             );

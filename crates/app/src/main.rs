@@ -5,6 +5,7 @@ mod changes;
 mod chat_pane;
 mod completion;
 mod data;
+mod dictation;
 mod git;
 mod logos;
 mod messages;
