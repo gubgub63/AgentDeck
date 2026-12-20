@@ -92,9 +92,7 @@ pub enum Item {
         name: String,
         summary: String,
         state: ToolState,
-        /// Pre-truncated to [`MAX_TOOL_OUTPUT_CHARS`] on ingest so rendering never allocates.
         output: Option<String>,
-        output_truncated: bool,
         /// Lines added / removed by an edit, when the call carried enough to tell.
         delta: Option<(u32, u32)>,
     },
@@ -190,7 +188,6 @@ impl Transcript {
                     summary,
                     state: ToolState::History,
                     output: None,
-                    output_truncated: false,
                     delta: None,
                 },
             })
@@ -294,17 +291,28 @@ impl Transcript {
                 self.flush_streaming();
                 let summary = summarize_input(&name, &input);
                 let delta = edit_delta(&name, &input);
-                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, output_truncated: false, delta });
+                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, delta });
+            }
+            AgentEvent::ToolOutput { id, chunk } => {
+                for item in self.items.iter_mut().rev() {
+                    if let Item::Tool { id: tid, output, .. } = item
+                        && *tid == id
+                    {
+                        match output {
+                            Some(existing) => existing.push_str(&chunk),
+                            None => *output = Some(chunk),
+                        }
+                        break;
+                    }
+                }
             }
             AgentEvent::ToolResult { id, output, is_error } => {
                 for item in self.items.iter_mut().rev() {
-                    if let Item::Tool { id: tid, state, output: out, output_truncated, .. } = item
+                    if let Item::Tool { id: tid, state, output: out, .. } = item
                         && *tid == id
                     {
                         *state = if is_error { ToolState::Failed } else { ToolState::Ok };
-                        let (trimmed, trunc) = truncate_tool_output(&output);
-                        *out = Some(trimmed);
-                        *output_truncated = trunc;
+                        *out = Some(output);
                         break;
                     }
                 }
@@ -410,19 +418,13 @@ pub fn edit_delta(name: &str, input: &Value) -> Option<(u32, u32)> {
     None
 }
 
-/// Maximum characters retained per tool output (pre-truncated once on ingest).
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 4000;
 
-/// Truncate a tool output once on ingest instead of slicing per frame.
-pub fn truncate_tool_output(raw: &str) -> (String, bool) {
-    let mut chars = raw.chars();
-    let taken: String = chars.by_ref().take(MAX_TOOL_OUTPUT_CHARS).collect();
-    let truncated = chars.next().is_some();
-    if truncated {
-        (format!("{taken}
-… (truncated)"), true)
+pub fn visible_tool_output(full: &str, show_all: bool) -> (String, bool) {
+    if show_all || full.chars().count() <= MAX_TOOL_OUTPUT_CHARS {
+        (full.to_string(), false)
     } else {
-        (taken, false)
+        (full.chars().take(MAX_TOOL_OUTPUT_CHARS).collect(), true)
     }
 }
 
@@ -505,6 +507,54 @@ mod tests {
         assert_eq!(merged.len(), 4);
         assert!(matches!(&merged[2], Item::Bash(r) if r.command == "pwd" && r.after_cli_items == 2));
         assert!(matches!(&merged[3], Item::User(s) if s == "again"));
+    }
+
+    #[test]
+    fn tool_output_appends_then_result_replaces() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::ToolCall {
+            id: "c1".into(),
+            name: "commandExecution".into(),
+            input: serde_json::json!({"command": "echo"}),
+        });
+        t.apply(AgentEvent::ToolOutput { id: "c1".into(), chunk: "LIVE1\n".into() });
+        t.apply(AgentEvent::ToolOutput { id: "c1".into(), chunk: "LIVE2\n".into() });
+        match &t.items[0] {
+            Item::Tool { output, state, .. } => {
+                assert_eq!(output.as_deref(), Some("LIVE1\nLIVE2\n"));
+                assert_eq!(*state, ToolState::Running);
+            }
+            other => panic!("expected tool, got {other:?}"),
+        }
+        t.apply(AgentEvent::ToolResult {
+            id: "c1".into(),
+            output: "LIVE1\nLIVE2\nLIVE3\n".into(),
+            is_error: false,
+        });
+        match &t.items[0] {
+            Item::Tool { output, state, .. } => {
+                assert_eq!(output.as_deref(), Some("LIVE1\nLIVE2\nLIVE3\n"));
+                assert_eq!(*state, ToolState::Ok);
+            }
+            other => panic!("expected tool, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn visible_tool_output_truncates_until_show_all() {
+        let (visible, voir_tout) = visible_tool_output("hello", false);
+        assert_eq!(visible, "hello");
+        assert!(!voir_tout);
+
+        let long: String = "a".repeat(MAX_TOOL_OUTPUT_CHARS + 10);
+        let (visible, voir_tout) = visible_tool_output(&long, false);
+        assert_eq!(visible.chars().count(), MAX_TOOL_OUTPUT_CHARS);
+        assert_eq!(visible, "a".repeat(MAX_TOOL_OUTPUT_CHARS));
+        assert!(voir_tout);
+
+        let (visible, voir_tout) = visible_tool_output(&long, true);
+        assert_eq!(visible, long);
+        assert!(!voir_tout);
     }
 
     #[test]

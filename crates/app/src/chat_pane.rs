@@ -77,6 +77,7 @@ pub struct ChatPane {
     #[allow(dead_code)]
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<usize>,
+    pub(crate) tool_output_show_all: HashSet<usize>,
     pump: Option<Task<()>>,
     /// Coalesced `TextDelta` bytes waiting for the ~16 ms flush.
     pending_delta: String,
@@ -153,6 +154,7 @@ impl ChatPane {
             input,
             scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
+            tool_output_show_all: HashSet::new(),
             pump: None,
             pending_delta: String::new(),
             coalesce: None,
@@ -238,6 +240,7 @@ impl ChatPane {
         self.coalesce = None;
         self.sync_timer(cx);
         self.expanded.clear();
+        self.tool_output_show_all.clear();
         let conv_gen = self.conv_gen;
         self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
         self.kind = Some(kind);
@@ -407,7 +410,19 @@ impl ChatPane {
             )));
         }
         let started = matches!(event, AgentEvent::SessionStarted { .. });
+        let open_tool_id = match &event {
+            AgentEvent::ToolOutput { id, chunk } if !chunk.is_empty() => Some(id.clone()),
+            AgentEvent::ToolResult { id, output, .. } if !output.trim().is_empty() => Some(id.clone()),
+            _ => None,
+        };
         self.transcript.apply(event);
+        if let Some(id) = open_tool_id
+            && let Some(ix) = self.transcript.items.iter().rposition(|item| {
+                matches!(item, Item::Tool { id: tid, output, .. } if tid == &id && output.as_ref().is_some_and(|o| !o.is_empty()))
+            })
+        {
+            self.expanded.insert(ix);
+        }
         if started {
             self.persist_bash();
         }

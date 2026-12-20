@@ -207,7 +207,6 @@ pub fn fixture_250() -> (Vec<Item>, String) {
                 summary: format!("crates/app/src/file_{i}.rs"),
                 state: ToolState::Ok,
                 output: Some("ok".into()),
-                output_truncated: false,
                 delta: None,
             }),
             _ => items.push(Item::Assistant(format!("Done with turn {i}."))),
@@ -260,7 +259,6 @@ mod tests {
                 summary: "a.rs".into(),
                 state: ToolState::Ok,
                 output: None,
-                output_truncated: false,
                 delta: None,
             },
             Item::Tool {
@@ -269,7 +267,6 @@ mod tests {
                 summary: "b.rs".into(),
                 state: ToolState::Ok,
                 output: None,
-                output_truncated: false,
                 delta: None,
             },
             Item::Assistant("done".into()),

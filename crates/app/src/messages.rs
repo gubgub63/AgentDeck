@@ -652,9 +652,9 @@ impl ChatPane {
 
     fn render_tool(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
         let Item::Tool { name, summary, state, output, delta, .. } = item else { return div().into_any_element() };
-        let open = self.expanded.contains(&ix);
         let can_expand = output.as_ref().is_some_and(|o| !o.trim().is_empty());
         let running = *state == ToolState::Running;
+        let open = (running && can_expand) || self.expanded.contains(&ix);
         let failed = *state == ToolState::Failed;
         let ic = tool_icon(name);
         let verb = tool_verb(ic, running);
@@ -737,7 +737,8 @@ impl ChatPane {
                     }),
             )
             .when(open, |d| {
-                let out = output.clone().unwrap_or_default();
+                let full = output.clone().unwrap_or_default();
+                let (visible, voir_tout) = session::visible_tool_output(&full, self.tool_output_show_all.contains(&ix));
                 d.child(
                     div()
                         .id(("tool-out", self.index * 100_000 + ix))
@@ -757,17 +758,34 @@ impl ChatPane {
                         .child(
                             div()
                                 .h_flex()
-                                .justify_end()
+                                .items_center()
+                                .when(voir_tout, |d| {
+                                    d.justify_between().child(
+                                        div()
+                                            .id(("tool-voir-tout", self.index * 100_000 + ix))
+                                            .text_size(px(theme::TEXT_TINY))
+                                            .text_color(theme::text_muted())
+                                            .cursor_pointer()
+                                            .hover(|d| d.text_color(theme::text()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.tool_output_show_all.insert(ix);
+                                                this.sync_transcript_view(cx);
+                                                cx.notify();
+                                            }))
+                                            .child("Voir tout"),
+                                    )
+                                })
+                                .when(!voir_tout, |d| d.justify_end())
                                 .child(
                                     ui::icon_button(("copy-out", self.index * 100_000 + ix), "copy", "Copy output")
                                         .size(px(22.))
                                         .on_click({
-                                            let out = output.clone().unwrap_or_default();
-                                            move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(out.clone()))
+                                            let full = full.clone();
+                                            move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(full.clone()))
                                         }),
                                 ),
                         )
-                        .child(out),
+                        .child(visible),
                 )
             })
             .into_any_element()

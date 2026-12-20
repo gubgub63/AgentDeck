@@ -116,6 +116,8 @@ pub enum AgentEvent {
     AssistantMessage { text: String },
     /// The agent started using a tool (command, file edit, search...).
     ToolCall { id: String, name: String, input: Value },
+    /// Incremental stdout/stderr from a running tool.
+    ToolOutput { id: String, chunk: String },
     /// Output of a tool call.
     ToolResult { id: String, output: String, is_error: bool },
     /// The agent waits for the user's decision.

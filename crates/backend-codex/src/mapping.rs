@@ -38,6 +38,13 @@ pub fn map_notification(method: &str, params: &Value) -> Vec<AgentEvent> {
             _ => vec![],
         },
         "item/started" => map_item_started(params.get("item")),
+        "item/commandExecution/outputDelta" => match (str_at(params, &["itemId"]), str_at(params, &["delta"])) {
+            (Some(id), Some(delta)) if !delta.is_empty() => vec![AgentEvent::ToolOutput {
+                id: id.to_string(),
+                chunk: delta.to_string(),
+            }],
+            _ => vec![],
+        },
         "item/completed" => map_item_completed(params.get("item")),
         "account/rateLimits/updated" => {
             let mut v = vec![AgentEvent::RateLimit {
@@ -415,6 +422,25 @@ mod tests {
         assert!(map_notification("item/completed", &json!(null)).is_empty());
         assert!(map_notification("item/started", &json!({"item": 3})).is_empty());
         assert!(map_server_request(&json!(1), "weird/request", &json!({})).is_none());
+    }
+
+    #[test]
+    fn command_output_delta_maps_to_tool_output() {
+        let ev = map_notification(
+            "item/commandExecution/outputDelta",
+            &json!({"itemId": "c1", "delta": "LIVE2\n"}),
+        );
+        assert!(matches!(
+            &ev[..],
+            [AgentEvent::ToolOutput { id, chunk }] if id == "c1" && chunk == "LIVE2\n"
+        ));
+        assert!(
+            map_notification(
+                "item/commandExecution/outputDelta",
+                &json!({"itemId": "c1", "delta": ""}),
+            )
+            .is_empty()
+        );
     }
 
     #[test]

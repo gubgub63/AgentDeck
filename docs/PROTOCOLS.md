@@ -54,6 +54,7 @@ Notifications ←: `turn/started`, `item/started`, `item/agentMessage/delta` (`d
 `reasoning` | `commandExecution` | `fileChange` | …), `turn/diff/updated`, `turn/plan/updated`,
 `thread/tokenUsage/updated`, `account/rateLimits/updated` (subscription quota: `primary.usedPercent`,
 `resetsAt`), `error`, `turn/completed` (`turn.status`: completed | failed).
+Codex `item/commandExecution/outputDelta` (`itemId`, `delta`) is mapped to `ToolOutput`.
 
 Server requests ← (reply with JSON-RPC `result`):
 - `item/commandExecution/requestApproval` → `{"decision":"accept"|"acceptForSession"|"decline"|...}`
