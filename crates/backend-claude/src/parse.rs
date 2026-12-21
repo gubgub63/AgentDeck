@@ -35,6 +35,9 @@ pub struct Mapper {
     mcp_items: Vec<CompletionItem>,
     /// Model context window, updated from `result.modelUsage.*.contextWindow`.
     context_window: u64,
+    /// Prompt tokens of the latest parent assistant / message_start usage.
+    /// `result.usage` is cumulative across tool steps and must not replace this.
+    last_prompt_tokens: Option<u64>,
     /// Claude background task id → spawning tool_use id (or the task id itself).
     task_ids: HashMap<String, String>,
     /// Subagent ids that outlive the parent `tool_result` until `task_notification`.
@@ -49,6 +52,7 @@ impl Mapper {
             init_items: vec![],
             mcp_items: vec![],
             context_window: DEFAULT_CONTEXT_WINDOW,
+            last_prompt_tokens: None,
             task_ids: HashMap::new(),
             backgrounded: HashSet::new(),
         }
@@ -97,6 +101,7 @@ impl Mapper {
                 if ev["type"] == "message_start"
                     && let Some(used) = prompt_tokens(&ev["message"]["usage"])
                 {
+                    self.last_prompt_tokens = Some(used);
                     out.push(self.context_usage(used));
                 }
                 if ev["type"] == "content_block_delta"
@@ -114,6 +119,7 @@ impl Mapper {
                 if parent.is_none()
                     && let Some(used) = prompt_tokens(&v["message"]["usage"])
                 {
+                    self.last_prompt_tokens = Some(used);
                     out.push(self.context_usage(used));
                 }
                 if let Some(blocks) = v["message"]["content"].as_array() {
@@ -235,12 +241,15 @@ impl Mapper {
                 }) {
                     self.context_window = window;
                 }
-                let usage = &v["usage"];
-                let last = usage["iterations"]
-                    .as_array()
-                    .and_then(|it| it.last())
-                    .unwrap_or(usage);
-                if let Some(used) = prompt_tokens(last) {
+                // Prefer the latest assistant request. `result.usage` is the billed
+                // sum across every API call in the turn and overstates the window.
+                let used = self.last_prompt_tokens.or_else(|| {
+                    v["usage"]["iterations"]
+                        .as_array()
+                        .and_then(|it| it.last())
+                        .and_then(prompt_tokens)
+                });
+                if let Some(used) = used {
                     out.push(self.context_usage(used));
                 }
                 out.push(AgentEvent::TurnCompleted { is_error, error });
@@ -933,6 +942,51 @@ mod tests {
             .position(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
             .unwrap();
         assert!(pos_ctx < pos_done);
+    }
+
+    #[test]
+    fn multi_step_turn_context_tracks_latest_assistant_not_cumulative_result() {
+        let (evs, _) = run(include_str!(
+            "../../../docs/fixtures/claude-approval-turn.jsonl"
+        ));
+        let usages: Vec<ContextUsage> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextUsage(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        assert!(usages.len() >= 2);
+        // First assistant request: 2 + 46850 + 0
+        assert_eq!(usages[0].used_tokens, 46_852);
+        // Latest assistant request: 2 + 5184 + 46850
+        let latest_assistant = 52_036;
+        // result.usage is the billed sum: 4 + 52034 + 46850
+        let cumulative_result = 98_888;
+        let last = usages.last().unwrap();
+        assert_eq!(last.used_tokens, latest_assistant);
+        assert_ne!(last.used_tokens, cumulative_result);
+        assert!(
+            usages.iter().all(|c| c.used_tokens != cumulative_result),
+            "context must never use cumulative result.usage"
+        );
+        assert_eq!(last.context_window, 1_000_000);
+    }
+
+    #[test]
+    fn result_without_iterations_does_not_replace_assistant_context_with_sum() {
+        let mut m = Mapper::new(Arc::new(Mutex::new(HashMap::new())));
+        let assistant = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":5}},"parent_tool_use_id":null}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":40,"cache_creation_input_tokens":400,"cache_read_input_tokens":4000,"output_tokens":50},"modelUsage":{"m":{"contextWindow":200000}}}"#;
+        let first = m.map_line(assistant);
+        assert!(first.iter().any(|e| matches!(e, AgentEvent::ContextUsage(c) if c.used_tokens == 1110)));
+        let done = m.map_line(result);
+        let last = done.iter().rev().find_map(|e| match e {
+            AgentEvent::ContextUsage(c) => Some(*c),
+            _ => None,
+        }).expect("context on result");
+        assert_eq!(last.used_tokens, 1110);
+        assert_ne!(last.used_tokens, 4440);
     }
 
     #[test]

@@ -81,17 +81,15 @@ pub fn map_notification(method: &str, params: &Value) -> Vec<AgentEvent> {
 }
 
 /// Context fill from `thread/tokenUsage/updated`: the last request's tokens over the
-/// model window.
+/// model window. `total` is the cumulative session count and is never used.
 fn context_usage(params: &Value) -> Option<AgentEvent> {
     let tu = params.get("tokenUsage")?;
     let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
-    let last = tu.get("last").unwrap_or(&Value::Null);
-    let used = num(last, "totalTokens")
-        .or_else(|| match (num(last, "inputTokens"), num(last, "outputTokens")) {
-            (None, None) => None,
-            (i, o) => Some(i.unwrap_or(0) + o.unwrap_or(0)),
-        })
-        .or_else(|| tu.get("total").and_then(|t| num(t, "totalTokens")))?;
+    let last = tu.get("last")?;
+    let used = num(last, "totalTokens").or_else(|| match (num(last, "inputTokens"), num(last, "outputTokens")) {
+        (None, None) => None,
+        (i, o) => Some(i.unwrap_or(0) + o.unwrap_or(0)),
+    })?;
     let window = num(tu, "modelContextWindow")
         .filter(|w| *w > 0)
         .unwrap_or(DEFAULT_CONTEXT_WINDOW);
@@ -501,14 +499,23 @@ mod tests {
             evs.as_slice(),
             [AgentEvent::ContextUsage(ContextUsage { used_tokens: 120, context_window: 200_000 })]
         ));
+        // Cumulative `total` is session billing, not the current window.
         let evs = map_notification(
             "thread/tokenUsage/updated",
             &json!({"tokenUsage": {"total": {"totalTokens": 7}, "modelContextWindow": 1000}}),
         );
-        assert!(matches!(
-            evs.as_slice(),
-            [AgentEvent::ContextUsage(ContextUsage { used_tokens: 7, context_window: 1000 })]
-        ));
+        assert!(evs.is_empty());
+        let (approval, _) = events("codex-approval-turn.jsonl");
+        let last = approval
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                AgentEvent::ContextUsage(c) => Some(*c),
+                _ => None,
+            })
+            .expect("context usage event");
+        assert_eq!(last.used_tokens, 20_677);
+        assert_ne!(last.used_tokens, 41_313);
         assert!(map_notification("thread/tokenUsage/updated", &json!({})).is_empty());
     }
 }

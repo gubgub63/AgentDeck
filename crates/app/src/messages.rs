@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use agentdeck_core::ApprovalDecision;
 use gpui_kit::component::button::*;
+use gpui_kit::component::input::Textarea;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{Sizable as _, StyledExt as _};
@@ -519,40 +520,190 @@ impl ChatPane {
             .into_any_element()
     }
 
+    fn user_action_button(
+        id: impl Into<ElementId>,
+        name: &str,
+        tooltip: &'static str,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .size(px(22.))
+            .rounded(px(6.))
+            .h_flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::text_faint())
+            .cursor_pointer()
+            .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
+            .active(|d| d.bg(theme::bg_selected()))
+            .tooltip(ui::tip(tooltip))
+            .child(icon(name).size_3())
+    }
+
+    fn render_user_message(&self, ix: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        let can_rewind = self.has_checkpoint(ix);
+        let editing = self.user_edit.as_ref().is_some_and(|e| e.ix == ix);
+        let copied = self.copied_user == Some(ix);
+        let pending = self.pending_edit.as_ref().is_some_and(|e| e.ix == ix);
+        let group = format!("user-msg-{}-{ix}", self.index);
+        let draft_ok = self
+            .user_edit
+            .as_ref()
+            .filter(|e| e.ix == ix)
+            .is_some_and(|e| e.can_submit())
+            && !pending;
+
+        let bubble: AnyElement = if editing {
+            let send = if pending {
+                div()
+                    .id(("user-edit-send", self.index * 100_000 + ix))
+                    .h(px(22.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .h_flex()
+                    .items_center()
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child("Stopping…")
+                    .into_any_element()
+            } else if draft_ok {
+                div()
+                    .id(("user-edit-send", self.index * 100_000 + ix))
+                    .h(px(22.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .h_flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text())
+                    .bg(theme::bg_selected())
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_user_edit(window, cx)))
+                    .child("Send")
+                    .into_any_element()
+            } else {
+                div()
+                    .id(("user-edit-send", self.index * 100_000 + ix))
+                    .h(px(22.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .h_flex()
+                    .items_center()
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child("Send")
+                    .into_any_element()
+            };
+            user_bubble(div(), settings::user_bubble(), theme::is_dark())
+                .w_full()
+                .max_w(relative(0.80))
+                .min_w(px(220.))
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(22.))
+                        .child(Textarea::new(&self.edit_input).appearance(false).bordered(false)),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(("user-edit-cancel", self.index * 100_000 + ix))
+                                .h(px(22.))
+                                .px_2()
+                                .rounded(px(6.))
+                                .h_flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(theme::TEXT_TINY))
+                                .text_color(theme::text_muted())
+                                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                                .on_click(cx.listener(|this, _, window, cx| this.cancel_user_edit(window, cx)))
+                                .child("Cancel"),
+                        )
+                        .child(send),
+                )
+                .into_any_element()
+        } else {
+            user_bubble(div(), settings::user_bubble(), theme::is_dark())
+                .max_w(relative(0.80))
+                .min_w_0()
+                .text_size(px(theme::TEXT_CHAT))
+                .line_height(relative(theme::LINE_CHAT))
+                .child(gpui_kit::base::SelectableText::new(
+                    ("user-text", self.index * 100_000 + ix),
+                    text.to_string(),
+                ))
+                .into_any_element()
+        };
+
+        let copy_icon = if copied { "check" } else { "copy" };
+        let copy_tip = if copied { "Copied" } else { "Copy" };
+        let actions = (!editing).then(|| {
+            div()
+                .h_flex()
+                .items_center()
+                .justify_end()
+                .gap_0p5()
+                .h(px(22.))
+                .opacity(if copied { 1. } else { 0. })
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .when(copied, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(theme::TEXT_TINY))
+                            .text_color(theme::text_faint())
+                            .child("Copied"),
+                    )
+                })
+                .child(
+                    Self::user_action_button(("user-copy", self.index * 100_000 + ix), copy_icon, copy_tip)
+                        .on_click(cx.listener(move |this, _, _, cx| this.copy_user_message(ix, cx))),
+                )
+                .child(
+                    Self::user_action_button(("user-edit", self.index * 100_000 + ix), "pencil", "Edit")
+                        .on_click(cx.listener(move |this, _, window, cx| this.begin_user_edit(ix, window, cx))),
+                )
+        });
+
+        div()
+            .id(("user-msg", self.index * 100_000 + ix))
+            .group(group)
+            .w_full()
+            .v_flex()
+            .items_end()
+            .gap_1()
+            .child(bubble)
+            .children(actions)
+            .when(can_rewind && !editing, |d| {
+                d.child(
+                    div()
+                        .id(("rewind-turn", ix))
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(theme::text_muted()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.rewind_turn(ix, cx)))
+                        .child("Rewind to before turn"),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn render_item_plain(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(item) = self.transcript.items.get(ix) else {
             return div().into_any_element();
         };
         match item {
-            Item::User(text) => {
-                let can_rewind = self.has_checkpoint(ix);
-                div()
-                    .w_full()
-                    .v_flex()
-                    .items_end()
-                    .gap_1()
-                    .child(
-                        user_bubble(div(), settings::user_bubble(), theme::is_dark())
-                            .max_w(relative(0.80))
-                            .min_w_0()
-                            .text_size(px(theme::TEXT_CHAT))
-                            .line_height(relative(theme::LINE_CHAT))
-                            .child(SharedString::from(text.clone())),
-                    )
-                    .when(can_rewind, |d| {
-                        d.child(
-                            div()
-                                .id(("rewind-turn", ix))
-                                .text_size(px(theme::TEXT_TINY))
-                                .text_color(theme::text_faint())
-                                .cursor_pointer()
-                                .hover(|d| d.text_color(theme::text_muted()))
-                                .on_click(cx.listener(move |this, _, _, cx| this.rewind_turn(ix, cx)))
-                                .child("Rewind to before turn"),
-                        )
-                    })
-                    .into_any_element()
-            }
+            Item::User(text) => self.render_user_message(ix, text, cx),
             Item::Assistant(_) => div().into_any_element(),
             Item::Tool { .. } => self.render_tool(ix, item, cx).into_any_element(),
             Item::SystemNotice(text) => div()

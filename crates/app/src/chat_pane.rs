@@ -10,7 +10,7 @@ use agentdeck_core::{
     PermissionLevel, SessionConfig, UsageSnapshot, image_media_type,
 };
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -103,8 +103,6 @@ pub struct ChatPane {
     pub suggested: Option<Project>,
     /// Subscription limits and login state of both agents.
     pub(crate) usage: Entity<UsageModel>,
-    /// When the running turn started (drives the "Working 12s" line).
-    pub(crate) turn_started: Option<Instant>,
     _ticker: Option<Task<()>>,
     /// Conversation resumed in this pane, if any.
     conv_id: Option<String>,
@@ -163,6 +161,15 @@ pub struct ChatPane {
     dictation_pump: Option<Task<()>>,
     /// Working-tree snapshots taken immediately before each live user turn.
     pub(crate) checkpoints: HashMap<usize, crate::checkpoint::Checkpoint>,
+    /// Inline editor for a sent user message (`None` when idle).
+    pub(crate) user_edit: Option<crate::user_message::UserEdit>,
+    pub(crate) edit_input: Entity<TextareaState>,
+    _edit_sub: Subscription,
+    /// User-message index whose copy button is showing the confirmation state.
+    pub(crate) copied_user: Option<usize>,
+    copy_flash_gen: u64,
+    /// Edited prompt waiting for the active turn to stop before it is sent.
+    pub(crate) pending_edit: Option<crate::user_message::UserEdit>,
 }
 
 impl ChatPane {
@@ -193,6 +200,24 @@ impl ChatPane {
             }
             _ => {}
         });
+        let edit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 12)
+                .submit_on_enter(true)
+                .placeholder("Edit message…")
+        });
+        let edit_sub = cx.subscribe_in(&edit_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { shift: false, .. } => this.submit_user_edit(window, cx),
+            InputEvent::Change => {
+                let draft = this.edit_input.read(cx).value().to_string();
+                if let Some(edit) = &mut this.user_edit {
+                    edit.set_draft(draft);
+                }
+                this.remeasure_transcript(cx);
+                cx.notify();
+            }
+            _ => {}
+        });
         Self {
             index,
             focused: false,
@@ -204,7 +229,6 @@ impl ChatPane {
             isolate_next: false,
             suggested: None,
             usage,
-            turn_started: None,
             _ticker: None,
             conv_id: None,
             last_activity_ms: None,
@@ -249,6 +273,12 @@ impl ChatPane {
             dictation_gen: 0,
             dictation_pump: None,
             checkpoints: HashMap::new(),
+            user_edit: None,
+            edit_input,
+            _edit_sub: edit_sub,
+            copied_user: None,
+            copy_flash_gen: 0,
+            pending_edit: None,
         }
     }
 
@@ -385,6 +415,9 @@ impl ChatPane {
         self.sync_timer(cx);
         self.expanded.clear();
         self.tool_output_show_all.clear();
+        self.user_edit = None;
+        self.pending_edit = None;
+        self.copied_user = None;
         let conv_gen = self.conv_gen;
         self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
         self.kind = Some(kind);
@@ -481,6 +514,10 @@ impl ChatPane {
             self.checkpoints = self.checkpoints.drain().map(|(ix, ckpt)| (ix + added, ckpt)).collect();
         }
         self.history_ready = true;
+        if added > 0 {
+            self.user_edit = None;
+            self.pending_edit = None;
+        }
         self.persist_bash();
         self.sync_transcript_view(cx);
         self.transcript_view.update(cx, |t, _| t.follow_tail());
@@ -518,6 +555,7 @@ impl ChatPane {
         let stick = self.near_bottom(cx);
         self.transcript.apply(AgentEvent::TextDelta { text: chunk });
         self.sync_transcript_view(cx);
+        self.sync_timer(cx);
         if stick {
             self.transcript_view.update(cx, |t, _| t.follow_tail());
         }
@@ -612,6 +650,9 @@ impl ChatPane {
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_dictation(cx);
+        if self.user_edit.is_some() {
+            self.cancel_user_edit(window, cx);
+        }
         let text = self.input.read(cx).value().to_string();
         match bash::parse_composer(&text) {
             ComposerLine::Empty if !self.pending_images.is_empty() => self.send_with_images(String::new(), window, cx),
@@ -774,6 +815,121 @@ impl ChatPane {
             }
             Err(err) => self.push_notice(format!("Rewind failed: {err}"), cx),
         }
+    }
+
+    fn remeasure_transcript(&mut self, cx: &mut Context<Self>) {
+        self.transcript_view.update(cx, |t, cx| t.remeasure(cx));
+    }
+
+    /// Copy the exact stored text of a sent user message and flash confirmation.
+    pub(crate) fn copy_user_message(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(text) = crate::user_message::copy_text(&self.transcript.items, ix) else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_user = Some(ix);
+        self.copy_flash_gen = self.copy_flash_gen.wrapping_add(1);
+        let flash_gen = self.copy_flash_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1600)).await;
+            this.update(cx, |this, cx| {
+                if this.copy_flash_gen == flash_gen {
+                    this.copied_user = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open the inline editor on a sent user message, prefilled with the exact text.
+    pub(crate) fn begin_user_edit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = crate::user_message::UserEdit::begin(&self.transcript.items, ix) else { return };
+        let draft = edit.original.clone();
+        let end = draft.len();
+        self.pending_edit = None;
+        self.user_edit = Some(edit);
+        self.edit_input.update(cx, |s, cx| {
+            s.set_value(draft, window, cx);
+            s.set_selected_range(end..end, cx);
+            s.focus(window, cx);
+        });
+        self.remeasure_transcript(cx);
+        cx.notify();
+    }
+
+    /// Leave edit mode. The original user message stays untouched.
+    pub(crate) fn cancel_user_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.user_edit.is_none() && self.pending_edit.is_none() {
+            return;
+        }
+        if let Some(edit) = self.user_edit.take() {
+            let _original = edit.cancel();
+        }
+        self.pending_edit = None;
+        self.edit_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_input(window, cx);
+        self.remeasure_transcript(cx);
+        cx.notify();
+    }
+
+    /// Submit the inline editor. Empty drafts stay in edit mode.
+    pub(crate) fn submit_user_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.user_edit.clone() else { return };
+        edit.set_draft(self.edit_input.read(cx).value().to_string());
+        if crate::user_message::prepare_submit(&self.transcript.items, &edit).is_none() {
+            self.user_edit = Some(edit);
+            cx.notify();
+            return;
+        }
+        if self.is_busy() {
+            self.pending_edit = Some(edit);
+            self.interrupt(cx);
+            cx.notify();
+            return;
+        }
+        self.apply_user_edit(edit, window, cx);
+    }
+
+    fn apply_user_edit(&mut self, edit: crate::user_message::UserEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prepared) = crate::user_message::prepare_submit(&self.transcript.items, &edit) else {
+            self.user_edit = Some(edit);
+            cx.notify();
+            return;
+        };
+        let restore_err = if self.has_checkpoint(prepared.ix) {
+            match (self.session_cwd(), self.checkpoints.get(&prepared.ix).cloned()) {
+                (Some(cwd), Some(ckpt)) => match crate::checkpoint::restore(&cwd, &ckpt) {
+                    Ok(()) => {
+                        cx.emit(PaneEvent::GitDirty);
+                        None
+                    }
+                    Err(err) => Some(err),
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        crate::user_message::drop_checkpoints_from(&mut self.checkpoints, prepared.ix);
+        self.transcript.truncate_from(prepared.ix);
+        self.expanded.retain(|i| *i < prepared.ix);
+        self.expanded_groups.retain(|i| *i < prepared.ix);
+        self.tool_output_show_all.retain(|i| *i < prepared.ix);
+        self.user_edit = None;
+        self.pending_edit = None;
+        self.copied_user = None;
+        self.edit_input.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(err) = restore_err {
+            self.transcript.items.push(Item::SystemNotice(format!(
+                "Could not restore the working tree before editing: {err}"
+            )));
+        }
+        self.send_command(prepared.command);
+        self.record_user_turn(prepared.prompt, cx);
+        cx.emit(PaneEvent::TurnBegan);
+        self.focus_input(window, cx);
+        cx.notify();
     }
 
     /// Put `text` in the visible composer. The user still has to press Send.
@@ -1061,19 +1217,19 @@ impl ChatPane {
         cx.notify();
     }
 
-    /// Drive the isolated WorkingIndicator; ChatPane itself is not ticked.
+    /// Drive the isolated live-activity row; ChatPane itself is not ticked.
     fn sync_timer(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.status == Status::Working {
-            if self.turn_started.is_none() {
-                self.turn_started = Some(Instant::now());
-            }
-        } else if self.transcript.status != Status::WaitingApproval {
-            self.turn_started = None;
+        if self.transcript.status != Status::Working && self.transcript.status != Status::WaitingApproval {
             self._ticker = None;
         }
         let status = self.transcript.status;
-        let empty = self.transcript.items.is_empty();
-        self.working.update(cx, |w, cx| w.sync(status, empty, cx));
+        let label = crate::activity::live_activity_label_for(&self.transcript);
+        let avatar_key = self
+            .project
+            .as_ref()
+            .map(|p| crate::avatar::project_avatar_key(&p.path.to_string_lossy(), &p.name))
+            .unwrap_or_else(|| "agentdeck".into());
+        self.working.update(cx, |w, cx| w.sync(status, label, avatar_key, cx));
     }
 
     pub(crate) fn approve(&mut self, request_id: String, decision: ApprovalDecision, cx: &mut Context<Self>) {
@@ -1101,6 +1257,9 @@ impl ChatPane {
         self.last_activity_ms = None;
         self.completions = None;
         self.pending_images.clear();
+        self.user_edit = None;
+        self.pending_edit = None;
+        self.copied_user = None;
         self.transcript = Transcript::default();
         self.conv_gen = self.conv_gen.wrapping_add(1);
         let conv_gen = self.conv_gen;
@@ -1915,23 +2074,16 @@ impl ChatPane {
                 .child(icon("chevron-down").size_3())
         });
         let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
-            let pct = c.percent();
-            let color = if pct >= 90 {
-                theme::red()
-            } else if pct >= 75 {
-                theme::amber()
-            } else {
-                theme::text_muted()
-            };
-            let tip = format!("{} / {} tokens ({pct}%)", c.used_tokens, c.window());
+            let label = c.token_label();
+            let tip = format!("{} tokens", c.used_tokens);
             div()
                 .id(("context-pill", self.index))
                 .flex_none()
                 .px_1p5()
                 .text_size(px(theme::TEXT_SMALL))
-                .text_color(color)
+                .text_color(theme::text_muted())
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                .child(format!("{pct}%"))
+                .child(label)
         });
         let image_chips = (!self.pending_images.is_empty()).then(|| {
             div().w_full().h_flex().flex_wrap().gap_1().children(self.pending_images.iter().enumerate().map(|(i, img)| {
@@ -2222,6 +2374,11 @@ fn short_model(model: &str) -> String {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_edit.is_some() && !self.is_busy() {
+            if let Some(edit) = self.pending_edit.take() {
+                self.apply_user_edit(edit, window, cx);
+            }
+        }
         let has_session = self.kind.is_some();
         div()
             .id(("pane", self.index))
@@ -2287,6 +2444,11 @@ impl Render for ChatPane {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.user_edit.is_some() || this.pending_edit.is_some() {
+                    this.cancel_user_edit(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(next) = overlay_after_escape(this.overlay) {
                     this.overlay = next;
                     cx.notify();

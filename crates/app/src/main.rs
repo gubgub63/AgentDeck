@@ -1,5 +1,6 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
 
+mod activity;
 mod attention;
 mod auth;
 mod avatar;
@@ -31,6 +32,7 @@ mod sidebar;
 mod slash;
 mod theme;
 mod transcript;
+mod user_message;
 mod working;
 mod pstack;
 mod tiles;

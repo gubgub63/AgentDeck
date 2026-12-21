@@ -186,6 +186,27 @@ impl ContextUsage {
         let pct = (self.used_tokens as f64 / self.window() as f64 * 100.0).round();
         pct.clamp(0.0, 100.0) as u8
     }
+
+    /// Compact token count for the composer pill (`850 tok`, `12.4k`, `145k`, `1.05M`).
+    pub fn token_label(&self) -> String {
+        format_token_count(self.used_tokens)
+    }
+}
+
+/// Format a context token count without a percent or window size.
+pub fn format_token_count(tokens: u64) -> String {
+    if tokens < 1000 {
+        return format!("{tokens} tok");
+    }
+    if tokens < 1_000_000 {
+        return format!("{}k", trim_scaled(tokens as f64 / 1000.0, 1));
+    }
+    format!("{}M", trim_scaled(tokens as f64 / 1_000_000.0, 2))
+}
+
+fn trim_scaled(value: f64, decimals: usize) -> String {
+    let raw = format!("{value:.decimals$}");
+    raw.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// An image attached to a user message (dropped into the composer).
@@ -310,5 +331,21 @@ mod tests {
     fn events_serialize_with_type_tag() {
         let e = AgentEvent::TextDelta { text: "hi".into() };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"type":"textDelta","text":"hi"}"#);
+    }
+
+    #[test]
+    fn format_token_count_compacts_without_percent() {
+        assert_eq!(format_token_count(0), "0 tok");
+        assert_eq!(format_token_count(850), "850 tok");
+        assert_eq!(format_token_count(999), "999 tok");
+        assert_eq!(format_token_count(1_000), "1k");
+        assert_eq!(format_token_count(12_400), "12.4k");
+        assert_eq!(format_token_count(145_000), "145k");
+        assert_eq!(format_token_count(1_050_000), "1.05M");
+        assert_eq!(format_token_count(1_000_000), "1M");
+        assert_eq!(
+            ContextUsage { used_tokens: 12_400, context_window: 200_000 }.token_label(),
+            "12.4k"
+        );
     }
 }
