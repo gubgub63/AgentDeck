@@ -108,7 +108,7 @@ pub fn resolve_session_model(
 }
 
 /// Master call model: saved Master picker when valid, else the saved Claude
-/// default when that id is a Master model, else Haiku. Always a known id.
+/// default when that id is a Master model, else Sonnet. Always a known id.
 pub fn resolve_master_model(master_model: &str, default_claude: &str) -> crate::master::MasterModel {
     if crate::master::MODELS.iter().any(|m| m.id == master_model) {
         return crate::master::model(master_model);
@@ -125,6 +125,30 @@ fn default_master_speed() -> f32 {
 
 fn default_master_cap() -> u64 {
     crate::master::DEFAULT_CAP
+}
+
+/// Whether talking over the Master cuts it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interrupt {
+    /// Only when echo cancellation is running.
+    #[default]
+    Auto,
+    /// The user wears headphones: no echo to fear.
+    Headphones,
+    Off,
+}
+
+impl Interrupt {
+    pub const ALL: [Interrupt; 3] = [Interrupt::Auto, Interrupt::Headphones, Interrupt::Off];
+
+    pub fn barge_allowed(self, voice_processing_active: bool) -> bool {
+        match self {
+            Interrupt::Auto => voice_processing_active,
+            Interrupt::Headphones => true,
+            Interrupt::Off => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,6 +177,12 @@ pub struct Settings {
     /// Speak when a session the Master follows finishes or asks for approval.
     #[serde(default = "default_notifications")]
     pub master_announce: bool,
+    /// Play a short chime when a Master call starts and ends.
+    #[serde(default = "default_notifications")]
+    pub master_call_sounds: bool,
+    /// Barge-in during a Master call.
+    #[serde(default, deserialize_with = "lenient_interrupt")]
+    pub master_interrupt: Interrupt,
     /// Daily cap of the Master's own tokens (0 = none).
     #[serde(default = "default_master_cap")]
     pub master_daily_cap: u64,
@@ -179,6 +209,8 @@ impl Default for Settings {
             master_voice: None,
             master_speed: 1.0,
             master_announce: true,
+            master_call_sounds: true,
+            master_interrupt: Interrupt::Auto,
             master_daily_cap: crate::master::DEFAULT_CAP,
             master_usage: (String::new(), 0),
             default_claude_model: default_claude_model(),
@@ -189,6 +221,11 @@ impl Default for Settings {
 
 /// Unknown or malformed values fall back to the default instead of failing the whole file.
 fn lenient_bubble<'de, D: Deserializer<'de>>(d: D) -> Result<UserBubbleColor, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn lenient_interrupt<'de, D: Deserializer<'de>>(d: D) -> Result<Interrupt, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
@@ -516,16 +553,45 @@ mod tests {
         let path = temp_settings();
         std::fs::write(&path, br#"{"chat_alpha":0.4}"#).unwrap();
         let loaded = load_from(&path);
-        assert_eq!(loaded.master_model, "haiku");
+        assert_eq!(loaded.master_model, "sonnet");
         assert_eq!(loaded.master_speed, 1.0);
         assert!(loaded.master_announce);
+        assert!(loaded.master_call_sounds);
         assert_eq!(loaded.master_daily_cap, 50_000);
         assert_eq!(loaded.master_voice, None);
         std::fs::write(&path, br#"{"master_model":"gpt","master_speed":9.0,"master_voice":"Thomas"}"#).unwrap();
         let loaded = load_from(&path);
-        assert_eq!(loaded.master_model, "haiku");
+        assert_eq!(loaded.master_model, "sonnet");
         assert_eq!(loaded.master_speed, 1.0);
         assert_eq!(loaded.master_voice.as_deref(), Some("Thomas"));
+        std::fs::write(&path, br#"{"master_model":"haiku"}"#).unwrap();
+        assert_eq!(load_from(&path).master_model, "sonnet");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn call_sounds_setting_roundtrips_and_defaults_on() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"master_model":"opus"}"#).unwrap();
+        assert!(load_from(&path).master_call_sounds);
+        save_to(&path, &Settings { master_call_sounds: false, ..Settings::default() }).unwrap();
+        assert!(!load_from(&path).master_call_sounds);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn interrupt_setting_is_lenient_and_gates_barge_in() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"master_model":"opus"}"#).unwrap();
+        assert_eq!(load_from(&path).master_interrupt, Interrupt::Auto);
+        std::fs::write(&path, br#"{"master_model":"opus","master_interrupt":"loud"}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!((loaded.master_model.as_str(), loaded.master_interrupt), ("opus", Interrupt::Auto));
+        save_to(&path, &Settings { master_interrupt: Interrupt::Headphones, ..Settings::default() }).unwrap();
+        assert_eq!(load_from(&path).master_interrupt, Interrupt::Headphones);
+        assert!(Interrupt::Headphones.barge_allowed(false));
+        assert!(Interrupt::Auto.barge_allowed(true) && !Interrupt::Auto.barge_allowed(false));
+        assert!(!Interrupt::Off.barge_allowed(true));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

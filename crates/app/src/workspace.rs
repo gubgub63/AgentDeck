@@ -161,6 +161,8 @@ pub struct Workspace {
     pub master_open: bool,
     pub master: MasterState,
     pub master_input: Entity<TextareaState>,
+    /// Level bars and timer of the call bar.
+    pub master_meter: Entity<crate::master_call::CallMeter>,
 }
 
 impl Workspace {
@@ -362,6 +364,7 @@ impl Workspace {
             master_open: false,
             master: MasterState::default(),
             master_input,
+            master_meter: cx.new(|_| crate::master_call::CallMeter::new()),
         };
         ws.apply_focus(cx);
         ws.load_projects(cx);

@@ -2,10 +2,14 @@
 
 mod activity;
 mod attention;
+mod audio_dsp;
 mod auth;
 mod avatar;
 mod bash;
+mod call;
+mod call_audio;
 mod changes;
+mod chime;
 mod chat_pane;
 mod checkpoint;
 mod completion;
@@ -16,8 +20,10 @@ mod diff_notes;
 mod env;
 mod git;
 mod history;
+mod listen;
 mod logos;
 mod master;
+mod master_call;
 mod master_panel;
 mod messages;
 mod mission;
@@ -37,9 +43,11 @@ mod working;
 mod pstack;
 mod tiles;
 mod ui;
+mod turn;
 mod usage;
 mod usage_sync;
 mod verify;
+mod tts;
 mod voice;
 mod workspace;
 

@@ -1,0 +1,52 @@
+//! One `AVAudioEngine` for the Master voice call: microphone frames in, files played out,
+//! Apple voice processing (echo cancellation) in between. macOS only; elsewhere every call
+//! reports "unsupported".
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::{authorize_mic, Engine};
+
+#[cfg(not(target_os = "macos"))]
+mod stub;
+#[cfg(not(target_os = "macos"))]
+pub use stub::{authorize_mic, Engine};
+
+/// Events the engine reports from its audio threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineEvent {
+    /// The file started with this id played to its end (not reported after a stop).
+    PlaybackDone { id: u64 },
+}
+
+/// Event codes of the C ABI.
+pub(crate) const EVENT_PLAYBACK_DONE: i32 = 1;
+
+pub(crate) fn decode_event(kind: i32, id: u64) -> Option<EngineEvent> {
+    match kind {
+        EVENT_PLAYBACK_DONE => Some(EngineEvent::PlaybackDone { id }),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) const UNSUPPORTED: &str = "unsupported";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_known_events_only() {
+        assert_eq!(decode_event(1, 7), Some(EngineEvent::PlaybackDone { id: 7 }));
+        assert_eq!(decode_event(0, 7), None);
+        assert_eq!(decode_event(99, 7), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn stub_reports_unsupported() {
+        assert_eq!(authorize_mic(), Err(UNSUPPORTED.to_string()));
+        assert!(Engine::start(false, |_, _| {}, |_| {}).is_err());
+    }
+}

@@ -13,6 +13,7 @@ agentdeck-core.workspace = true
 agentdeck-claude.workspace = true
 agentdeck-codex.workspace = true
 agentdeck-store.workspace = true
+agentdeck-voice-io.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 serde.workspace = true

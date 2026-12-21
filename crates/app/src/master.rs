@@ -2,8 +2,11 @@
 //! (0 token) and only calls a model for open requests, with a fresh, compact
 //! context each time so it never costs more than writing the brief yourself.
 
-use std::path::Path;
-use std::process::Command;
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::os::unix::process::CommandExt as _;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use agentdeck_claude::ClaudeBackend;
 use agentdeck_core::AgentKind;
@@ -22,17 +25,21 @@ pub struct MasterModel {
     pub note: &'static str,
 }
 
-pub const MODELS: [MasterModel; 4] = [
-    MasterModel { id: "haiku", label: "Haiku", note: "Rapide, le moins cher" },
-    MasterModel { id: "sonnet", label: "Sonnet", note: "Équilibré" },
+pub const MODELS: [MasterModel; 3] = [
+    MasterModel { id: "sonnet", label: "Sonnet", note: "Équilibré, par défaut" },
     MasterModel { id: "opus", label: "Opus", note: "Consignes plus fines" },
     MasterModel { id: "fable", label: "Fable", note: "Le plus capable" },
 ];
 
-pub const DEFAULT_MODEL: &str = "haiku";
+pub const DEFAULT_MODEL: &str = "sonnet";
 
 pub fn model(id: &str) -> MasterModel {
-    MODELS.iter().copied().find(|m| m.id == id).unwrap_or(MODELS[0])
+    MODELS
+        .iter()
+        .copied()
+        .find(|m| m.id == id)
+        .or_else(|| MODELS.iter().copied().find(|m| m.id == DEFAULT_MODEL))
+        .unwrap_or(MODELS[0])
 }
 
 /// Daily caps offered for the Master's own tokens (0 = no cap).
@@ -294,17 +301,25 @@ pub fn status_briefing(agents: &[AgentLine]) -> String {
     lines.join(" ")
 }
 
-/// Spoken when a session the Master follows finishes its turn.
-pub fn finished_briefing(a: &AgentLine, files: u32, adds: u32, dels: u32) -> String {
+/// Spoken when a session the Master follows finishes its turn. `result` is the agent's
+/// own `RESULT:` line when it wrote one.
+pub fn finished_briefing(a: &AgentLine, files: u32, adds: u32, dels: u32, result: Option<&str>) -> String {
     let who = capitalize(&spoken_name(a));
     if a.state == AttentionState::Error {
         return format!("{who} s'est arrêté sur une erreur.");
+    }
+    let plural = if files > 1 { "s" } else { "" };
+    if let Some(r) = result.map(str::trim).filter(|r| !r.is_empty()) {
+        return if files > 0 {
+            format!("{who} a terminé : {}, {files} fichier{plural} modifié{plural}.", r.trim_end_matches('.'))
+        } else {
+            format!("{who} a terminé : {r}")
+        };
     }
     if files == 0 {
         let gist = crate::session::one_line(&a.snippet, 110);
         return if gist.is_empty() { format!("{who} a terminé.") } else { format!("{who} a terminé : {gist}") };
     }
-    let plural = if files > 1 { "s" } else { "" };
     format!("{who} a terminé : {files} fichier{plural} modifié{plural}, plus {adds}, moins {dels}.")
 }
 
@@ -325,56 +340,212 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-// ---- the model call -------------------------------------------------------------------
+// ---- projects ------------------------------------------------------------------------
 
-pub const SYSTEM_PROMPT: &str = "Tu es le Master d'AgentDeck. Tu pilotes des agents de code (Claude Code, Codex) pour l'utilisateur ; tu ne codes jamais toi-même et tu n'as aucun outil.
-Réponds UNIQUEMENT par un objet JSON sur une ligne, sans texte autour :
-{\"say\":\"...\",\"action\":null}
-ou {\"say\":\"...\",\"action\":{\"type\":\"launch\",\"agent\":\"claude\",\"isolated\":true,\"title\":\"...\",\"prompt\":\"...\"}}
-ou {\"say\":\"...\",\"action\":{\"type\":\"send\",\"pane\":2,\"prompt\":\"...\"}}
-\"say\" : une ou deux phrases parlées en français, naturelles, sans markdown ni liste. Si tu proposes un lancement, termine par une question de validation courte.
-launch : nouvelle fonctionnalité ou chantier → isolated true (worktree séparée). \"agent\" vaut claude sauf demande explicite de codex. \"title\" : 2 à 5 mots. \"prompt\" : consigne autonome pour l'agent, en français : objectif, contexte connu, étapes attendues, critère de fin (le projet compile et les tests passent), contraintes (ne rien casser, rester dans le style du code). N'invente pas de noms de fichiers.
-send : la demande concerne une session listée → \"pane\" est son numéro.
-Si la demande est trop floue pour agir, pose UNE question précise et laisse action à null.
-Ne répète jamais la liste des sessions.";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectPick {
+    /// Several projects fit: indexes into the project list.
+    Ambiguous(Vec<usize>),
+    /// Nothing fits and there is no sensible default.
+    Unknown,
+}
 
-/// The user turn: project, one line per session, optional last exchange, the request.
-pub fn user_message(project: Option<(&str, &Path)>, agents: &[AgentLine], last: Option<(&str, &str)>, request: &str) -> String {
-    let mut out = String::new();
-    match project {
-        Some((name, path)) => out.push_str(&format!("Projet sélectionné : {name} ({})\n", path.display())),
-        None => out.push_str("Aucun projet sélectionné.\n"),
+fn one_or_ambiguous(hits: Vec<usize>) -> Option<Result<usize, ProjectPick>> {
+    match hits.len() {
+        0 => None,
+        1 => Some(Ok(hits[0])),
+        _ => Some(Err(ProjectPick::Ambiguous(hits))),
     }
-    if agents.is_empty() {
-        out.push_str("Sessions : aucune.\n");
-    } else {
-        out.push_str("Sessions :\n");
-        for a in agents {
-            out.push_str(&format!(
-                "{}. [{} · {}{}] {} — {}\n",
-                a.pane + 1,
-                agent_fr(a.kind),
-                state_fr(a.state),
-                if a.isolated { " · worktree" } else { "" },
-                crate::session::one_line(&a.title, 60),
-                crate::session::one_line(&a.snippet, 80),
-            ));
+}
+
+/// Project a launch targets: the model's `raw` pick ("P2", a name, part of a name), else
+/// the selected project, else the only one. A pick that matches nothing is `Unknown`
+/// (never silently redirected to another project) unless only one project exists.
+pub fn resolve_project(raw: Option<&str>, projects: &[ProjectLine], selected: Option<usize>) -> Result<usize, ProjectPick> {
+    let fallback = || {
+        selected
+            .filter(|i| *i < projects.len())
+            .or((projects.len() == 1).then_some(0))
+            .ok_or(ProjectPick::Unknown)
+    };
+    let norm = raw.map(normalize).unwrap_or_default();
+    if norm.is_empty() {
+        return fallback();
+    }
+    let by = |f: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        projects.iter().enumerate().filter(|(_, p)| f(&normalize(&p.name))).map(|(i, _)| i).collect()
+    };
+    // 1. Key ("P2") or bare number ("2").
+    let key = norm.strip_prefix('p').unwrap_or(&norm);
+    if !key.is_empty() && key.chars().all(|c| c.is_ascii_digit()) {
+        let wanted = format!("p{key}");
+        if let Some(i) = projects.iter().position(|p| normalize(&p.key) == wanted) {
+            return Ok(i);
         }
     }
-    if let Some((user, master)) = last {
+    // 2. Exact name, 3. prefix, then containment either way.
+    if let Some(r) = one_or_ambiguous(by(&|n| n == norm)) {
+        return r;
+    }
+    // Spaces are dropped too: speech writes "my agent app" for "MyAgentApp".
+    let tight = norm.replace(' ', "");
+    let squash = |n: &str| n.replace(' ', "");
+    if let Some(r) = one_or_ambiguous(by(&|n| n.starts_with(&norm) || squash(n).starts_with(&tight))) {
+        return r;
+    }
+    if let Some(r) = one_or_ambiguous(by(&|n| {
+        n.contains(&norm) || squash(n).contains(&tight) || (n.len() >= 3 && norm.contains(n))
+    })) {
+        return r;
+    }
+    // 4. Shared words.
+    let words: Vec<&str> = norm.split(' ').filter(|w| w.len() >= 3).collect();
+    let scores: Vec<usize> = projects
+        .iter()
+        .map(|p| {
+            let name = normalize(&p.name);
+            words.iter().filter(|w| name.split(' ').any(|nw| nw == **w)).count()
+        })
+        .collect();
+    if let Some(&best) = scores.iter().max().filter(|b| **b > 0) {
+        let hits: Vec<usize> = scores.iter().enumerate().filter(|(_, s)| **s == best).map(|(i, _)| i).collect();
+        return one_or_ambiguous(hits).unwrap_or(Err(ProjectPick::Unknown));
+    }
+    if projects.len() == 1 { Ok(0) } else { Err(ProjectPick::Unknown) }
+}
+
+// ---- the model call -------------------------------------------------------------------
+
+pub const SYSTEM_PROMPT: &str = "You are the Master of AgentDeck, a voice-first conductor for coding agents (Claude Code, Codex).
+You never write code and have no tools. You decide, brief, and report.
+Input is a voice transcript and may contain recognition errors; infer intent.
+If LAST shows you were interrupted, do not repeat yourself; answer the new request.
+
+OUTPUT: exactly one JSON object on one line, nothing else:
+{\"say\":\"...\",\"action\":null}
+{\"say\":\"...\",\"action\":{\"type\":\"launch\",\"project\":\"P1\",\"agent\":\"claude\",\"isolated\":true,\"title\":\"...\",\"prompt\":\"...\"}}
+{\"say\":\"...\",\"action\":{\"type\":\"send\",\"pane\":2,\"prompt\":\"...\"}}
+
+\"say\": spoken French, 1-2 short sentences, no markdown, no lists, no IDs read aloud.
+If you propose a launch, end \"say\" with a short yes/no question.
+
+LAUNCH RULES
+- \"project\" must be a key from PROJECTS (P1, P2...). If the project is ambiguous, ask which one; action null.
+- isolated=true for any new feature or multi-file change; false only for a quick read-only question.
+- agent=claude unless the user names codex.
+- title: 2-5 words, French.
+- prompt (English, self-contained, at most 120 words): Goal. Known context (only what the user said). Steps expected. Done when: it builds and tests pass. Constraints: minimal diff, match code style, do not touch unrelated files. Never invent file names. Do not add a RESULT line: the app does.
+
+SEND RULES
+- Use \"send\" when the request targets a listed session; pane = its number in SESSIONS.
+
+STYLE
+- Prefer action over discussion. One clarifying question max, only when acting would likely be wrong.
+- Never repeat the session list. Never explain your reasoning.";
+
+/// A project the Master can launch agents in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectLine {
+    /// "P1", "P2"... as the model refers to it.
+    pub key: String,
+    pub name: String,
+    pub branch: Option<String>,
+}
+
+fn state_en(state: AttentionState) -> &'static str {
+    match state {
+        AttentionState::Idle => "idle",
+        AttentionState::Working => "working",
+        AttentionState::NeedsApproval => "needs approval",
+        AttentionState::Error => "error",
+        AttentionState::DoneUnread => "done",
+    }
+}
+
+/// The user turn. Stable parts first (PROJECTS, SESSIONS) so the cacheable prefix only
+/// changes when the workspace does; SELECTED, LAST and REQUEST come last.
+/// `last` is `(user request, your reply, you were interrupted)`.
+pub fn user_message(
+    projects: &[ProjectLine],
+    selected: Option<usize>,
+    agents: &[AgentLine],
+    last: Option<(&str, &str, bool)>,
+    request: &str,
+) -> String {
+    let mut out = String::from("PROJECTS:\n");
+    if projects.is_empty() {
+        out.push_str("none\n");
+    }
+    for p in projects {
+        match &p.branch {
+            Some(b) => out.push_str(&format!("{} · {} · {b}\n", p.key, p.name)),
+            None => out.push_str(&format!("{} · {}\n", p.key, p.name)),
+        }
+    }
+    out.push_str("SESSIONS:\n");
+    if agents.is_empty() {
+        out.push_str("none\n");
+    }
+    for a in agents {
+        let mut tags = vec![agent_fr(a.kind), state_en(a.state)];
+        if a.isolated {
+            tags.push("worktree");
+        }
+        if let Some(p) = projects.iter().find(|p| p.name == a.project) {
+            tags.push(&p.key);
+        }
         out.push_str(&format!(
-            "Échange précédent — utilisateur : {} / toi : {}\n",
-            crate::session::one_line(user, 160),
-            crate::session::one_line(master, 160)
+            "{}. [{}] {} — {}\n",
+            a.pane + 1,
+            tags.join(" · "),
+            crate::session::one_line(&a.title, 60),
+            crate::session::one_line(&a.snippet, 80),
         ));
     }
-    out.push_str(&format!("Demande : {}", request.trim()));
+    match selected.and_then(|i| projects.get(i)) {
+        Some(p) => out.push_str(&format!("SELECTED: {}\n", p.key)),
+        None => out.push_str("SELECTED: none\n"),
+    }
+    if let Some((user, master, interrupted)) = last {
+        let user = crate::session::one_line(user, 160);
+        let master = crate::session::one_line(master, 160);
+        if interrupted {
+            out.push_str(&format!("LAST: user: {user} / you (interrupted after): \"{master}\"\n"));
+        } else {
+            out.push_str(&format!("LAST: user: {user} / you: {master}\n"));
+        }
+    }
+    out.push_str(&format!("REQUEST: {}", request.trim()));
     out
+}
+
+const RESULT_FOOTER: &str = "End your final message with one line: RESULT: <what changed, ≤2 sentences, in French>.";
+
+/// The brief sent to an agent, ending with the RESULT instruction (added once).
+pub fn with_result_footer(prompt: &str) -> String {
+    if prompt.contains("RESULT:") {
+        return prompt.to_string();
+    }
+    format!("{}\n\n{RESULT_FOOTER}", prompt.trim_end())
+}
+
+/// The last `RESULT:` line of an agent's final message, markdown stripped.
+pub fn result_line(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let clean: String = line.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+        let clean = clean.trim();
+        let head = clean.get(..7)?;
+        if !head.eq_ignore_ascii_case("result:") {
+            return None;
+        }
+        let rest = clean[7..].trim();
+        (!rest.is_empty()).then(|| crate::session::one_line(rest, 220))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MasterAction {
-    Launch { kind: AgentKind, isolated: bool, title: String, prompt: String },
+    Launch { kind: AgentKind, project: Option<String>, isolated: bool, title: String, prompt: String },
     Send { pane: usize, prompt: String },
 }
 
@@ -398,6 +569,8 @@ struct RawAction {
     kind: String,
     #[serde(default)]
     agent: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
     #[serde(default)]
     isolated: Option<bool>,
     #[serde(default)]
@@ -423,6 +596,7 @@ pub fn parse_reply(raw: &str) -> MasterReply {
         match a.kind.as_str() {
             "launch" if !prompt.is_empty() => Some(MasterAction::Launch {
                 kind: if a.agent.as_deref() == Some("codex") { AgentKind::Codex } else { AgentKind::Claude },
+                project: a.project.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
                 isolated: a.isolated.unwrap_or(true),
                 title: a.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| {
                     crate::session::one_line(&prompt, 40)
@@ -473,7 +647,7 @@ struct RawResult {
     usage: Option<RawUsage>,
 }
 
-/// Parse `claude -p --output-format json`. Every token is counted, cached ones included.
+/// Parse the `result` object of `claude -p`. Every token is counted, cached ones included.
 pub fn parse_cli_output(stdout: &str) -> Result<CallOutcome, String> {
     let r: RawResult = serde_json::from_str(stdout.trim()).map_err(|_| {
         let first = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("réponse vide");
@@ -489,32 +663,227 @@ pub fn parse_cli_output(stdout: &str) -> Result<CallOutcome, String> {
 
 /// Arguments of the Master call: no tools, no MCP, no settings, no saved session,
 /// so the context is only the system prompt and the user turn (~1k tokens).
+/// Streamed, so the voice can start before the reply is complete.
 pub fn cli_args(model: &str, user: &str) -> Vec<String> {
     [
         "-p", user, "--model", model, "--system-prompt", SYSTEM_PROMPT, "--tools", "", "--strict-mcp-config",
-        "--setting-sources", "", "--no-session-persistence", "--output-format", "json",
+        "--setting-sources", "", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect()
 }
 
+/// `pid` once the call was killed.
+const KILLED: i32 = -1;
+
+/// Lets the UI kill a Master call in flight, with everything it spawned.
+#[derive(Debug, Clone, Default)]
+pub struct CallHandle(Arc<AtomicI32>);
+
+impl CallHandle {
+    pub fn is_killed(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == KILLED
+    }
+
+    pub fn kill(&self) {
+        let pid = self.0.swap(KILLED, Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: the child was spawned as leader of its own group; signals only.
+            unsafe { libc::kill(-pid, libc::SIGTERM) };
+        }
+    }
+
+    /// Record the running child; false when the call was killed meanwhile.
+    fn running(&self, pid: i32) -> bool {
+        self.0.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// The child is reaped: its pid must not be signalled any more.
+    fn finished(&self, pid: i32) {
+        let _ = self.0.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+const CANCELLED: &str = "Appel au modèle annulé.";
+
+/// Reads the `"say"` string out of the reply while it streams, sentence by sentence.
+#[derive(Debug, Default)]
+pub struct SayStream {
+    buf: String,
+    /// Bytes of the decoded `say` already returned.
+    emitted: usize,
+    done: bool,
+}
+
+impl SayStream {
+    /// Add a text delta; returns the sentences it completed.
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.done {
+            return out;
+        }
+        self.buf.push_str(delta);
+        let Some((say, closed)) = decode_say(&self.buf) else { return out };
+        let mut start = self.emitted;
+        let mut chars = say[start..].char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if matches!(c, '.' | '?' | '!' | '…') && chars.peek().is_some_and(|(_, n)| n.is_whitespace()) {
+                let end = self.emitted + i + c.len_utf8();
+                out.push(say[start..end].trim().to_string());
+                start = end;
+            }
+        }
+        if closed {
+            out.push(say[start..].trim().to_string());
+            start = say.len();
+            self.done = true;
+        }
+        self.emitted = start;
+        out.retain(|s| !s.is_empty());
+        out
+    }
+}
+
+/// The `"say"` value as far as `buf` goes, and whether its closing quote arrived.
+/// A split escape is left for the next delta.
+fn decode_say(buf: &str) -> Option<(String, bool)> {
+    let body = buf.match_indices("\"say\"").find_map(|(i, key)| {
+        buf[i + key.len()..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')
+    })?;
+    let mut out = String::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some((out, true)),
+            '\\' => {
+                let Some(escaped) = chars.next() else { break };
+                match escaped {
+                    'n' | 't' | 'r' => out.push(' '),
+                    'b' | 'f' => {}
+                    'u' => {
+                        let Some(c) = unicode_escape(&mut chars) else { break };
+                        out.push(c);
+                    }
+                    other => out.push(other),
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    Some((out, false))
+}
+
+/// The character of `\uXXXX` (surrogate pairs included); `None` while incomplete.
+fn unicode_escape(chars: &mut std::str::Chars) -> Option<char> {
+    fn hex(chars: &mut std::str::Chars) -> Option<u32> {
+        let digits: String = chars.take(4).collect();
+        (digits.len() == 4).then(|| u32::from_str_radix(&digits, 16).unwrap_or(0xFFFD))
+    }
+    let mut code = hex(chars)?;
+    if (0xD800..0xDC00).contains(&code) {
+        if chars.next()? != '\\' || chars.next()? != 'u' {
+            return Some('\u{FFFD}');
+        }
+        let low = hex(chars)?;
+        code = 0x10000 + ((code - 0xD800) << 10) + (low.wrapping_sub(0xDC00) & 0x3FF);
+    }
+    Some(char::from_u32(code).unwrap_or('\u{FFFD}'))
+}
+
+/// What is left of `say` to read aloud after `spoken` was said. Words are compared
+/// normalized; when `say` does not start with `spoken`, all of it is left.
+pub fn unspoken(say: &str, spoken: &str) -> String {
+    let heard = normalize(spoken);
+    let mut heard = heard.split(' ').filter(|w| !w.is_empty()).peekable();
+    let mut words = say.split_whitespace().peekable();
+    while heard.peek().is_some() {
+        let Some(word) = words.next() else { return say.trim().to_string() };
+        for part in normalize(word).split(' ').filter(|w| !w.is_empty()) {
+            if heard.next() != Some(part) {
+                return say.trim().to_string();
+            }
+        }
+    }
+    // Lone punctuation ("?") left at the seam was said with the sentence before it.
+    if !spoken.trim().is_empty() {
+        while words.peek().is_some_and(|w| normalize(w).is_empty()) {
+            words.next();
+        }
+    }
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// One line of `--output-format stream-json`: text deltas feed `say`, the result line is returned.
+fn stream_line(line: &str, say: &mut SayStream, on_sentence: &mut impl FnMut(String)) -> Option<Result<CallOutcome, String>> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    match v["type"].as_str()? {
+        "stream_event" => {
+            let delta = &v["event"]["delta"];
+            if delta["type"] == "text_delta"
+                && let Some(text) = delta["text"].as_str()
+            {
+                say.push(text).into_iter().for_each(on_sentence);
+            }
+            None
+        }
+        "result" => Some(parse_cli_output(line)),
+        _ => None,
+    }
+}
+
+/// Run the Master call, handing over each sentence of `say` as soon as it is complete.
 /// Blocking: run on a background executor.
-pub fn call(model: &str, user: &str) -> Result<CallOutcome, String> {
+pub fn call_streaming(
+    model: &str,
+    user: &str,
+    handle: &CallHandle,
+    mut on_sentence: impl FnMut(String),
+) -> Result<CallOutcome, String> {
+    if handle.is_killed() {
+        return Err(CANCELLED.into());
+    }
     let dir = std::env::temp_dir().join("agentdeck-master");
     let _ = std::fs::create_dir_all(&dir);
-    let out = Command::new(ClaudeBackend::default().bin())
+    let mut child = Command::new(ClaudeBackend::default().bin())
         .args(cli_args(model, user))
         .current_dir(&dir)
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
         .map_err(|e| format!("Impossible de lancer claude : {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if stdout.trim().is_empty() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Le Master n'a pas répondu : {}", crate::session::one_line(&err, 140)));
+    let pid = child.id() as i32;
+    if !handle.running(pid) {
+        // SAFETY: our own child, not yet reaped.
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
     }
-    parse_cli_output(&stdout)
+    // Drained aside so a chatty stderr never blocks the child.
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+    let mut say = SayStream::default();
+    let mut outcome = None;
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(result) = stream_line(&line, &mut say, &mut on_sentence) {
+                outcome = Some(result);
+            }
+        }
+    }
+    let _ = child.wait();
+    handle.finished(pid);
+    let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if handle.is_killed() {
+        return Err(CANCELLED.into());
+    }
+    outcome.unwrap_or_else(|| Err(format!("Le Master n'a pas répondu : {}", crate::session::one_line(&err, 140))))
 }
 
 /// "2026-12-21" in local time, for the daily token counter.
@@ -623,9 +992,9 @@ mod tests {
     #[test]
     fn briefings_are_short_and_local() {
         let a = agent(1, "Export PDF", AttentionState::DoneUnread);
-        assert_eq!(finished_briefing(&a, 3, 120, 30), "L'agent 2 (Export PDF) a terminé : 3 fichiers modifiés, plus 120, moins 30.");
-        assert_eq!(finished_briefing(&a, 1, 4, 0), "L'agent 2 (Export PDF) a terminé : 1 fichier modifié, plus 4, moins 0.");
-        assert!(finished_briefing(&a, 0, 0, 0).contains("J'ai ajouté le bouton."));
+        assert_eq!(finished_briefing(&a, 3, 120, 30, None), "L'agent 2 (Export PDF) a terminé : 3 fichiers modifiés, plus 120, moins 30.");
+        assert_eq!(finished_briefing(&a, 1, 4, 0, None), "L'agent 2 (Export PDF) a terminé : 1 fichier modifié, plus 4, moins 0.");
+        assert!(finished_briefing(&a, 0, 0, 0, None).contains("J'ai ajouté le bouton."));
         let w = agent(2, "Tests", AttentionState::NeedsApproval);
         assert_eq!(status_briefing(&[w.clone()]), "L'agent 3 (Tests) attend une validation pour Bash.");
         assert!(approval_briefing(&w, "Bash").contains("au clic"));
@@ -634,12 +1003,107 @@ mod tests {
     }
 
     #[test]
+    fn briefing_uses_the_agents_result_line() {
+        let a = agent(1, "Export PDF", AttentionState::DoneUnread);
+        assert_eq!(
+            finished_briefing(&a, 0, 0, 0, Some("Export PDF ajouté.")),
+            "L'agent 2 (Export PDF) a terminé : Export PDF ajouté."
+        );
+        assert_eq!(
+            finished_briefing(&a, 3, 120, 30, Some("Export PDF ajouté.")),
+            "L'agent 2 (Export PDF) a terminé : Export PDF ajouté, 3 fichiers modifiés."
+        );
+        assert!(finished_briefing(&a, 1, 4, 0, Some("  ")).contains("plus 4"));
+        let err = agent(1, "Export PDF", AttentionState::Error);
+        assert!(finished_briefing(&err, 1, 4, 0, Some("ok")).contains("erreur"));
+    }
+
+    fn projects() -> Vec<ProjectLine> {
+        vec![
+            ProjectLine { key: "P1".into(), name: "MyAgentApp".into(), branch: Some("main".into()) },
+            ProjectLine { key: "P2".into(), name: "Site Vitrine".into(), branch: None },
+            ProjectLine { key: "P3".into(), name: "Site Admin".into(), branch: Some("dev".into()) },
+        ]
+    }
+
+    #[test]
     fn user_message_is_one_line_per_session() {
         let agents = [agent(0, "Export PDF", AttentionState::Working)];
-        let msg = user_message(Some(("MyAgentApp", Path::new("/p"))), &agents, None, "Ajoute un export");
-        assert_eq!(msg.lines().count(), 4);
-        assert!(msg.contains("1. [Claude · en cours · worktree] Export PDF"));
-        assert!(msg.ends_with("Demande : Ajoute un export"));
+        let msg = user_message(&projects(), Some(0), &agents, None, "Ajoute un export");
+        assert_eq!(
+            msg,
+            "PROJECTS:\nP1 · MyAgentApp · main\nP2 · Site Vitrine\nP3 · Site Admin · dev\nSESSIONS:\n\
+             1. [Claude · working · worktree · P1] Export PDF — J'ai ajouté le bouton.\nSELECTED: P1\nREQUEST: Ajoute un export"
+        );
+        let none = user_message(&[], None, &[], None, " go ");
+        assert_eq!(none, "PROJECTS:\nnone\nSESSIONS:\nnone\nSELECTED: none\nREQUEST: go");
+    }
+
+    #[test]
+    fn user_message_prefix_is_stable_when_only_the_tail_changes() {
+        let agents = [agent(0, "Export PDF", AttentionState::Working)];
+        let a = user_message(&projects(), Some(0), &agents, None, "Ajoute un export");
+        let b = user_message(&projects(), Some(2), &agents, Some(("avant", "ok", false)), "Autre chose");
+        let cut = |m: &str| m[..m.find("SELECTED:").unwrap()].to_string();
+        assert_eq!(cut(&a), cut(&b));
+        assert!(b.contains("SELECTED: P3\nLAST: user: avant / you: ok\nREQUEST: Autre chose"));
+        let interrupted = user_message(&projects(), None, &[], Some(("va sur", "Je lance un", true)), "x");
+        assert!(interrupted.contains("LAST: user: va sur / you (interrupted after): \"Je lance un\"\n"));
+    }
+
+    #[test]
+    fn result_footer_is_added_once() {
+        let once = with_result_footer("Fix the bug.\n");
+        assert!(once.starts_with("Fix the bug.\n\nEnd your final message with one line: RESULT:"));
+        assert_eq!(with_result_footer(&once), once);
+        assert_eq!(with_result_footer("Do X. RESULT: done"), "Do X. RESULT: done");
+    }
+
+    #[test]
+    fn result_line_variants() {
+        assert_eq!(result_line("Done.\nRESULT: Export PDF ajouté."), Some("Export PDF ajouté.".into()));
+        assert_eq!(result_line("**RESULT:** Bouton ajouté.\n"), Some("Bouton ajouté.".into()));
+        assert_eq!(result_line("`result: ok`"), Some("ok".into()));
+        assert_eq!(result_line("RESULT: first\nsome text\nRESULT: last"), Some("last".into()));
+        assert_eq!(result_line("RESULT:   \nnothing"), None);
+        assert_eq!(result_line("no marker here"), None);
+        assert_eq!(result_line("é"), None);
+        let long = format!("RESULT: {}", "mot ".repeat(100));
+        assert!(result_line(&long).unwrap().chars().count() <= 221);
+    }
+
+    #[test]
+    fn resolve_project_by_key_name_and_fuzzy() {
+        let p = projects();
+        assert_eq!(resolve_project(Some("P2"), &p, None), Ok(1));
+        assert_eq!(resolve_project(Some("p3"), &p, None), Ok(2));
+        assert_eq!(resolve_project(Some("1"), &p, Some(2)), Ok(0));
+        assert_eq!(resolve_project(Some("myagentapp"), &p, None), Ok(0));
+        assert_eq!(resolve_project(Some("Site vitrine"), &p, None), Ok(1));
+        assert_eq!(resolve_project(Some("my agent"), &p, None), Ok(0));
+        assert_eq!(resolve_project(Some("le projet vitrine"), &p, None), Ok(1));
+        assert_eq!(resolve_project(Some("admin"), &p, None), Ok(2));
+        assert_eq!(resolve_project(Some("P9"), &p, Some(0)), Err(ProjectPick::Unknown));
+        assert_eq!(resolve_project(Some("zzz"), &p, Some(0)), Err(ProjectPick::Unknown));
+    }
+
+    #[test]
+    fn resolve_project_reports_ambiguity() {
+        let p = projects();
+        assert_eq!(resolve_project(Some("site"), &p, None), Err(ProjectPick::Ambiguous(vec![1, 2])));
+        assert_eq!(resolve_project(Some("le site"), &p, Some(0)), Err(ProjectPick::Ambiguous(vec![1, 2])));
+    }
+
+    #[test]
+    fn resolve_project_defaults_to_selected_or_the_only_project() {
+        let p = projects();
+        assert_eq!(resolve_project(None, &p, Some(2)), Ok(2));
+        assert_eq!(resolve_project(Some("  "), &p, Some(1)), Ok(1));
+        assert_eq!(resolve_project(None, &p, None), Err(ProjectPick::Unknown));
+        assert_eq!(resolve_project(None, &p, Some(9)), Err(ProjectPick::Unknown));
+        assert_eq!(resolve_project(None, &p[..1], None), Ok(0));
+        assert_eq!(resolve_project(Some("zzz"), &p[..1], None), Ok(0));
+        assert_eq!(resolve_project(None, &[], None), Err(ProjectPick::Unknown));
     }
 
     #[test]
@@ -652,11 +1116,16 @@ mod tests {
             launch.action,
             Some(MasterAction::Launch {
                 kind: AgentKind::Claude,
+                project: None,
                 isolated: true,
                 title: "Export PDF".into(),
                 prompt: "Ajoute l'export.".into()
             })
         );
+        let with_project = parse_reply(
+            r#"{"say":"ok","action":{"type":"launch","project":" P2 ","prompt":"Fais X"}}"#,
+        );
+        assert!(matches!(with_project.action, Some(MasterAction::Launch { project: Some(ref p), .. }) if p == "P2"));
         let send = parse_reply("```json\n{\"say\":\"Je transmets.\",\"action\":{\"type\":\"send\",\"pane\":2,\"prompt\":\"Relance\"}}\n```");
         assert_eq!(send.action, Some(MasterAction::Send { pane: 1, prompt: "Relance".into() }));
         let codex = parse_reply(r#"{"say":"","action":{"type":"launch","agent":"codex","prompt":"Fais X"}}"#);
@@ -680,12 +1149,86 @@ mod tests {
 
     #[test]
     fn cli_args_disable_tools_mcp_settings_and_persistence() {
-        let a = cli_args("haiku", "hello");
+        let a = cli_args("sonnet", "hello");
         let joined = a.join(" ");
         assert!(joined.contains("--tools  --strict-mcp-config"));
         assert!(joined.contains("--setting-sources  --no-session-persistence"));
-        assert!(a.windows(2).any(|w| w[0] == "--model" && w[1] == "haiku"));
-        assert!(a.windows(2).any(|w| w[0] == "--output-format" && w[1] == "json"));
+        assert!(a.windows(2).any(|w| w[0] == "--model" && w[1] == "sonnet"));
+        assert!(a.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
+        assert!(joined.contains("--verbose --include-partial-messages"));
+    }
+
+    fn stream(deltas: &[&str]) -> Vec<String> {
+        let mut s = SayStream::default();
+        deltas.iter().flat_map(|d| s.push(d)).collect()
+    }
+
+    #[test]
+    fn say_stream_emits_sentences_across_split_deltas() {
+        let mut s = SayStream::default();
+        assert!(s.push("{\"sa").is_empty());
+        assert!(s.push("y\":").is_empty());
+        assert!(s.push("\"Je lan").is_empty());
+        assert!(s.push("ce un agent.").is_empty(), "no space yet: could be 3.5");
+        assert_eq!(s.push(" On y"), ["Je lance un agent."]);
+        assert_eq!(s.push(" va ?\",\"action\":null}"), ["On y va ?"]);
+        assert!(s.push("\"say\":\"encore. \"").is_empty());
+    }
+
+    #[test]
+    fn say_stream_decodes_split_escapes() {
+        assert_eq!(stream(&[r#"{"say":"Dis \"#, r#""go\" \u00"#, r#"e0 moi\nvite"}"#]), ["Dis \"go\" à moi vite"]);
+        assert_eq!(stream(&[r#"{"say":"ok \ud83d"#, r#"\ude00"}"#]), ["ok \u{1F600}"]);
+    }
+
+    #[test]
+    fn say_stream_handles_fences_and_empty_say() {
+        assert_eq!(stream(&["```json\n{ \"say\" : \"Prêt ! Encore… ", "\"}\n```"]), ["Prêt !", "Encore…"]);
+        assert!(stream(&[r#"{"say":"","action":null}"#]).is_empty());
+        assert!(stream(&["Peux-tu préciser ? Merci."]).is_empty());
+    }
+
+    #[test]
+    fn only_the_unspoken_remainder_is_left() {
+        assert_eq!(unspoken("Je lance un agent. On y va ?", "Je lance un agent."), "On y va ?");
+        assert_eq!(unspoken("Je lance un agent. On y va ?", "Je lance un agent. On y va ?"), "");
+        assert_eq!(unspoken("C'est prêt !", "C'est prêt"), "");
+        assert_eq!(unspoken("Tout va bien.", ""), "Tout va bien.");
+        assert_eq!(unspoken("Sur quel projet : A ou B ?", "Je lance un agent."), "Sur quel projet : A ou B ?");
+        assert_eq!(unspoken("Oui.", "Oui. Et encore."), "Oui.");
+    }
+
+    #[test]
+    fn a_whole_stream_yields_sentences_then_the_tokens() {
+        let delta = |t: &str| {
+            serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":t}}})
+                .to_string()
+        };
+        let lines = [
+            r#"{"type":"system","subtype":"init"}"#.to_string(),
+            delta("{\"say\":\"Je lance. "),
+            delta("On y va ?\",\"action\":null}"),
+            r#"{"type":"result","is_error":false,"result":"{\"say\":\"Je lance. On y va ?\",\"action\":null}","usage":{"input_tokens":5,"output_tokens":20,"cache_read_input_tokens":600}}"#.to_string(),
+        ];
+        let (mut say, mut heard, mut outcome) = (SayStream::default(), Vec::new(), None);
+        for line in &lines {
+            if let Some(o) = stream_line(line, &mut say, &mut |s| heard.push(s)) {
+                outcome = Some(o.unwrap());
+            }
+        }
+        assert_eq!(heard, ["Je lance.", "On y va ?"]);
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.tokens, 625);
+        assert_eq!(parse_reply(&outcome.text).say, "Je lance. On y va ?");
+    }
+
+    #[test]
+    fn a_killed_handle_never_runs_a_call() {
+        let handle = CallHandle::default();
+        handle.kill();
+        assert!(handle.is_killed());
+        assert!(!handle.running(123));
+        assert_eq!(call_streaming("sonnet", "x", &handle, |_| {}), Err(CANCELLED.to_string()));
     }
 
     #[test]
@@ -704,6 +1247,7 @@ mod tests {
         assert_eq!(tokens_label(3_250), "3,2k");
         assert_eq!(cap_label(50_000), "50k");
         assert_eq!(cap_label(0), "Illimité");
-        assert_eq!(model("nope").id, "haiku");
+        assert_eq!(model("nope").id, "sonnet");
+        assert_eq!(model("haiku").id, "sonnet");
     }
 }

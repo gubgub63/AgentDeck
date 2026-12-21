@@ -335,6 +335,14 @@ impl ChatPane {
             .unwrap_or_default()
     }
 
+    /// Full text of the latest assistant message (the Master reads its `RESULT:` line).
+    pub fn last_assistant_text(&self) -> Option<String> {
+        self.transcript.items.iter().rev().find_map(|i| match i {
+            Item::Assistant(t) if !t.trim().is_empty() => Some(t.clone()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn can_interrogate(&self) -> bool {
         self.kind.is_some()
             && matches!(self.transcript.status, Status::Idle | Status::Exited | Status::Error)
@@ -1385,7 +1393,7 @@ impl ChatPane {
         }
     }
 
-    fn stop_dictation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_dictation(&mut self, cx: &mut Context<Self>) {
         if matches!(self.dictation, Dictation::Idle) && self.dictation_live.is_none() && self.dictation_pump.is_none()
         {
             return;

@@ -197,6 +197,7 @@ dependencies = [
  "agentdeck-codex",
  "agentdeck-core",
  "agentdeck-store",
+ "agentdeck-voice-io",
  "anyhow",
  "gpui-kit",
  "libc",
@@ -261,6 +262,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "agentdeck-voice-io"
+version = "0.1.0"
 
 [[package]]
 name = "ahash"

@@ -15,20 +15,34 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::attention::AttentionState;
 use crate::avatar::{self, AvatarCue, AvatarKind};
-use crate::dictation::{self, LiveRecognition, LiveUpdate};
-use crate::master::{self, AgentLine, MasterAction, Route};
-use crate::settings::{self, Settings};
+use crate::call::{CallInput, CallPhase, CallSession, Speaker, Turn};
+use crate::call_audio::CallAudio;
+use crate::master_call::{Ask, CallVoice};
+use crate::master::{self, AgentLine, CallHandle, CallOutcome, MasterAction, ProjectLine, ProjectPick, Route};
+use crate::settings::{self, Interrupt, Settings};
 use crate::theme;
 use crate::ui::{self, icon};
 use crate::voice;
 use crate::workspace::Workspace;
 
+/// Projects the Master can see (keeps its context small).
+const MAX_PROJECTS: usize = 20;
+
+/// Local question when the Master cannot tell which project a launch targets.
+fn project_question(pick: &ProjectPick, lines: &[ProjectLine]) -> String {
+    match pick {
+        ProjectPick::Ambiguous(ixs) => {
+            let names: Vec<&str> = ixs.iter().filter_map(|i| lines.get(*i)).map(|l| l.name.as_str()).collect();
+            format!("Sur quel projet : {} ?", names.join(" ou "))
+        }
+        ProjectPick::Unknown => "Sur quel projet ? Sélectionne-le dans la barre latérale ou dis son nom.".to_string(),
+    }
+}
+
 /// Animation key of the Master avatar (sidebar row).
 pub const AVATAR_KEY: &str = "agentdeck:master";
 /// The Master always wears the amber hexagon.
 pub const AVATAR_KIND: AvatarKind = AvatarKind::Hexagon;
-/// Pause after the last recognized word before a spoken request is sent.
-const SILENCE_MS: u64 = 1_300;
 const SPEECH_POLL_MS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +72,18 @@ pub enum ProposalState {
     Cancelled,
 }
 
+/// What an agent-side chip in the feed reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Launched,
+    Sent,
+    Finished,
+    /// Not emitted: approvals use the card.
+    #[allow(dead_code)]
+    Waiting,
+    CallEnded,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeedItem {
     User { text: String, spoken: bool },
@@ -67,45 +93,71 @@ pub enum FeedItem {
     Sent { pane: usize, title: String },
     /// "Message de agent".
     From { pane: usize, title: String, text: String },
-    Proposal { action: MasterAction, state: ProposalState },
+    /// One-line chip: what happened, with the pane to jump to when there is one.
+    Event { kind: EventKind, pane: Option<usize>, project: Option<String>, text: String },
+    /// `compact`: shown as a one-line chip (voice call) instead of the full card.
+    Proposal { action: MasterAction, state: ProposalState, compact: bool },
     Approval { pane: usize, title: String, tool: String, description: String, request_id: String },
     Error(String),
+}
+
+/// Where an item lands: the chat feed or the call transcript drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sink {
+    Feed,
+    Transcript,
+}
+
+/// During a call the spoken turns go to the transcript; everything actionable stays in the feed.
+pub fn sink(in_call: bool, item: &FeedItem) -> Sink {
+    match item {
+        FeedItem::User { .. } | FeedItem::Master { .. } if in_call => Sink::Transcript,
+        _ => Sink::Feed,
+    }
+}
+
+/// Transcript line of a spoken item.
+pub fn turn_of(item: &FeedItem) -> Option<Turn> {
+    match item {
+        FeedItem::User { text, .. } => Some(Turn { who: Speaker::User, text: text.clone(), interrupted: false }),
+        FeedItem::Master { text, .. } => Some(Turn { who: Speaker::Master, text: text.clone(), interrupted: false }),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
 pub struct MasterState {
     pub feed: Vec<FeedItem>,
     pub status: MasterStatus,
-    /// Continuous conversation: listen, answer aloud, listen again.
-    pub voice_mode: bool,
-    /// Mic button: dictation into the composer, no auto-send.
-    pub dictating: bool,
-    pub live_text: String,
+    /// The voice call, from the start chime to the end chime.
+    pub call: Option<CallSession>,
+    /// The call's audio engine; none outside a call or when it could not start.
+    pub(crate) audio: Option<CallAudio>,
+    pub(crate) audio_starting: bool,
+    /// Voice and chimes playing through the engine.
+    pub(crate) cv: CallVoice,
+    /// Calls started so far: stamps `CallSession::generation` so stale tasks of an earlier call drop out.
+    pub(crate) call_seq: u64,
+    /// The transcript drawer is open during a call unless this is set.
+    pub transcript_hidden: bool,
     pub blocked: Option<String>,
     pub popover_open: bool,
     /// Panes the Master launched or messaged: it follows and announces them.
     pub followed: HashSet<usize>,
-    last_exchange: Option<(String, String)>,
-    utterance: Option<voice::Utterance>,
-    speaking: Option<(usize, Instant)>,
-    queue: VecDeque<usize>,
-    /// Text to read for queued items that are not plain replies (approval prompts).
-    queued: Vec<(usize, String)>,
+    /// `(request, your reply, interrupted)` of the last exchange.
+    pub(crate) last_exchange: Option<(String, String, bool)>,
+    pub(crate) utterance: Option<voice::Utterance>,
+    pub(crate) speaking: Option<(usize, Instant)>,
+    /// Texts waiting behind the current utterance, with the feed item they belong to.
+    queue: VecDeque<(Option<usize>, String)>,
     /// Voice sample from the settings.
     preview: Option<voice::Utterance>,
-    live: Option<LiveRecognition>,
-    live_gen: u64,
-    live_seq: u64,
-    dictation_prefix: String,
     pub(crate) scroll: ScrollHandle,
-    call_gen: u64,
-    /// Instant the current voice call started; drives the call-bar timer.
-    pub call_started: Option<Instant>,
-    /// Mic muted during an active voice call (call stays up).
-    pub call_muted: bool,
-    /// Show the Master transcript while a call is active.
-    pub call_transcript: bool,
-    call_tick_gen: u64,
+    pub(crate) drawer_scroll: ScrollHandle,
+    /// Generation of the model request in flight: a newer one (or a hang-up) drops older replies.
+    pub(crate) ask_gen: u64,
+    /// The latest model request.
+    pub(crate) ask: Option<Ask>,
 }
 
 impl MasterState {
@@ -123,8 +175,13 @@ impl MasterState {
             .rposition(|i| matches!(i, FeedItem::Proposal { state: ProposalState::Pending, .. }))
     }
 
-    fn is_listening(&self) -> bool {
-        self.live.is_some() || matches!(self.status, MasterStatus::Listening)
+    /// A call is up (the end chime does not count).
+    pub fn in_call(&self) -> bool {
+        self.call.as_ref().is_some_and(|c| c.phase != CallPhase::Ended)
+    }
+
+    pub fn call_phase(&self) -> Option<CallPhase> {
+        self.call.as_ref().map(|c| c.phase)
     }
 }
 
@@ -171,23 +228,88 @@ impl Workspace {
             .collect()
     }
 
-    fn master_push(&mut self, item: FeedItem, cx: &mut Context<Self>) -> usize {
+    /// Open projects as the Master names them (`P1`, `P2`... in sidebar order, at most 20),
+    /// with their path so branches can be read off the main thread.
+    fn project_lines(&self) -> Vec<(ProjectLine, std::path::PathBuf)> {
+        self.projects
+            .iter()
+            .take(MAX_PROJECTS)
+            .enumerate()
+            .map(|(i, e)| {
+                (
+                    ProjectLine { key: format!("P{}", i + 1), name: e.project.name.clone(), branch: None },
+                    e.project.path.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Settle the project of a launch proposal. Returns the action to propose, or `None`
+    /// (with `reply.say` replaced by a local question) when the project is unclear.
+    fn master_resolve_launch(&self, reply: &mut master::MasterReply) -> Option<MasterAction> {
+        let action = reply.action.take()?;
+        let MasterAction::Launch { kind, project, isolated, title, prompt } = action else { return Some(action) };
+        let lines: Vec<ProjectLine> = self.project_lines().into_iter().map(|(l, _)| l).collect();
+        match master::resolve_project(project.as_deref(), &lines, self.selected) {
+            Ok(ix) => Some(MasterAction::Launch { kind, project: Some(lines[ix].key.clone()), isolated, title, prompt }),
+            Err(pick) => {
+                reply.say = project_question(&pick, &lines);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn master_push(&mut self, item: FeedItem, cx: &mut Context<Self>) -> usize {
         self.master.feed.push(item);
         self.master.scroll.scroll_to_bottom();
         cx.notify();
         self.master.feed.len() - 1
     }
 
+    /// Record a spoken item: in a call it goes to the transcript drawer, else to the feed
+    /// (its index is returned).
+    fn master_record(&mut self, item: FeedItem, cx: &mut Context<Self>) -> Option<usize> {
+        match sink(self.master.in_call(), &item) {
+            Sink::Feed => Some(self.master_push(item, cx)),
+            Sink::Transcript => {
+                if let (Some(call), Some(turn)) = (self.master.call.as_mut(), turn_of(&item)) {
+                    if turn.who == Speaker::User {
+                        call.partial.clear();
+                    }
+                    call.transcript.push(turn);
+                }
+                self.master.drawer_scroll.scroll_to_bottom();
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn master_record_user(&mut self, text: String, spoken: bool, cx: &mut Context<Self>) -> Option<usize> {
+        self.master_record(FeedItem::User { text, spoken }, cx)
+    }
+
+    pub(crate) fn master_record_reply(&mut self, text: String, tokens: u64, model: Option<&'static str>, cx: &mut Context<Self>) -> Option<usize> {
+        self.master_record(FeedItem::Master { text, tokens, model, spoken_ms: None }, cx)
+    }
+
     /// Composer submit (Enter or the send button).
     pub fn master_send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.master_stop_listening(cx);
         let text = self.master_input.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
         }
-        let spoken = std::mem::take(&mut self.master.dictating);
+        if self.master.in_call() {
+            // A typed message ends the turn in progress; ignored while the Master is busy.
+            if self.master.call_phase() != Some(CallPhase::Listening) {
+                return;
+            }
+            self.master_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.master_call_turn(text, window, cx);
+            return;
+        }
         self.master_input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.master_submit(text, spoken, window, cx);
+        self.master_submit(text, false, window, cx);
     }
 
     pub fn master_submit(&mut self, text: String, spoken: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -195,10 +317,16 @@ impl Workspace {
         let route = master::route(&text, &agents, self.master.pending_proposal().is_some());
         if route == Route::Silence {
             self.master_stop_speaking(cx);
+            self.master_resume_listening(window, cx);
             return;
         }
-        self.master_push(FeedItem::User { text: text.clone(), spoken }, cx);
-        let speak = spoken || self.master.voice_mode;
+        // A new turn: the previous reply is no longer the one being talked over.
+        self.master.cv.forget_said();
+        if let Some(ask) = self.master.ask.as_mut() {
+            ask.live = false;
+        }
+        self.master_record_user(text.clone(), spoken, cx);
+        let speak = spoken || self.master.in_call();
         match route {
             Route::Silence => {}
             Route::Confirm => {
@@ -252,9 +380,9 @@ impl Workspace {
     }
 
     fn master_say_local(&mut self, text: String, speak: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self.master_push(FeedItem::Master { text, tokens: 0, model: None, spoken_ms: None }, cx);
+        let ix = self.master_record_reply(text.clone(), 0, None, cx);
         if speak {
-            self.master_speak(ix, window, cx);
+            self.master_speak_text(ix, text, window, cx);
         } else {
             self.master_resume_listening(window, cx);
         }
@@ -272,73 +400,159 @@ impl Workspace {
             self.master_say_local(msg, speak, window, cx);
             return;
         }
-        let project = self.selected.and_then(|i| self.projects.get(i)).map(|e| (e.project.name.clone(), e.project.path.clone()));
-        let last = self.master.last_exchange.clone();
-        let user = master::user_message(
-            project.as_ref().map(|(n, p)| (n.as_str(), p.as_path())),
-            agents,
-            last.as_ref().map(|(u, m)| (u.as_str(), m.as_str())),
-            &request,
-        );
+        let projects = self.project_lines();
+        let selected = self.selected;
+        let previous = self.master.last_exchange.clone();
+        let last = previous.clone();
+        let agents = agents.to_vec();
+        let req = request.clone();
         let model = settings::resolve_master_model(&s.master_model, &s.default_claude_model);
+        // One call at a time: an older one still running is of no use any more.
+        self.master_cancel_ask();
+        let ask_gen = self.master.ask_gen;
+        let handle = CallHandle::default();
+        self.master.ask = Some(Ask {
+            request,
+            handle: handle.clone(),
+            previous,
+            speak,
+            live: self.master.in_call(),
+            done: false,
+            hushed: false,
+            spoken: String::new(),
+            turn: None,
+            proposal: None,
+        });
         self.master.status = MasterStatus::Thinking;
-        self.master.call_gen = self.master.call_gen.wrapping_add(1);
-        let call_gen = self.master.call_gen;
         cx.notify();
-        let task = cx.background_spawn(async move { master::call(model.id, &user) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |ws, window, cx| {
-                if ws.master.call_gen != call_gen {
-                    return;
-                }
-                ws.master.status = MasterStatus::Ready;
-                match result {
-                    Ok(out) => {
-                        settings::add_master_tokens(&today, out.tokens);
-                        if out.is_error {
-                            ws.master_push(FeedItem::Error(crate::session::one_line(&out.text, 200)), cx);
-                            ws.master_resume_listening(window, cx);
-                            return;
-                        }
-                        let reply = master::parse_reply(&out.text);
-                        ws.master.last_exchange = Some((request.clone(), reply.say.clone()));
-                        let ix = ws.master_push(
-                            FeedItem::Master { text: reply.say, tokens: out.tokens, model: Some(model.label), spoken_ms: None },
-                            cx,
-                        );
-                        if let Some(action) = reply.action {
-                            if let Some(old) = ws.master.pending_proposal()
-                                && let Some(FeedItem::Proposal { state, .. }) = ws.master.feed.get_mut(old)
-                            {
-                                *state = ProposalState::Cancelled;
-                            }
-                            ws.master_push(FeedItem::Proposal { action, state: ProposalState::Pending }, cx);
-                        }
-                        if speak {
-                            ws.master_speak(ix, window, cx);
-                        } else {
-                            ws.master_resume_listening(window, cx);
-                        }
-                    }
-                    Err(e) => {
-                        ws.master_push(FeedItem::Error(e), cx);
-                        ws.master_resume_listening(window, cx);
-                    }
-                }
+        let (sentences, mut said) = unbounded_channel::<String>();
+        let task = cx.background_spawn(async move {
+            // Branches come from git: read them off the main thread.
+            let lines: Vec<ProjectLine> = projects
+                .into_iter()
+                .map(|(line, path)| ProjectLine { branch: agentdeck_core::worktree::current_branch(&path).ok(), ..line })
+                .collect();
+            let user = master::user_message(
+                &lines,
+                selected,
+                &agents,
+                last.as_ref().map(|(u, m, i)| (u.as_str(), m.as_str(), *i)),
+                &req,
+            );
+            master::call_streaming(model.id, &user, &handle, move |sentence| {
+                let _ = sentences.send(sentence);
             })
-            .ok();
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(sentence) = said.recv().await {
+                this.update_in(cx, |ws, window, cx| ws.master_reply_sentence(ask_gen, sentence, window, cx)).ok();
+            }
+            let result = task.await;
+            this.update_in(cx, |ws, window, cx| ws.master_reply_done(ask_gen, &today, model.label, result, window, cx)).ok();
         })
         .detach();
     }
 
+    /// A sentence of the reply in flight: in a call it is read before the reply is complete.
+    fn master_reply_sentence(&mut self, ask_gen: u64, sentence: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.master.ask_gen != ask_gen || !self.master.in_call() {
+            return;
+        }
+        let Some(ask) = self.master.ask.as_mut().filter(|a| a.speak && !a.hushed) else { return };
+        if !ask.spoken.is_empty() {
+            ask.spoken.push(' ');
+        }
+        ask.spoken.push_str(&sentence);
+        self.master_speak_text(None, sentence, window, cx);
+    }
+
+    /// The reply is complete: record it, propose its action, read what was not read yet.
+    fn master_reply_done(
+        &mut self,
+        ask_gen: u64,
+        today: &str,
+        model: &'static str,
+        result: Result<CallOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.master.ask_gen != ask_gen {
+            return;
+        }
+        let Some(ask) = self.master.ask.as_mut() else { return };
+        ask.done = true;
+        let (request, speak, hushed, spoken) = (ask.request.clone(), ask.speak, ask.hushed, ask.spoken.clone());
+        if self.master.status == MasterStatus::Thinking {
+            self.master.status = MasterStatus::Ready;
+        }
+        let out = match result {
+            Ok(out) => out,
+            Err(e) => {
+                self.master_push(FeedItem::Error(e), cx);
+                self.master_resume_listening(window, cx);
+                return;
+            }
+        };
+        settings::add_master_tokens(today, out.tokens);
+        if let Some(call) = self.master.call.as_mut() {
+            call.tokens += out.tokens;
+        }
+        if out.is_error {
+            self.master_push(FeedItem::Error(crate::session::one_line(&out.text, 200)), cx);
+            self.master_resume_listening(window, cx);
+            return;
+        }
+        let mut reply = master::parse_reply(&out.text);
+        let action = self.master_resolve_launch(&mut reply);
+        // Talked over: the transcript and LAST already hold what was heard.
+        let mut ix = None;
+        if !hushed {
+            self.master.last_exchange = Some((request, reply.say.clone(), false));
+            ix = self.master_record_reply(reply.say.clone(), out.tokens, Some(model), cx);
+            let turn = self.master.call.as_ref().and_then(|c| c.transcript.len().checked_sub(1));
+            if ix.is_none()
+                && let Some(ask) = self.master.ask.as_mut()
+            {
+                ask.turn = turn;
+            }
+        }
+        if let Some(action) = action {
+            if let Some(old) = self.master.pending_proposal()
+                && let Some(FeedItem::Proposal { state, .. }) = self.master.feed.get_mut(old)
+            {
+                *state = ProposalState::Cancelled;
+            }
+            let compact = self.master.in_call();
+            let at = self.master_push(FeedItem::Proposal { action, state: ProposalState::Pending, compact }, cx);
+            if let Some(ask) = self.master.ask.as_mut() {
+                ask.proposal = Some(at);
+            }
+        }
+        if hushed {
+            return;
+        }
+        let rest = if self.master.in_call() { master::unspoken(&reply.say, &spoken) } else { reply.say };
+        if speak && !rest.is_empty() {
+            self.master_speak_text(ix, rest, window, cx);
+        } else {
+            self.master_resume_listening(window, cx);
+        }
+    }
+
     /// Launch or send the proposal at `ix`.
     pub fn run_proposal(&mut self, ix: usize, speak: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FeedItem::Proposal { action, state: ProposalState::Pending }) = self.master.feed.get(ix).cloned() else {
+        let Some(FeedItem::Proposal { action, state: ProposalState::Pending, .. }) = self.master.feed.get(ix).cloned() else {
             return;
         };
+        let launching = matches!(action, MasterAction::Launch { .. });
         let result = match action {
-            MasterAction::Launch { kind, isolated, prompt, .. } => self.master_launch(kind, isolated, prompt, window, cx),
+            MasterAction::Launch { kind, project, isolated, prompt, .. } => {
+                let lines: Vec<ProjectLine> = self.project_lines().into_iter().map(|(l, _)| l).collect();
+                match master::resolve_project(project.as_deref(), &lines, self.selected) {
+                    Ok(project_ix) => self.master_launch(project_ix, kind, isolated, prompt, window, cx),
+                    Err(pick) => Err(project_question(&pick, &lines)),
+                }
+            }
             MasterAction::Send { pane, prompt } => {
                 if self.panes.get(pane).is_some_and(|p| p.read(cx).kind.is_some()) {
                     self.master_send_to_pane(pane, prompt, cx);
@@ -352,6 +566,9 @@ impl Workspace {
             Ok(pane) => {
                 if let Some(FeedItem::Proposal { state, .. }) = self.master.feed.get_mut(ix) {
                     *state = ProposalState::Done { pane };
+                }
+                if launching && let Some(call) = self.master.call.as_mut() {
+                    call.agents_launched += 1;
                 }
                 let msg = format!("C'est parti sur l'agent {}. Je te préviens quand il a fini.", pane + 1);
                 self.master_say_local(msg, speak, window, cx);
@@ -379,10 +596,10 @@ impl Workspace {
         self.arena_prompt.update(cx, |s, cx| s.set_value(prompt, window, cx));
     }
 
-    fn master_launch(&mut self, kind: AgentKind, isolated: bool, prompt: String, window: &mut Window, cx: &mut Context<Self>) -> Result<usize, String> {
-        let Some(project_ix) = self.selected.filter(|i| *i < self.projects.len()) else {
-            return Err("Sélectionne d'abord un projet dans la barre latérale.".into());
-        };
+    fn master_launch(&mut self, project_ix: usize, kind: AgentKind, isolated: bool, prompt: String, window: &mut Window, cx: &mut Context<Self>) -> Result<usize, String> {
+        if project_ix >= self.projects.len() {
+            return Err("Ce projet n'est plus ouvert.".into());
+        }
         let Some(pane_ix) = self.panes.iter().position(|p| p.read(cx).kind.is_none()) else {
             return Err("Les quatre panneaux sont occupés. Ferme une session, puis redis « go ».".into());
         };
@@ -395,10 +612,16 @@ impl Workspace {
         if pane.read(cx).kind.is_none() {
             return Err("Impossible de créer la worktree pour ce projet.".into());
         }
-        pane.update(cx, |p, cx| p.autosend(prompt, cx));
+        pane.update(cx, |p, cx| p.autosend(master::with_result_footer(&prompt), cx));
         self.master.followed.insert(pane_ix);
         let title = pane.read(cx).title();
-        self.master_push(FeedItem::Sent { pane: pane_ix, title }, cx);
+        if self.master.in_call() {
+            let project = self.projects.get(project_ix).map(|e| e.project.name.clone());
+            let text = format!("Agent {} · {}", pane_ix + 1, crate::session::one_line(&title, 60));
+            self.master_push(FeedItem::Event { kind: EventKind::Launched, pane: Some(pane_ix), project, text }, cx);
+        } else {
+            self.master_push(FeedItem::Sent { pane: pane_ix, title }, cx);
+        }
         Ok(pane_ix)
     }
 
@@ -411,7 +634,12 @@ impl Workspace {
         pane.update(cx, |p, cx| p.autosend(text, cx));
         self.master.followed.insert(pane_ix);
         let title = pane.read(cx).title();
-        self.master_push(FeedItem::Sent { pane: pane_ix, title }, cx);
+        if self.master.in_call() {
+            let text = format!("Agent {} · {}", pane_ix + 1, crate::session::one_line(&title, 60));
+            self.master_push(FeedItem::Event { kind: EventKind::Sent, pane: Some(pane_ix), project: None, text }, cx);
+        } else {
+            self.master_push(FeedItem::Sent { pane: pane_ix, title }, cx);
+        }
     }
 
     // ---- events from sessions -----------------------------------------------------------
@@ -425,7 +653,18 @@ impl Workspace {
             p.refresh_worktree_stat();
             p.worktree_stat.clone()
         });
-        let text = master::finished_briefing(&line, stat.files, stat.adds, stat.dels);
+        let result = self.panes[ix].read(cx).last_assistant_text().and_then(|t| master::result_line(&t));
+        let text = master::finished_briefing(&line, stat.files, stat.adds, stat.dels, result.as_deref());
+        if self.master.in_call() {
+            self.master_push(
+                FeedItem::Event { kind: EventKind::Finished, pane: Some(ix), project: Some(line.project.clone()), text: text.clone() },
+                cx,
+            );
+            if settings::current().master_announce {
+                self.master_call_announce(text, window, cx);
+            }
+            return;
+        }
         let item = self.master_push(FeedItem::From { pane: ix, title: line.title.clone(), text }, cx);
         if settings::current().master_announce {
             self.master_speak(item, window, cx);
@@ -460,8 +699,16 @@ impl Workspace {
             && let Some(line) = line
         {
             let text = master::approval_briefing(&line, tool);
-            self.master_speak_text(item, text, window, cx);
+            match self.master.call_phase() {
+                None => self.master_speak_text(Some(item), text, window, cx),
+                Some(CallPhase::Ended) => {}
+                Some(_) => self.master_call_announce(text, window, cx),
+            }
         }
+    }
+
+    pub(crate) fn master_is_speaking(&self) -> bool {
+        self.master.utterance.is_some() || self.master_voice_busy()
     }
 
     // ---- voice out ------------------------------------------------------------------------
@@ -476,14 +723,19 @@ impl Workspace {
     /// Read item `ix` aloud (queued behind the current one).
     pub fn master_speak(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.item_text(ix) {
-            self.master_speak_text(ix, text, window, cx);
+            self.master_speak_text(Some(ix), text, window, cx);
         }
     }
 
-    fn master_speak_text(&mut self, ix: usize, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Read `text` aloud; `ix` is the feed item it belongs to (none for call turns).
+    pub(crate) fn master_speak_text(&mut self, ix: Option<usize>, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        // In a call with a live engine the voice plays there (echo cancellation, meter).
+        if self.master_voice_in_engine() {
+            self.master_call_speak(ix, text, window, cx);
+            return;
+        }
         if self.master.utterance.is_some() {
-            self.master.queue.push_back(ix);
-            self.master.queued_text_set(ix, text);
+            self.master.queue.push_back((ix, text));
             return;
         }
         self.master_stop_listening(cx);
@@ -493,8 +745,12 @@ impl Workspace {
         match voice::Utterance::start(&text, chosen.as_ref().map(|v| v.name.as_str()), s.master_speed) {
             Ok(u) => {
                 self.master.utterance = Some(u);
-                self.master.speaking = Some((ix, Instant::now()));
+                self.master.speaking = ix.map(|i| (i, Instant::now()));
                 self.master.status = MasterStatus::Speaking;
+                // The model (or a local answer) replied: the call moves on to Speaking.
+                if self.master.in_call() {
+                    self.master_call_input(CallInput::Reply, window, cx);
+                }
                 cx.notify();
                 cx.spawn_in(window, async move |this, cx| {
                     loop {
@@ -509,6 +765,7 @@ impl Workspace {
             }
             Err(e) => {
                 self.master_push(FeedItem::Error(format!("Voix indisponible : {e}")), cx);
+                self.master_resume_listening(window, cx);
             }
         }
     }
@@ -520,18 +777,15 @@ impl Workspace {
             return true;
         }
         self.master_finish_utterance(cx);
-        if let Some(next) = self.master.queue.pop_front() {
-            let text = self.master.take_queued_text(next).or_else(|| self.item_text(next));
-            if let Some(text) = text {
-                self.master_speak_text(next, text, window, cx);
-                return false;
-            }
+        if let Some((ix, text)) = self.master.queue.pop_front() {
+            self.master_speak_text(ix, text, window, cx);
+            return false;
         }
         self.master_resume_listening(window, cx);
         false
     }
 
-    fn master_finish_utterance(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn master_finish_utterance(&mut self, cx: &mut Context<Self>) {
         self.master.utterance = None;
         if let Some((ix, started)) = self.master.speaking.take()
             && let Some(FeedItem::Master { spoken_ms, .. }) = self.master.feed.get_mut(ix)
@@ -546,8 +800,8 @@ impl Workspace {
 
     pub fn master_stop_speaking(&mut self, cx: &mut Context<Self>) {
         self.master.queue.clear();
-        self.master.queued.clear();
         self.master.preview = None;
+        self.master_call_voice_stop(0);
         if let Some(mut u) = self.master.utterance.take() {
             u.stop();
         }
@@ -561,207 +815,6 @@ impl Workspace {
         if let Ok(u) = voice::Utterance::start("Bonjour, je suis ton Master. Je lance et je suis tes agents.", Some(&name), speed) {
             self.master.preview = Some(u);
         }
-    }
-
-    // ---- voice in -------------------------------------------------------------------------
-
-    pub fn toggle_master_voice_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.master.voice_mode = !self.master.voice_mode;
-        if self.master.voice_mode {
-            self.master.dictating = false;
-            self.master.call_muted = false;
-            self.master.call_transcript = true;
-            self.master.call_started = Some(Instant::now());
-            self.master_start_listening(window, cx);
-            self.master_tick_call(window, cx);
-        } else {
-            self.master.call_muted = false;
-            self.master.call_started = None;
-            self.master.call_tick_gen = self.master.call_tick_gen.wrapping_add(1);
-            self.master_stop_listening(cx);
-            self.master_stop_speaking(cx);
-        }
-        cx.notify();
-    }
-
-    /// Hang up the Master voice call.
-    pub fn hangup_master_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.master.voice_mode {
-            self.toggle_master_voice_mode(window, cx);
-        }
-    }
-
-    /// Mute or unmute the mic without ending the call.
-    pub fn toggle_master_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.master.voice_mode {
-            return;
-        }
-        self.master.call_muted = !self.master.call_muted;
-        if self.master.call_muted {
-            self.master_stop_listening(cx);
-        } else {
-            self.master_resume_listening(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Show or hide the Master transcript during a call.
-    pub fn toggle_master_call_transcript(&mut self, cx: &mut Context<Self>) {
-        if !self.master.voice_mode {
-            return;
-        }
-        self.master.call_transcript = !self.master.call_transcript;
-        cx.notify();
-    }
-
-    fn master_tick_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.master.call_tick_gen = self.master.call_tick_gen.wrapping_add(1);
-        let tick_gen = self.master.call_tick_gen;
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let keep = this
-                    .update_in(cx, |ws, _, cx| {
-                        if ws.master.call_tick_gen != tick_gen || !ws.master.voice_mode {
-                            return false;
-                        }
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Mic button: dictate into the composer.
-    pub fn toggle_master_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.master.voice_mode {
-            self.toggle_master_voice_mode(window, cx);
-            return;
-        }
-        if self.master.is_listening() {
-            self.master_stop_listening(cx);
-            return;
-        }
-        self.master.dictating = true;
-        self.master.dictation_prefix = self.master_input.read(cx).value().to_string();
-        self.master_start_listening(window, cx);
-    }
-
-    fn master_resume_listening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.master.voice_mode
-            && !self.master.call_muted
-            && self.master.utterance.is_none()
-            && self.master.status != MasterStatus::Thinking
-        {
-            self.master_start_listening(window, cx);
-        }
-    }
-
-    fn master_start_listening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.master.voice_mode && self.master.call_muted {
-            return;
-        }
-        self.master.live = None;
-        self.master.blocked = None;
-        self.master.live_text.clear();
-        self.master.live_gen = self.master.live_gen.wrapping_add(1);
-        let session = self.master.live_gen;
-        self.master.status = MasterStatus::Listening;
-        cx.notify();
-
-        let (tx, mut rx) = unbounded_channel::<LiveUpdate>();
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(update) = rx.recv().await {
-                let alive = this
-                    .update_in(cx, |ws, window, cx| ws.master_live_update(session, update, window, cx))
-                    .unwrap_or(false);
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        let auth = cx.background_spawn(async move { dictation::authorize() });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = auth.await;
-            this.update_in(cx, |ws, _, cx| {
-                if ws.master.live_gen != session {
-                    return;
-                }
-                match result.and_then(|_| dictation::start_live(tx)) {
-                    Ok(live) => ws.master.live = Some(live),
-                    Err(message) => {
-                        ws.master.blocked = Some(message);
-                        ws.master.voice_mode = false;
-                        ws.master.dictating = false;
-                        ws.master.status = MasterStatus::Ready;
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// False once this recognition session is over.
-    fn master_live_update(&mut self, session: u64, update: LiveUpdate, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if session != self.master.live_gen {
-            return false;
-        }
-        let spoken = match dictation::spoken_update(&update.transcript) {
-            Ok(s) => s.trim().to_string(),
-            Err(message) => {
-                self.master.blocked = Some(message);
-                self.master_stop_listening(cx);
-                return false;
-            }
-        };
-        if self.master.dictating {
-            let text = dictation::composed(&self.master.dictation_prefix, &spoken);
-            let end = text.len();
-            self.master_input.update(cx, |s, cx| {
-                s.set_value(text, window, cx);
-                s.set_selected_range(end..end, cx);
-            });
-            return true;
-        }
-        self.master.live_text = spoken;
-        self.master.live_seq = self.master.live_seq.wrapping_add(1);
-        let seq = self.master.live_seq;
-        cx.notify();
-        if self.master.live_text.is_empty() {
-            return true;
-        }
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(SILENCE_MS)).await;
-            this.update_in(cx, |ws, window, cx| {
-                if ws.master.live_gen == session && ws.master.live_seq == seq && ws.master.voice_mode {
-                    let text = std::mem::take(&mut ws.master.live_text);
-                    ws.master_stop_listening(cx);
-                    ws.master_submit(text, true, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-        true
-    }
-
-    pub fn master_stop_listening(&mut self, cx: &mut Context<Self>) {
-        self.master.live = None;
-        self.master.live_gen = self.master.live_gen.wrapping_add(1);
-        self.master.live_text.clear();
-        if self.master.status == MasterStatus::Listening {
-            self.master.status = MasterStatus::Ready;
-        }
-        cx.notify();
     }
 
     // ---- settings ---------------------------------------------------------------------------
@@ -787,20 +840,22 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn set_master_call_sounds(&mut self, on: bool, cx: &mut Context<Self>) {
+        settings::persist(Settings { master_call_sounds: on, ..settings::current() });
+        cx.notify();
+    }
+
+    pub fn set_master_interrupt(&mut self, interrupt: Interrupt, cx: &mut Context<Self>) {
+        settings::persist(Settings { master_interrupt: interrupt, ..settings::current() });
+        if let Some(audio) = self.master.audio.as_ref() {
+            audio.set_barge_allowed(interrupt.barge_allowed(audio.voice_processing_active()));
+        }
+        cx.notify();
+    }
+
     pub fn set_master_cap(&mut self, cap: u64, cx: &mut Context<Self>) {
         settings::persist(Settings { master_daily_cap: cap, ..settings::current() });
         cx.notify();
-    }
-}
-
-impl MasterState {
-    fn queued_text_set(&mut self, ix: usize, text: String) {
-        self.queued.push((ix, text));
-    }
-
-    fn take_queued_text(&mut self, ix: usize) -> Option<String> {
-        let pos = self.queued.iter().position(|(i, _)| *i == ix)?;
-        Some(self.queued.remove(pos).1)
     }
 }
 
@@ -903,28 +958,12 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx))),
         );
 
-    let feed: AnyElement = if m.feed.is_empty() && m.live_text.is_empty() {
+    let feed: AnyElement = if m.feed.is_empty() {
         empty_state(cx).into_any_element()
     } else {
         let mut col = div().v_flex().gap_4().w_full().max_w(px(theme::CONTENT_MAX_W)).px_4().py_6();
         for (ix, item) in m.feed.iter().enumerate() {
             col = col.child(render_item(ws, ix, item, cx));
-        }
-        if !m.live_text.is_empty() {
-            col = col.child(
-                div().w_full().h_flex().justify_end().child(
-                    div()
-                        .max_w(relative(0.8))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(theme::RADIUS_USER_BUBBLE))
-                        .border_1()
-                        .border_color(theme::border())
-                        .text_size(px(theme::TEXT_CHAT))
-                        .text_color(theme::text_muted())
-                        .child(format!("{}…", m.live_text)),
-                ),
-            );
         }
         div()
             .id("master-feed")
@@ -935,31 +974,6 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             .items_center()
             .child(col)
             .into_any_element()
-    };
-
-    let hide_transcript = m.voice_mode && !m.call_transcript;
-    let feed: AnyElement = if hide_transcript {
-        div()
-            .size_full()
-            .v_flex()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .child(avatar::render_at(
-                AVATAR_KIND,
-                avatar::AvatarPose::default(),
-                m.cue(),
-                56.,
-            ))
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_UI))
-                    .text_color(theme::text_muted())
-                    .child(if m.call_muted { "Appel en cours · micro coupé" } else { "Appel en cours" }),
-            )
-            .into_any_element()
-    } else {
-        feed
     };
 
     let activity = crate::activity::master_live_activity(
@@ -983,7 +997,15 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             }
         }))
         .child(header)
-        .child(div().flex_1().min_h_0().flex().child(feed))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(feed)
+                .when(m.in_call() && !m.transcript_hidden, |d| d.child(crate::master_call::transcript_drawer(ws))),
+        )
         .when_some(activity, |d, activity| {
             d.child(
                 div()
@@ -1065,8 +1087,9 @@ fn empty_state(cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(div().pt_2().h_flex().flex_wrap().justify_center().gap_2().children(chips))
 }
 
-fn marker(id: (&'static str, usize), glyph: &str, lead: &str, pane: usize, title: &str, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let title = crate::session::one_line(title, 60);
+/// One-line chip; clickable (jumps to the pane) when `pane` is set.
+fn marker(id: (&'static str, usize), glyph: &str, lead: &str, pane: Option<usize>, detail: &str, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let detail = crate::session::one_line(detail, 90);
     div().w_full().h_flex().justify_center().child(
         div()
             .id(id)
@@ -1076,17 +1099,19 @@ fn marker(id: (&'static str, usize), glyph: &str, lead: &str, pane: usize, title
             .px_2()
             .h(px(24.))
             .rounded(px(theme::RADIUS_CONTROL))
-            .cursor_pointer()
             .text_size(px(theme::TEXT_SMALL))
             .text_color(theme::text_faint())
-            .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.master_open = false;
-                this.jump_to_pane(pane, window, cx);
-            }))
+            .when_some(pane, |d, pane| {
+                d.cursor_pointer()
+                    .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.master_open = false;
+                        this.jump_to_pane(pane, window, cx);
+                    }))
+            })
             .child(icon(glyph).size_3p5())
-            .child(lead.to_string())
-            .child(div().text_color(theme::text_muted()).child(format!("Agent {} · {title}", pane + 1))),
+            .when(!lead.is_empty(), |d| d.child(lead.to_string()))
+            .child(div().text_color(theme::text_muted()).child(detail)),
     )
 }
 
@@ -1185,13 +1210,13 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
                 .into_any_element()
         }
         FeedItem::Sent { pane, title } => {
-            marker(("master-sent", ix), "send", "Message envoyé →", *pane, title, cx).into_any_element()
+            marker(("master-sent", ix), "send", "Message envoyé →", Some(*pane), &format!("Agent {} · {title}", pane + 1), cx).into_any_element()
         }
         FeedItem::From { pane, title, text } => div()
             .w_full()
             .v_flex()
             .gap_1()
-            .child(marker(("master-from", ix), "corner-down-left", "Message de", *pane, title, cx))
+            .child(marker(("master-from", ix), "corner-down-left", "Message de", Some(*pane), &format!("Agent {} · {title}", pane + 1), cx))
             .child(
                 div()
                     .w_full()
@@ -1202,7 +1227,35 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
                     .child(div().max_w(px(560.)).text_center().child(text.clone())),
             )
             .into_any_element(),
-        FeedItem::Proposal { action, state } => proposal_card(ix, action, state, cx).into_any_element(),
+        FeedItem::Event { kind, pane, project, text } => {
+            let (glyph, lead) = match kind {
+                EventKind::Launched => ("zap", "Lancé"),
+                EventKind::Sent => ("send", "Message envoyé →"),
+                EventKind::Finished => ("check", "Terminé"),
+                EventKind::Waiting => ("shield-alert", "Attend"),
+                EventKind::CallEnded => ("audio-lines", ""),
+            };
+            let detail = match project {
+                Some(p) if *kind == EventKind::Launched => format!("{text} · {p}"),
+                _ => text.clone(),
+            };
+            marker(("master-event", ix), glyph, lead, *pane, &detail, cx).into_any_element()
+        }
+        FeedItem::Proposal { action, state, compact } => {
+            let project = match action {
+                MasterAction::Launch { project: Some(key), .. } => key
+                    .strip_prefix('P')
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| ws.projects.get(n.checked_sub(1)?))
+                    .map(|e| e.project.name.clone()),
+                _ => None,
+            };
+            if *compact {
+                proposal_chip(ix, action, state, project, cx).into_any_element()
+            } else {
+                proposal_card(ix, action, state, project, cx).into_any_element()
+            }
+        }
         FeedItem::Approval { pane, title, tool, description, request_id } => {
             let live = ws.panes.get(*pane).and_then(|p| p.read(cx).pending_approval()).as_deref() == Some(request_id.as_str());
             approval_card(ix, *pane, title, tool, description, live, cx).into_any_element()
@@ -1266,12 +1319,59 @@ fn ghost_button(id: (&'static str, usize), label: &'static str) -> Stateful<Div>
         .child(label)
 }
 
-fn proposal_card(ix: usize, action: &MasterAction, state: &ProposalState, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// One-line proposal for the voice call: « Proposition · titre · projet — dis « go » ».
+fn proposal_chip(ix: usize, action: &MasterAction, state: &ProposalState, project: Option<String>, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let title = match action {
+        MasterAction::Launch { title, .. } => title.clone(),
+        MasterAction::Send { pane, .. } => format!("message pour l'agent {}", pane + 1),
+    };
+    let launch = matches!(action, MasterAction::Launch { .. });
+    let label = format!(
+        "Proposition · {}{}",
+        crate::session::one_line(&title, 50),
+        project.map(|p| format!(" · {p}")).unwrap_or_default()
+    );
+    let row = div()
+        .w_full()
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .h(px(30.))
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(theme::text_muted());
+    match state {
+        ProposalState::Pending => row
+            .child(icon("zap").size_3p5().text_color(theme::amber()))
+            .child(label)
+            .child(div().text_color(theme::text_faint()).child("— dis « go »"))
+            .child(
+                primary_button(("master-run", ix), if launch { "Lancer" } else { "Envoyer" })
+                    .h(px(22.))
+                    .px_2()
+                    .on_click(cx.listener(move |this, _, window, cx| this.run_proposal(ix, false, window, cx))),
+            )
+            .child(
+                ghost_button(("master-cancel", ix), "Annuler")
+                    .h(px(22.))
+                    .px_2()
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_proposal(ix, cx))),
+            ),
+        ProposalState::Done { pane } => row
+            .text_color(theme::text_faint())
+            .child(icon("check").size_3p5().text_color(theme::green()))
+            .child(format!("{label} · agent {}", pane + 1)),
+        ProposalState::Cancelled => row.text_color(theme::text_faint()).child(format!("{label} · annulée")),
+    }
+}
+
+fn proposal_card(ix: usize, action: &MasterAction, state: &ProposalState, project: Option<String>, cx: &mut Context<Workspace>) -> impl IntoElement {
     let (head, title, prompt, launch) = match action {
-        MasterAction::Launch { kind, isolated, title, prompt } => (
+        MasterAction::Launch { kind, isolated, title, prompt, .. } => (
             format!(
-                "Nouvelle session {} · {}",
+                "Nouvelle session {}{} · {}",
                 theme::agent_name(*kind),
+                project.as_deref().map(|p| format!(" · {p}")).unwrap_or_default(),
                 if *isolated { "worktree isolée" } else { "dossier du projet" }
             ),
             title.clone(),
@@ -1415,10 +1515,17 @@ fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &
         })
 }
 
-fn call_icon_button(id: &'static str, glyph: &'static str, tip_text: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .tooltip(ui::tip(tip_text))
+fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let m = &ws.master;
+    let has_text = !ws.master_input.read(cx).value().trim().is_empty();
+    let in_call = m.in_call();
+    let phase = voice::call_bar_phase(in_call, m.call.as_ref().is_some_and(|c| c.muted));
+    let show_call = voice::call_bar_visible(phase);
+
+    // Opens the Master settings (model, voice, sounds, cap).
+    let plus = div()
+        .id("master-plus")
+        .tooltip(ui::tip("Réglages du Master"))
         .cursor_pointer()
         .size(px(28.))
         .flex_none()
@@ -1427,150 +1534,12 @@ fn call_icon_button(id: &'static str, glyph: &'static str, tip_text: &'static st
         .items_center()
         .justify_center()
         .hover(|d| d.bg(theme::bg_hover()))
-        .child(icon(glyph).size_3p5().text_color(theme::text_muted()))
-}
-
-fn dotted_meter(active: bool, muted: bool, tick: u64) -> impl IntoElement {
-    let mut row = div().h_flex().items_center().gap(px(3.)).flex_1().min_w_0().overflow_hidden();
-    for i in 0..18 {
-        let lit = if muted {
-            false
-        } else if active {
-            (tick + i as u64) % 3 != 0
-        } else {
-            i % 4 == 0
-        };
-        row = row.child(
-            div()
-                .size(px(3.))
-                .rounded_full()
-                .bg(if lit { theme::amber().opacity(0.85) } else { theme::white(0.18) }),
-        );
-    }
-    row
-}
-
-fn voice_call_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let m = &ws.master;
-    let phase = voice::call_bar_phase(m.voice_mode, m.call_muted);
-    let elapsed = m.call_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-    let timer = voice::format_call_timer(elapsed);
-    let meter_active = matches!(phase, voice::CallBarPhase::Active)
-        && matches!(m.status, MasterStatus::Listening | MasterStatus::Speaking);
-    let tick = elapsed;
-
-    div()
-        .id("master-call-bar")
-        .w_full()
-        .h(px(40.))
-        .px(px(10.))
-        .rounded(px(20.))
-        .bg(theme::bg_surface())
-        .border_1()
-        .border_color(theme::border())
-        .h_flex()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .flex_none()
-                .size(px(22.))
-                .rounded_full()
-                .overflow_hidden()
-                .child(avatar::render_at(
-                    AVATAR_KIND,
-                    avatar::AvatarPose::default(),
-                    m.cue(),
-                    22.,
-                )),
-        )
-        .child(dotted_meter(meter_active, m.call_muted, tick))
-        .child(
-            div()
-                .flex_none()
-                .h(px(22.))
-                .px_2()
-                .rounded_full()
-                .bg(theme::amber().opacity(0.18))
-                .h_flex()
-                .items_center()
-                .font_family(theme::MONO)
-                .text_size(px(theme::TEXT_TINY))
-                .text_color(theme::amber())
-                .child(timer),
-        )
-        .child(
-            div()
-                .flex_none()
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    call_icon_button("master-call-settings", "settings", "Réglages du Master")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.master.popover_open = !this.master.popover_open;
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    call_icon_button(
-                        "master-call-transcript",
-                        "file-text",
-                        if m.call_transcript { "Masquer la transcription" } else { "Afficher la transcription" },
-                    )
-                    .when(!m.call_transcript, |d| d.bg(theme::bg_selected()))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_master_call_transcript(cx))),
-                )
-                .child(
-                    call_icon_button(
-                        "master-call-mute",
-                        "mic",
-                        if m.call_muted { "Réactiver le micro" } else { "Couper le micro" },
-                    )
-                    .when(m.call_muted, |d| d.bg(theme::red().opacity(0.2)))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_master_mute(window, cx))),
-                )
-                .child(
-                    div()
-                        .id("master-call-hangup")
-                        .tooltip(ui::tip("Raccrocher"))
-                        .cursor_pointer()
-                        .size(px(28.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(theme::red())
-                        .h_flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|d| d.opacity(0.88))
-                        .on_click(cx.listener(|this, _, window, cx| this.hangup_master_call(window, cx)))
-                        .child(icon("x").size_3p5().text_color(theme::on_primary())),
-                ),
-        )
-}
-
-fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let m = &ws.master;
-    let has_text = !ws.master_input.read(cx).value().trim().is_empty();
-    let dictating = m.is_listening() && m.dictating;
-    let phase = voice::call_bar_phase(m.voice_mode, m.call_muted);
-    let show_call = voice::call_bar_visible(phase);
-
-    let plus = div()
-        .id("master-plus")
-        .tooltip(ui::tip(if dictating { "Arrêter la dictée" } else { "Dicter" }))
-        .cursor_pointer()
-        .size(px(28.))
-        .flex_none()
-        .rounded_full()
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .when(dictating, |d| d.bg(theme::red()))
-        .when(!dictating, |d| d.hover(|d| d.bg(theme::bg_hover())))
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_master_dictation(window, cx)))
-        .child(icon("plus").size_4().text_color(if dictating { theme::on_primary() } else { theme::text_muted() }));
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.master.popover_open = !this.master.popover_open;
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .child(icon("plus").size_4().text_color(theme::text_muted()));
 
     let action = if has_text {
         div()
@@ -1591,25 +1560,17 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     } else {
         div()
             .id("master-voice-mode")
-            .tooltip(ui::tip(if m.voice_mode {
-                "Appel vocal en cours"
-            } else {
-                "Démarrer un appel vocal"
-            }))
+            .tooltip(ui::tip(if in_call { "Raccrocher" } else { "Démarrer un appel vocal" }))
             .cursor_pointer()
             .size(px(32.))
             .flex_none()
             .rounded_full()
-            .bg(theme::amber())
+            .bg(if in_call { theme::red() } else { theme::amber() })
             .h_flex()
             .items_center()
             .justify_center()
             .hover(|d| d.opacity(0.88))
-            .on_click(cx.listener(|this, _, window, cx| {
-                if !this.master.voice_mode {
-                    this.toggle_master_voice_mode(window, cx);
-                }
-            }))
+            .on_click(cx.listener(|this, _, window, cx| this.master_call_toggle(window, cx)))
             .child(icon("mic").size_4().text_color(theme::on_primary()))
             .into_any_element()
     };
@@ -1641,7 +1602,7 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .w_full()
         .v_flex()
         .gap(px(6.))
-        .when(show_call, |d| d.child(voice_call_bar(ws, cx)))
+        .when(show_call, |d| d.child(crate::master_call::voice_call_bar(ws, cx)))
         .child(pill)
         .when_some(m.blocked.clone(), |d, message| {
             d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
@@ -1695,6 +1656,22 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
             let this = cx.entity().downgrade();
             move |ix, _, cx| {
                 this.update(cx, |ws, cx| ws.set_master_speed(voice::SPEEDS[ix], cx)).ok();
+            }
+        },
+    );
+
+    let interrupt_ids: [&'static str; 3] = ["int-0", "int-1", "int-2"];
+    let interrupt_labels: [&'static str; 3] = ["Auto", "Casque", "Désactivé"];
+    let interrupts = ui::segmented_text(
+        Interrupt::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, v)| ui::TextSegment { id: interrupt_ids[i], label: interrupt_labels[i], active: *v == s.master_interrupt })
+            .collect(),
+        {
+            let this = cx.entity().downgrade();
+            move |ix, _, cx| {
+                this.update(cx, |ws, cx| ws.set_master_interrupt(Interrupt::ALL[ix], cx)).ok();
             }
         },
     );
@@ -1757,6 +1734,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
     }
 
     let announce = s.master_announce;
+    let call_sounds = s.master_call_sounds;
     div()
         .v_flex()
         .gap_4()
@@ -1819,9 +1797,89 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
         )
         .child(
             div()
+                .id("master-call-sounds")
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.set_master_call_sounds(!call_sounds, cx)))
+                .child(section("Sons d'appel", Some("Un petit son au début et à la fin d'un appel avec le Master.".into())))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(if call_sounds { theme::green() } else { theme::text_muted() })
+                        .child(if call_sounds { "Activés" } else { "Désactivés" }),
+                ),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_2()
+                .child(section(
+                    "Interrompre le Master",
+                    Some("Lui couper la parole en appel. Auto : quand l'annulation d'écho est active. Casque : toujours.".into()),
+                ))
+                .child(interrupts),
+        )
+        .child(
+            div()
                 .v_flex()
                 .gap_2()
                 .child(section("Plafond quotidien", Some("Au-delà, le Master n'exécute plus que les ordres directs (0 token).".into())))
                 .child(caps),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports: a glob would pull in gpui's own `test` attribute.
+    use super::{sink, turn_of, EventKind, FeedItem, MasterAction, ProposalState, Sink};
+    use crate::call::Speaker;
+
+    fn user() -> FeedItem {
+        FeedItem::User { text: "lance un agent".into(), spoken: true }
+    }
+    fn master() -> FeedItem {
+        FeedItem::Master { text: "Compris.".into(), tokens: 0, model: None, spoken_ms: None }
+    }
+    fn event(kind: EventKind) -> FeedItem {
+        FeedItem::Event { kind, pane: Some(0), project: None, text: "Agent 1".into() }
+    }
+
+    #[test]
+    fn in_a_call_turns_go_to_the_transcript() {
+        assert_eq!(sink(true, &user()), Sink::Transcript);
+        assert_eq!(sink(true, &master()), Sink::Transcript);
+    }
+
+    #[test]
+    fn in_a_call_actionable_items_stay_in_the_feed() {
+        let action = MasterAction::Send { pane: 0, prompt: "go".into() };
+        for item in [
+            event(EventKind::Launched),
+            event(EventKind::CallEnded),
+            FeedItem::Error("boom".into()),
+            FeedItem::Approval { pane: 0, title: "t".into(), tool: "Bash".into(), description: String::new(), request_id: "r".into() },
+            FeedItem::Proposal { action: action.clone(), state: ProposalState::Pending, compact: true },
+            FeedItem::Proposal { action, state: ProposalState::Pending, compact: false },
+        ] {
+            assert_eq!(sink(true, &item), Sink::Feed, "{item:?}");
+        }
+    }
+
+    #[test]
+    fn outside_a_call_everything_is_in_the_feed() {
+        for item in [user(), master(), event(EventKind::Finished)] {
+            assert_eq!(sink(false, &item), Sink::Feed);
+        }
+    }
+
+    #[test]
+    fn only_spoken_items_have_a_turn() {
+        assert_eq!(turn_of(&user()).map(|t| t.who), Some(Speaker::User));
+        assert_eq!(turn_of(&master()).map(|t| t.who), Some(Speaker::Master));
+        assert!(turn_of(&event(EventKind::Sent)).is_none());
+    }
 }
