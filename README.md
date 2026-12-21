@@ -1,6 +1,19 @@
-# AgentDeck
+<p align="center">
+  <img src="assets/AgentDeck-1024.png" alt="AgentDeck" width="96" />
+</p>
 
-Native macOS desktop cockpit for local AI coding CLIs (Claude Code & Codex), built with Rust and GPUI.
+<h1 align="center">AgentDeck</h1>
+
+<p align="center">
+  Native macOS desktop cockpit for local AI coding CLIs (Claude Code &amp; Codex), built with Rust and GPUI.
+</p>
+
+<p align="center">
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple&logoColor=white" />
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white" />
+  <img alt="GPUI" src="https://img.shields.io/badge/UI-GPUI-0A66C2" />
+  <img alt="PRs Welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen" />
+</p>
 
 ## Design Principles
 
@@ -95,3 +108,14 @@ cargo run -p agentdeck-app
 # Workspace tests
 cargo test --workspace
 ```
+
+## Contributing
+
+AgentDeck is **open source**. External contributors are welcome — fork the repo and open a Pull Request.
+
+1. **Fork** [gubgub63/MyAgentApp](https://github.com/gubgub63/MyAgentApp)
+2. **Clone** your fork and create a branch: `git checkout -b my-feature`
+3. Make your changes, then run `cargo test --workspace`
+4. **Push** and open a Pull Request against `main`
+
+Keep PRs focused. Prefer verifying behavior against the crates under `crates/` and the notes in [`docs/PROTOCOLS.md`](docs/PROTOCOLS.md).
