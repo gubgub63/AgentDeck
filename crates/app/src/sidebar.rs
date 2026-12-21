@@ -10,7 +10,7 @@ use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::avatar::{self, AvatarPose};
+use crate::avatar;
 use crate::data::relative_time;
 use crate::session::Status;
 use crate::theme;
@@ -19,8 +19,10 @@ use crate::workspace::{DragSidebar, ProjectEntry, Workspace};
 
 /// Conversations shown per project until "Show more" is clicked.
 const COLLAPSED_LIMIT: usize = 5;
-const ROW_H: f32 = 30.0;
-pub const CHAT_ROW_H: f32 = 52.0;
+pub const PROJECT_ROW_H: f32 = 52.0;
+pub const CHAT_ROW_H: f32 = 30.0;
+/// Left indent of the chat rows and notes under their project.
+const CHAT_INDENT: f32 = 22.0;
 /// "Loading…", "No chats yet" and "Show more" lines under a project.
 const NOTE_ROW_H: f32 = 28.0;
 pub const SETTINGS_ROW_H: f32 = 30.0;
@@ -56,16 +58,21 @@ fn chat_limit(entry: &ProjectEntry, query: &str) -> usize {
     if entry.show_all || !query.is_empty() { usize::MAX } else { COLLAPSED_LIMIT }
 }
 
-/// Ids of the conversation rows currently listed (expanded projects, filter, "Show more").
-pub fn visible_chat_ids(ws: &Workspace, cx: &App) -> Vec<String> {
+/// Avatar key of a project row (see [`avatar::project_avatar_key`]).
+pub fn project_key(entry: &ProjectEntry) -> String {
+    avatar::project_avatar_key(&entry.project.path.to_string_lossy(), &entry.project.name)
+}
+
+/// Avatar keys of the project rows currently listed (sidebar filter applied).
+pub fn visible_project_keys(ws: &Workspace, cx: &App) -> Vec<String> {
     let query = ws.query(cx);
     ws.projects
         .iter()
-        .filter(|e| !query.is_empty() || e.expanded)
-        .flat_map(|e| {
-            let (_, matching) = matching_chats(e, &query);
-            matching.into_iter().take(chat_limit(e, &query)).map(|c| c.id.clone()).collect::<Vec<_>>()
+        .filter(|e| {
+            let (name_match, matching) = matching_chats(e, &query);
+            query.is_empty() || name_match || !matching.is_empty()
         })
+        .map(project_key)
         .collect()
 }
 
@@ -199,17 +206,22 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         let show_actions = ws.hovered_project == Some(pi) || ws.sidebar_menu_project == Some(pi);
         let open = if query.is_empty() { entry.expanded } else { true };
         let count = entry.conversations.len();
+        let key = project_key(entry);
+        let hover_key = key.clone();
+        let move_key = key.clone();
+        let bounds_key = key.clone();
+        let bounds = ws.avatar_bounds.clone();
 
         let row = div()
             .id(("project", pi))
             .relative()
             .h_flex()
             .items_center()
-            .gap_1p5()
-            .h(px(ROW_H))
-            .pl_2()
-            .pr_2()
-            .rounded(px(theme::RADIUS_CONTROL))
+            .h(px(PROJECT_ROW_H))
+            .py(px(9.))
+            .px(px(10.))
+            .gap(px(10.))
+            .rounded(px(theme::RADIUS_CARD))
             .cursor_pointer()
             .hover(|d| d.bg(theme::bg_hover()))
             .on_hover(cx.listener(move |this, hovered, _, cx| {
@@ -218,13 +230,29 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 } else if this.hovered_project == Some(pi) {
                     this.set_hovered_project(None, cx);
                 }
+                this.avatar_hover(&hover_key, *hovered, cx);
             }))
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                this.avatar_look_at(&move_key, ev.position, cx)
+            }))
+            // Folding or unfolding also winks the project's avatar (see `toggle_project`).
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pi, cx)))
             .child(
-                icon(if open { "chevron-down" } else { "chevron-right" })
-                    .size_3()
-                    .text_color(theme::text_faint())
-                    .flex_none(),
+                div()
+                    .relative()
+                    .flex_none()
+                    .size(px(avatar::AVATAR_SIZE))
+                    .child(avatar::render(avatar::avatar_for_key(&key), ws.avatar_pose(&key)))
+                    .child(
+                        canvas(
+                            move |b, _, _| {
+                                bounds.borrow_mut().insert(bounds_key, b);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
             )
             .child(
                 div()
@@ -233,8 +261,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     .truncate()
                     .when(show_actions, |d| d.pr(px(ACTION_SLOT_W)))
                     .text_size(px(theme::TEXT_UI))
-                    .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .text_color(if selected { theme::text() } else { theme::text_muted() })
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected || open { theme::text() } else { theme::text_muted() })
                     .child(entry.project.name.clone()),
             )
             .when(count > 0 && !show_actions, |d| {
@@ -278,7 +306,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             if matching.is_empty() {
                 block = block.child(
                     div()
-                        .pl(px(12.))
+                        .pl(px(CHAT_INDENT))
                         .h(px(NOTE_ROW_H))
                         .h_flex()
                         .items_center()
@@ -299,18 +327,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 let awaiting = waiting.contains(&conv.id);
                 let failed = errored.contains(&conv.id);
                 let pane_badge = pane_of.iter().find(|(id, _)| id == &conv.id).map(|(_, n)| *n);
-                let path = entry.project.path.to_string_lossy();
-                let avatar_key = if path.is_empty() { conv.id.as_str() } else { path.as_ref() };
                 block = block.child(conversation_row(
                     pi,
                     ci,
                     conv,
-                    RowIdentity {
-                        project_name: &entry.project.name,
-                        avatar: avatar::avatar_for_key(avatar_key),
-                        pose: ws.avatar_pose(&conv.id),
-                        bounds: ws.avatar_bounds.clone(),
-                    },
                     ChatRowState {
                         current,
                         busy,
@@ -334,7 +354,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .h(px(NOTE_ROW_H))
                         .h_flex()
                         .items_center()
-                        .pl(px(12.))
+                        .pl(px(CHAT_INDENT))
                         .rounded(px(theme::RADIUS_CONTROL))
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
@@ -424,94 +444,42 @@ struct ChatRowState {
     show_pane_badge: bool,
 }
 
-/// Who the row belongs to: project label and its avatar.
-struct RowIdentity<'a> {
-    project_name: &'a str,
-    avatar: avatar::AvatarKind,
-    pose: AvatarPose,
-    bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
-}
-
-/// Conversation under a project: avatar, title over "project · agent · time",
-/// then one discreet status on the right.
+/// Compact conversation line under its project: title, then one discreet status and
+/// the relative time on the right.
 fn conversation_row(
     pi: usize,
     ci: usize,
     conv: &ConversationSummary,
-    who: RowIdentity,
     state: ChatRowState,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let c = conv.clone();
     let current = state.current;
-    let hover_id = conv.id.clone();
-    let move_id = conv.id.clone();
-    let bounds_id = conv.id.clone();
-    let bounds = who.bounds;
-    let subtitle = format!(
-        "{} · {} · {}",
-        who.project_name,
-        theme::agent_name(conv.agent),
-        relative_time(conv.updated_at_ms)
-    );
     div()
         .id(("conv", pi * 10_000 + ci))
         .h_flex()
         .items_center()
-        .gap(px(10.))
+        .gap_2()
         .h(px(CHAT_ROW_H))
-        .py(px(9.))
-        .px(px(12.))
-        .rounded(px(theme::RADIUS_CARD))
+        .pl(px(CHAT_INDENT))
+        .pr_2()
+        .rounded(px(theme::RADIUS_CONTROL))
         .cursor_pointer()
         .when(current, |d| d.bg(theme::bg_selected()))
         .hover(|d| d.bg(if current { theme::bg_selected() } else { theme::bg_hover() }))
         .tooltip(ui::tip(theme::agent_name(conv.agent)))
-        .on_hover(cx.listener(move |this, hovered, _, cx| this.avatar_hover(&hover_id, *hovered, cx)))
-        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-            this.avatar_look_at(&move_id, ev.position, cx)
-        }))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_conversation(pi, c.clone(), window, cx)
         }))
         .child(
             div()
-                .relative()
-                .flex_none()
-                .size(px(avatar::AVATAR_SIZE))
-                .child(avatar::render(who.avatar, who.pose))
-                .child(
-                    canvas(
-                        move |b, _, _| {
-                            bounds.borrow_mut().insert(bounds_id, b);
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                ),
-        )
-        .child(
-            div()
-                .v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme::TEXT_UI))
-                        .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                        .text_color(if current { theme::text() } else { theme::text_muted() })
-                        .child(conv.title.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme::TEXT_TINY))
-                        .text_color(theme::text_faint())
-                        .child(subtitle),
-                ),
+                .truncate()
+                .text_size(px(theme::TEXT_UI))
+                .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                .text_color(if current { theme::text() } else { theme::text_muted() })
+                .child(conv.title.clone()),
         )
         .child(
             div()
@@ -551,7 +519,13 @@ fn conversation_row(
                             .text_color(theme::text_faint())
                             .child(n.to_string())
                     }))
-                }),
+                })
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child(relative_time(conv.updated_at_ms)),
+                ),
         )
 }
 
@@ -658,7 +632,9 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn sidebar_row_metrics_and_usage_card_clearance() {
-        assert_eq!(CHAT_ROW_H, 52.0);
+        assert_eq!(PROJECT_ROW_H, 52.0);
+        assert_eq!(CHAT_ROW_H, 30.0);
+        assert!(CHAT_ROW_H < PROJECT_ROW_H);
         assert_eq!(avatar::AVATAR_SIZE, 34.0);
         assert!(usage::USAGE_CARD_BOTTOM > usage::footer_height() + SETTINGS_ROW_H + SETTINGS_MB);
     }

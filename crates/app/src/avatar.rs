@@ -87,6 +87,11 @@ pub fn avatar_for_key(key: &str) -> AvatarKind {
     AvatarKind::ALL[(fnv1a64(key.as_bytes()) % 6) as usize]
 }
 
+/// Avatar and animation key of a project: its path, or its name when the path is empty.
+pub fn project_avatar_key(path: &str, name: &str) -> String {
+    if path.is_empty() { name.to_string() } else { path.to_string() }
+}
+
 // ---- geometry ---------------------------------------------------------------------------
 
 type Pt = (f32, f32);
@@ -428,6 +433,18 @@ mod tests {
         for kind in AvatarKind::ALL {
             assert!(seen.contains(&kind), "{kind:?} never produced");
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn project_avatar_key_uses_path_or_falls_back_to_name() {
+        let path = "/Users/me/Projects/MyAgentApp";
+        assert_eq!(project_avatar_key(path, "MyAgentApp"), path);
+        assert_eq!(project_avatar_key(path, "Renamed"), path);
+        assert_eq!(project_avatar_key("", "MyAgentApp"), "MyAgentApp");
+        assert_eq!(
+            avatar_for_key(&project_avatar_key(path, "a")),
+            avatar_for_key(&project_avatar_key(path, "b"))
+        );
     }
 
     #[core::prelude::v1::test]

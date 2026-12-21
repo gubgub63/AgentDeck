@@ -98,7 +98,8 @@ pub struct Workspace {
     pub alpha_slider: Entity<SliderState>,
     /// Panes waiting for `/usage`: the summary is posted once that agent's fetch ends.
     usage_waiters: Vec<(WeakEntity<ChatPane>, AgentKind)>,
-    /// Animation state of the sidebar avatars on screen, keyed by conversation id.
+    /// Animation state of the sidebar project avatars on screen, keyed by project key
+    /// (`avatar::project_avatar_key`).
     pub avatar_anim: HashMap<String, AvatarAnimState>,
     /// Last painted bounds of each visible avatar, for gaze tracking.
     pub avatar_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -127,8 +128,11 @@ impl Workspace {
                     }
                 }
                 PaneEvent::Activity(path) => {
-                    if let Some(id) = pane.read(cx).session_id() {
-                        this.trigger_avatar_wink(&id, cx);
+                    let path_buf = PathBuf::from(path);
+                    if let Some(key) =
+                        this.projects.iter().find(|e| e.project.path == path_buf).map(sidebar::project_key)
+                    {
+                        this.trigger_avatar_wink(&key, cx);
                     }
                     this.remember_pane_conversation(pane, cx);
                     this.reload_path(PathBuf::from(path), cx);
@@ -373,6 +377,7 @@ impl Workspace {
         if let Some(e) = self.projects.get_mut(ix) {
             e.expanded = !e.expanded;
         }
+        self.wink_project(ix, cx);
         self.select(ix, cx);
     }
 
@@ -460,7 +465,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.trigger_avatar_wink(&conv.id, cx);
+        self.wink_project(project_ix, cx);
         self.select(project_ix, cx);
         let pane = self.panes[self.focused].clone();
         let kind = conv.agent;
@@ -473,15 +478,24 @@ impl Workspace {
         self.avatar_epoch.elapsed().as_millis() as u64
     }
 
+    fn wink_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(key) = self.projects.get(ix).map(sidebar::project_key) {
+            self.trigger_avatar_wink(&key, cx);
+        }
+    }
+
     pub fn avatar_pose(&self, id: &str) -> AvatarPose {
         let now = self.avatar_now_ms();
         self.avatar_anim.get(id).map(|s| s.pose(now)).unwrap_or_default()
     }
 
-    /// One state per visible row; nothing runs once the sidebar shows no chat.
+    /// One state per visible project row; nothing runs once the sidebar shows no project.
     fn sync_avatars(&mut self, cx: &mut Context<Self>) {
-        let ids: HashSet<String> =
-            if self.sidebar_visible { sidebar::visible_chat_ids(self, cx).into_iter().collect() } else { HashSet::new() };
+        let ids: HashSet<String> = if self.sidebar_visible {
+            sidebar::visible_project_keys(self, cx).into_iter().collect()
+        } else {
+            HashSet::new()
+        };
         self.avatar_anim.retain(|id, _| ids.contains(id));
         self.avatar_bounds.borrow_mut().retain(|id, _| ids.contains(id));
         let now = self.avatar_now_ms();
@@ -563,7 +577,7 @@ impl Workspace {
         self.wake_avatars_if_idle(cx);
     }
 
-    /// Click or send: wink + small bounce on that conversation's avatar.
+    /// Fold/unfold, open or activity: wink + small bounce on that project's avatar.
     pub fn trigger_avatar_wink(&mut self, id: &str, cx: &mut Context<Self>) {
         let now = self.avatar_now_ms();
         self.avatar_anim
