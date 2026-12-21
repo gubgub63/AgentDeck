@@ -10,21 +10,22 @@ use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::avatar::{self, AvatarPose};
 use crate::data::relative_time;
 use crate::session::Status;
 use crate::theme;
 use crate::ui::{self, icon};
-use crate::workspace::{DragSidebar, Workspace};
+use crate::workspace::{DragSidebar, ProjectEntry, Workspace};
 
 /// Conversations shown per project until "Show more" is clicked.
 const COLLAPSED_LIMIT: usize = 5;
 const ROW_H: f32 = 30.0;
-const CHAT_ROW_H: f32 = 28.0;
+pub const CHAT_ROW_H: f32 = 52.0;
+/// "Loading…", "No chats yet" and "Show more" lines under a project.
+const NOTE_ROW_H: f32 = 28.0;
 pub const SETTINGS_ROW_H: f32 = 30.0;
 pub const SETTINGS_MB: f32 = 8.0;
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
-/// Nested chats start under the project name (chevron + gap).
-const CHAT_INDENT: f32 = 26.0;
 const ACTION_SLOT_W: f32 = 44.0;
 
 /// Icon + label row of the top actions (New chat, Search).
@@ -38,6 +39,34 @@ fn action_row(name: &str) -> Div {
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .child(icon(name).size_4().flex_none())
+}
+
+/// Conversations of a project matching the sidebar filter.
+fn matching_chats<'a>(entry: &'a ProjectEntry, query: &str) -> (bool, Vec<&'a ConversationSummary>) {
+    let name_match = query.is_empty() || entry.project.name.to_lowercase().contains(query);
+    let matching = entry
+        .conversations
+        .iter()
+        .filter(|c| query.is_empty() || name_match || c.title.to_lowercase().contains(query))
+        .collect();
+    (name_match, matching)
+}
+
+fn chat_limit(entry: &ProjectEntry, query: &str) -> usize {
+    if entry.show_all || !query.is_empty() { usize::MAX } else { COLLAPSED_LIMIT }
+}
+
+/// Ids of the conversation rows currently listed (expanded projects, filter, "Show more").
+pub fn visible_chat_ids(ws: &Workspace, cx: &App) -> Vec<String> {
+    let query = ws.query(cx);
+    ws.projects
+        .iter()
+        .filter(|e| !query.is_empty() || e.expanded)
+        .flat_map(|e| {
+            let (_, matching) = matching_chats(e, &query);
+            matching.into_iter().take(chat_limit(e, &query)).map(|c| c.id.clone()).collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -160,12 +189,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
 
     let mut shown = 0;
     for (pi, entry) in ws.projects.iter().enumerate() {
-        let name_match = query.is_empty() || entry.project.name.to_lowercase().contains(&query);
-        let matching: Vec<_> = entry
-            .conversations
-            .iter()
-            .filter(|c| query.is_empty() || name_match || c.title.to_lowercase().contains(&query))
-            .collect();
+        let (name_match, matching) = matching_chats(entry, &query);
         if !query.is_empty() && !name_match && matching.is_empty() {
             continue;
         }
@@ -250,12 +274,12 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         let mut block = div().v_flex().gap_px().child(row);
 
         if open {
-            let limit = if entry.show_all || !query.is_empty() { usize::MAX } else { COLLAPSED_LIMIT };
+            let limit = chat_limit(entry, &query);
             if matching.is_empty() {
                 block = block.child(
                     div()
-                        .pl(px(CHAT_INDENT + 20.))
-                        .h(px(CHAT_ROW_H))
+                        .pl(px(12.))
+                        .h(px(NOTE_ROW_H))
                         .h_flex()
                         .items_center()
                         .text_size(px(theme::TEXT_SMALL))
@@ -275,10 +299,18 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 let awaiting = waiting.contains(&conv.id);
                 let failed = errored.contains(&conv.id);
                 let pane_badge = pane_of.iter().find(|(id, _)| id == &conv.id).map(|(_, n)| *n);
+                let path = entry.project.path.to_string_lossy();
+                let avatar_key = if path.is_empty() { conv.id.as_str() } else { path.as_ref() };
                 block = block.child(conversation_row(
                     pi,
                     ci,
                     conv,
+                    RowIdentity {
+                        project_name: &entry.project.name,
+                        avatar: avatar::avatar_for_key(avatar_key),
+                        pose: ws.avatar_pose(&conv.id),
+                        bounds: ws.avatar_bounds.clone(),
+                    },
                     ChatRowState {
                         current,
                         busy,
@@ -299,10 +331,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 block = block.child(
                     div()
                         .id(("more", pi))
-                        .h(px(CHAT_ROW_H))
+                        .h(px(NOTE_ROW_H))
                         .h_flex()
                         .items_center()
-                        .pl(px(CHAT_INDENT + 20.))
+                        .pl(px(12.))
                         .rounded(px(theme::RADIUS_CONTROL))
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
@@ -392,90 +424,135 @@ struct ChatRowState {
     show_pane_badge: bool,
 }
 
-/// Nested conversation under a project. Agent identity is a quiet C/X mark;
-/// working and approval stay as discreet status, never a colored agent dot.
+/// Who the row belongs to: project label and its avatar.
+struct RowIdentity<'a> {
+    project_name: &'a str,
+    avatar: avatar::AvatarKind,
+    pose: AvatarPose,
+    bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
+}
+
+/// Conversation under a project: avatar, title over "project · agent · time",
+/// then one discreet status on the right.
 fn conversation_row(
     pi: usize,
     ci: usize,
     conv: &ConversationSummary,
+    who: RowIdentity,
     state: ChatRowState,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let c = conv.clone();
     let current = state.current;
+    let hover_id = conv.id.clone();
+    let move_id = conv.id.clone();
+    let bounds_id = conv.id.clone();
+    let bounds = who.bounds;
+    let subtitle = format!(
+        "{} · {} · {}",
+        who.project_name,
+        theme::agent_name(conv.agent),
+        relative_time(conv.updated_at_ms)
+    );
     div()
         .id(("conv", pi * 10_000 + ci))
         .h_flex()
         .items_center()
-        .gap_2()
+        .gap(px(10.))
         .h(px(CHAT_ROW_H))
-        .pl(px(CHAT_INDENT))
-        .pr_2()
-        .rounded(px(theme::RADIUS_CONTROL))
+        .py(px(9.))
+        .px(px(12.))
+        .rounded(px(theme::RADIUS_CARD))
         .cursor_pointer()
         .when(current, |d| d.bg(theme::bg_selected()))
         .hover(|d| d.bg(if current { theme::bg_selected() } else { theme::bg_hover() }))
         .tooltip(ui::tip(theme::agent_name(conv.agent)))
+        .on_hover(cx.listener(move |this, hovered, _, cx| this.avatar_hover(&hover_id, *hovered, cx)))
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            this.avatar_look_at(&move_id, ev.position, cx)
+        }))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_conversation(pi, c.clone(), window, cx)
         }))
-        .child(conversation_lead(conv.agent, &state))
         .child(
             div()
+                .relative()
+                .flex_none()
+                .size(px(avatar::AVATAR_SIZE))
+                .child(avatar::render(who.avatar, who.pose))
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            bounds.borrow_mut().insert(bounds_id, b);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
+        .child(
+            div()
+                .v_flex()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(theme::TEXT_SMALL))
-                .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .text_color(if current { theme::text() } else { theme::text_muted() })
-                .child(conv.title.clone()),
+                .gap(px(2.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme::TEXT_UI))
+                        .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .text_color(if current { theme::text() } else { theme::text_muted() })
+                        .child(conv.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child(subtitle),
+                ),
         )
-        .when(state.awaiting, |d| {
-            d.child(ui::badge("!", theme::text_muted()))
-        })
-        .when(state.show_pane_badge, |d| {
-            d.children(state.pane_badge.map(|n| {
-                div()
-                    .font_family(theme::MONO)
-                    .text_size(px(theme::TEXT_TINY))
-                    .text_color(theme::text_faint())
-                    .child(n.to_string())
-            }))
-        })
         .child(
             div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
                 .flex_none()
-                .font_family(theme::MONO)
-                .text_size(px(theme::TEXT_TINY))
-                .text_color(theme::text_faint())
-                .child(relative_time(conv.updated_at_ms)),
+                .child(if state.awaiting {
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::amber())
+                        .text_color(theme::amber())
+                        .text_size(px(theme::TEXT_TINY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Valider")
+                        .into_any_element()
+                } else if state.busy {
+                    div()
+                        .size(px(10.))
+                        .child(Spinner::new().xsmall().color(theme::text_muted()))
+                        .into_any_element()
+                } else if state.failed {
+                    icon("circle-alert").size(px(12.)).text_color(theme::red()).into_any_element()
+                } else if current {
+                    div().size(px(6.)).rounded_full().bg(theme::blue()).into_any_element()
+                } else {
+                    div().into_any_element()
+                })
+                .when(state.show_pane_badge, |d| {
+                    d.children(state.pane_badge.map(|n| {
+                        div()
+                            .font_family(theme::MONO)
+                            .text_size(px(theme::TEXT_TINY))
+                            .text_color(theme::text_faint())
+                            .child(n.to_string())
+                    }))
+                }),
         )
-}
-
-/// 12px leading slot: muted agent letter, or a quiet status glyph.
-fn conversation_lead(agent: AgentKind, state: &ChatRowState) -> impl IntoElement {
-    div()
-        .flex_none()
-        .size(px(12.))
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .child(if state.busy {
-            div()
-                .size(px(10.))
-                .child(Spinner::new().xsmall().color(theme::text_muted()))
-                .into_any_element()
-        } else if state.failed {
-            icon("circle-alert").size(px(11.)).text_color(theme::text_muted()).into_any_element()
-        } else {
-            div()
-                .font_family(theme::MONO)
-                .text_size(px(10.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if state.current { theme::text_muted() } else { theme::text_faint() })
-                .child(theme::agent_letter(agent))
-                .into_any_element()
-        })
 }
 
 /// "New chat" row with an agent choice, targeting the focused pane and the selected project.
@@ -572,4 +649,17 @@ fn project_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .ok();
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage;
+
+    #[core::prelude::v1::test]
+    fn sidebar_row_metrics_and_usage_card_clearance() {
+        assert_eq!(CHAT_ROW_H, 52.0);
+        assert_eq!(avatar::AVATAR_SIZE, 34.0);
+        assert!(usage::USAGE_CARD_BOTTOM > usage::footer_height() + SETTINGS_ROW_H + SETTINGS_MB);
+    }
 }

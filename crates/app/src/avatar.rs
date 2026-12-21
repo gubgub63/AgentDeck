@@ -1,0 +1,538 @@
+//! Flat AgentDeck mini-avatars: six vector silhouettes with asymmetric ovoid eyes,
+//! a deterministic key → avatar mapping and a pure, GPUI-free animation state machine.
+
+use std::f32::consts::PI;
+
+use gpui_kit::*;
+
+pub const AVATAR_SIZE: f32 = 34.0;
+/// Eye fill, readable on both the dark (#161513) and light (#FCFBF9) themes.
+pub const EYE_COLOR: u32 = 0x191614;
+
+pub const BLINK_MIN_MS: u64 = 3_000;
+pub const BLINK_MAX_MS: u64 = 6_000;
+pub const BLINK_DURATION_MS: u64 = 140;
+pub const GAZE_MAX_PX: f32 = 2.5;
+pub const GAZE_SMOOTH_MS: f32 = 120.0;
+pub const WINK_DURATION_MS: u64 = 240;
+pub const WINK_MAX_TILT_DEG: f32 = 6.0;
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+const GAZE_SNAP_PX: f32 = 0.02;
+const EYE_STEPS: usize = 48;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AvatarKind {
+    Arch,
+    Hexagon,
+    Diamond,
+    Tab,
+    Clover,
+    Pentagon,
+}
+
+impl AvatarKind {
+    pub const ALL: [AvatarKind; 6] = [
+        AvatarKind::Arch,
+        AvatarKind::Hexagon,
+        AvatarKind::Diamond,
+        AvatarKind::Tab,
+        AvatarKind::Clover,
+        AvatarKind::Pentagon,
+    ];
+
+    pub fn hex(self) -> u32 {
+        match self {
+            AvatarKind::Arch => 0xD95338,
+            AvatarKind::Hexagon => 0xE89B24,
+            AvatarKind::Diamond => 0xE84776,
+            AvatarKind::Tab => 0x4B7BF5,
+            AvatarKind::Clover => 0x1CC47D,
+            AvatarKind::Pentagon => 0xB87344,
+        }
+    }
+
+    /// Resting tilt of the silhouette, degrees.
+    fn base_tilt(self) -> f32 {
+        match self {
+            AvatarKind::Arch => -4.0,
+            AvatarKind::Hexagon => 8.0,
+            AvatarKind::Diamond => -6.0,
+            AvatarKind::Tab => -4.0,
+            AvatarKind::Clover => 12.0,
+            AvatarKind::Pentagon => -5.0,
+        }
+    }
+
+    /// Resting center of the eye pair, as a fraction of the size from the box center.
+    fn eye_center(self) -> (f32, f32) {
+        match self {
+            AvatarKind::Arch => (0.04, -0.02),
+            AvatarKind::Hexagon => (0.03, -0.02),
+            AvatarKind::Diamond => (0.03, -0.01),
+            AvatarKind::Tab => (0.04, 0.03),
+            AvatarKind::Clover => (0.02, -0.02),
+            AvatarKind::Pentagon => (0.03, 0.01),
+        }
+    }
+}
+
+/// FNV-1a 64-bit: stable across processes, unlike `DefaultHasher`.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
+}
+
+pub fn avatar_for_key(key: &str) -> AvatarKind {
+    AvatarKind::ALL[(fnv1a64(key.as_bytes()) % 6) as usize]
+}
+
+// ---- geometry ---------------------------------------------------------------------------
+
+type Pt = (f32, f32);
+
+fn rot_pt(p: Pt, c: Pt, deg: f32) -> Pt {
+    let (s, co) = deg.to_radians().sin_cos();
+    let (dx, dy) = (p.0 - c.0, p.1 - c.1);
+    (c.0 + dx * co - dy * s, c.1 + dx * s + dy * co)
+}
+
+/// Rounds every vertex of a convex polygon with a circular arc.
+fn rounded_poly(verts: &[Pt], corner_r: f32) -> Vec<Pt> {
+    let n = verts.len();
+    let mut pts = Vec::with_capacity(n * 13);
+    for i in 0..n {
+        let prev = verts[(i + n - 1) % n];
+        let cur = verts[i];
+        let next = verts[(i + 1) % n];
+        let (v1x, v1y) = (prev.0 - cur.0, prev.1 - cur.1);
+        let (v2x, v2y) = (next.0 - cur.0, next.1 - cur.1);
+        let l1 = v1x.hypot(v1y);
+        let l2 = v2x.hypot(v2y);
+        let (u1x, u1y) = (v1x / l1, v1y / l1);
+        let (u2x, u2y) = (v2x / l2, v2y / l2);
+        let theta = (u1x * u2x + u1y * u2y).clamp(-1.0, 1.0).acos();
+        let tan_half = (theta / 2.0).tan();
+        let dist = (corner_r / tan_half.max(1e-4)).min(l1 * 0.45).min(l2 * 0.45);
+        let r = dist * tan_half;
+        let t1 = (cur.0 + u1x * dist, cur.1 + u1y * dist);
+        let t2 = (cur.0 + u2x * dist, cur.1 + u2y * dist);
+        let (bx, by) = (u1x + u2x, u1y + u2y);
+        let bl = bx.hypot(by);
+        let center_dist = r / (theta / 2.0).sin().max(1e-4);
+        let cc = (cur.0 + bx / bl * center_dist, cur.1 + by / bl * center_dist);
+        let a1 = (t1.1 - cc.1).atan2(t1.0 - cc.0);
+        let a2 = (t2.1 - cc.1).atan2(t2.0 - cc.0);
+        let diff = (a2 - a1 + PI).rem_euclid(2.0 * PI) - PI;
+        for s in 0..=12 {
+            let a = a1 + diff * (s as f32 / 12.0);
+            pts.push((cc.0 + r * a.cos(), cc.1 + r * a.sin()));
+        }
+    }
+    pts
+}
+
+fn regular_poly(c: Pt, r: f32, n: usize, start_deg: f32) -> Vec<Pt> {
+    (0..n)
+        .map(|i| {
+            let a = (start_deg + i as f32 * 360.0 / n as f32).to_radians();
+            (c.0 + r * a.cos(), c.1 + r * a.sin())
+        })
+        .collect()
+}
+
+/// Silhouette polygons in local coordinates (origin top-left of a `size` box).
+/// Several polygons of the same color form a union (the Tab body + ear).
+pub fn shape_polygons(kind: AvatarKind, size: f32, tilt_extra: f32) -> Vec<Vec<Pt>> {
+    let s = size;
+    let c = (s / 2.0, s / 2.0);
+    let angle = kind.base_tilt() + tilt_extra;
+    match kind {
+        AvatarKind::Arch => {
+            let (w, h) = (s * 0.78, s * 0.80);
+            let rx = w / 2.0;
+            let top_cy = c.1 - h * 0.08;
+            let base_y = c.1 + h * 0.44;
+            let cr = w * 0.24;
+            let mut pts = Vec::with_capacity(67);
+            for i in 0..=40 {
+                let a = PI + PI * (i as f32 / 40.0);
+                pts.push((c.0 + rx * a.cos(), top_cy + rx * 0.96 * a.sin()));
+            }
+            for i in 0..=12 {
+                let a = (PI / 2.0) * (i as f32 / 12.0);
+                pts.push((c.0 + rx - cr + cr * a.cos(), base_y - cr + cr * a.sin()));
+            }
+            for i in 0..=12 {
+                let a = PI / 2.0 + (PI / 2.0) * (i as f32 / 12.0);
+                pts.push((c.0 - rx + cr + cr * a.cos(), base_y - cr + cr * a.sin()));
+            }
+            vec![pts.into_iter().map(|p| rot_pt(p, c, angle)).collect()]
+        }
+        AvatarKind::Hexagon => {
+            let r = s * 0.44;
+            vec![rounded_poly(&regular_poly(c, r, 6, angle - 30.0), r * 0.34)]
+        }
+        AvatarKind::Diamond => {
+            let (rx, ry) = (s * 0.46, s * 0.45);
+            let verts = [(c.0, c.1 - ry), (c.0 + rx, c.1), (c.0, c.1 + ry), (c.0 - rx, c.1)]
+                .map(|p| rot_pt(p, c, angle));
+            vec![rounded_poly(&verts, rx.min(ry) * 0.40)]
+        }
+        AvatarKind::Tab => {
+            let tc = (c.0, c.1 + s * 0.03);
+            let (w, h) = (s * 0.78, s * 0.74);
+            let (hw, hh) = (w / 2.0, h / 2.0);
+            let body = [
+                (tc.0 - hw, tc.1 - hh * 0.72),
+                (tc.0 + hw, tc.1 - hh * 0.72),
+                (tc.0 + hw, tc.1 + hh),
+                (tc.0 - hw, tc.1 + hh),
+            ]
+            .map(|p| rot_pt(p, tc, angle));
+            let ear = [
+                (tc.0 - hw, tc.1 - hh * 1.04),
+                (tc.0 + hw * 0.08, tc.1 - hh * 1.04),
+                (tc.0 + hw * 0.24, tc.1 - hh * 0.20),
+                (tc.0 - hw, tc.1 - hh * 0.20),
+            ]
+            .map(|p| rot_pt(p, tc, angle));
+            vec![rounded_poly(&body, w * 0.32), rounded_poly(&ear, w * 0.22)]
+        }
+        AvatarKind::Clover => {
+            let r = s * 0.42;
+            let steps = 160;
+            vec![(0..steps)
+                .map(|i| {
+                    let t = 2.0 * PI * i as f32 / steps as f32;
+                    let rad = r * (0.90 + 0.14 * (4.0 * t).cos());
+                    rot_pt((c.0 + rad * t.cos(), c.1 + rad * t.sin()), c, angle)
+                })
+                .collect()]
+        }
+        AvatarKind::Pentagon => {
+            let r = s * 0.45;
+            let pc = (c.0, c.1 + s * 0.02);
+            vec![rounded_poly(&regular_poly(pc, r, 5, angle - 90.0), r * 0.36)]
+        }
+    }
+}
+
+/// One eye: ovoid contour at `open = 1.0`, soft dash at `open = 0.0`, linear in between.
+fn eye_polygon(c: Pt, rx: f32, ry: f32, open: f32, open_deg: f32, closed_deg: f32) -> Vec<Pt> {
+    let open = open.clamp(0.0, 1.0);
+    let deg = closed_deg + (open_deg - closed_deg) * open;
+    (0..EYE_STEPS)
+        .map(|i| {
+            let t = 2.0 * PI * i as f32 / EYE_STEPS as f32;
+            let (st, ct) = t.sin_cos();
+            let taper = 1.0 + 0.13 * st;
+            let o = (rx * ct * taper, ry * st);
+            let z = (rx * 1.45 * ct, rx * 0.42 * st);
+            let p = (c.0 + z.0 + (o.0 - z.0) * open, c.1 + z.1 + (o.1 - z.1) * open);
+            rot_pt(p, c, deg)
+        })
+        .collect()
+}
+
+/// Left and right eye polygons for a pose, local coordinates of a `size` box.
+pub fn eye_polygons(kind: AvatarKind, size: f32, pose: &AvatarPose) -> [Vec<Pt>; 2] {
+    let s = size;
+    let scale = s / AVATAR_SIZE;
+    let tilt = pose.tilt_deg;
+    let (bx, by) = kind.eye_center();
+    let ecx = s / 2.0 + bx * s + pose.look_dx * scale;
+    let ecy = s / 2.0 + by * s + pose.look_dy * scale;
+    let gap = s * 0.195;
+    let left_c = (ecx - gap * 0.50, ecy + s * 0.005);
+    let right_c = (ecx + gap * 0.50, ecy - s * 0.012);
+    let (lrx, lry) = (s * 0.064, s * 0.096);
+    let (rrx, rry) = (s * 0.056, s * 0.084);
+    let (left_scale, right_closed_deg) = if pose.winking {
+        (1.0 + 0.04 * (1.0 - pose.right_open), 5.0 + tilt)
+    } else {
+        (1.0, 4.0 + tilt)
+    };
+    [
+        eye_polygon(left_c, lrx * left_scale, lry * left_scale, pose.left_open, -11.0 + 0.6 * tilt, -4.0 + tilt),
+        eye_polygon(right_c, rrx, rry, pose.right_open, 7.0 + 0.6 * tilt, right_closed_deg),
+    ]
+}
+
+// ---- animation --------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvatarPose {
+    pub look_dx: f32,
+    pub look_dy: f32,
+    pub left_open: f32,
+    pub right_open: f32,
+    pub tilt_deg: f32,
+    pub winking: bool,
+}
+
+impl Default for AvatarPose {
+    fn default() -> Self {
+        Self { look_dx: 0.0, look_dy: 0.0, left_open: 1.0, right_open: 1.0, tilt_deg: 0.0, winking: false }
+    }
+}
+
+/// Pseudo-random blink interval in `[BLINK_MIN_MS, BLINK_MAX_MS]`, from FNV-1a over key + count.
+fn blink_interval_ms(key: &str, count: u64) -> u64 {
+    let mut bytes = Vec::with_capacity(key.len() + 8);
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    BLINK_MIN_MS + fnv1a64(&bytes) % (BLINK_MAX_MS - BLINK_MIN_MS + 1)
+}
+
+/// `sin(π·t)` bump over `[0, 1)` of an animation started at `start` lasting `dur` ms.
+fn bump(now_ms: u64, start: u64, dur: u64) -> Option<f32> {
+    let t = now_ms.saturating_sub(start) as f32 / dur as f32;
+    (t < 1.0).then(|| (PI * t).sin().clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Debug)]
+pub struct AvatarAnimState {
+    key: String,
+    look: (f32, f32),
+    target: (f32, f32),
+    blink_count: u64,
+    pub next_blink_ms: u64,
+    blink_start_ms: Option<u64>,
+    wink_start_ms: Option<u64>,
+}
+
+impl AvatarAnimState {
+    pub fn new(key: &str, now_ms: u64) -> Self {
+        Self {
+            key: key.to_string(),
+            look: (0.0, 0.0),
+            target: (0.0, 0.0),
+            blink_count: 0,
+            next_blink_ms: now_ms + blink_interval_ms(key, 0),
+            blink_start_ms: None,
+            wink_start_ms: None,
+        }
+    }
+
+    pub fn set_hover_target(&mut self, dx: f32, dy: f32) {
+        self.target = (dx.clamp(-GAZE_MAX_PX, GAZE_MAX_PX), dy.clamp(-GAZE_MAX_PX, GAZE_MAX_PX));
+    }
+
+    pub fn clear_hover(&mut self) {
+        self.target = (0.0, 0.0);
+    }
+
+    pub fn trigger_wink(&mut self, now_ms: u64) {
+        self.wink_start_ms = Some(now_ms);
+    }
+
+    /// Steps the state; `true` while a 60 fps frame is still needed.
+    pub fn advance(&mut self, now_ms: u64, dt_ms: f32) -> bool {
+        let alpha = 1.0 - (-dt_ms.max(0.0) / GAZE_SMOOTH_MS).exp();
+        let step = |v: &mut f32, t: f32| {
+            *v += (t - *v) * alpha;
+            if (t - *v).abs() < GAZE_SNAP_PX {
+                *v = t;
+            }
+        };
+        step(&mut self.look.0, self.target.0);
+        step(&mut self.look.1, self.target.1);
+
+        match self.blink_start_ms {
+            Some(start) if now_ms >= start + BLINK_DURATION_MS => {
+                self.blink_start_ms = None;
+                self.blink_count += 1;
+                self.next_blink_ms = now_ms + blink_interval_ms(&self.key, self.blink_count);
+            }
+            None if now_ms >= self.next_blink_ms => self.blink_start_ms = Some(now_ms),
+            _ => {}
+        }
+        if self.wink_start_ms.is_some_and(|start| now_ms >= start + WINK_DURATION_MS) {
+            self.wink_start_ms = None;
+        }
+
+        self.look != self.target || self.blink_start_ms.is_some() || self.wink_start_ms.is_some()
+    }
+
+    pub fn pose(&self, now_ms: u64) -> AvatarPose {
+        let blink_open = self
+            .blink_start_ms
+            .and_then(|s| bump(now_ms, s, BLINK_DURATION_MS))
+            .map_or(1.0, |b| 1.0 - b);
+        let wink = self.wink_start_ms.and_then(|s| bump(now_ms, s, WINK_DURATION_MS));
+        AvatarPose {
+            look_dx: self.look.0.clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
+            look_dy: self.look.1.clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
+            left_open: blink_open.clamp(0.0, 1.0),
+            right_open: wink.map_or(blink_open, |b| blink_open.min(1.0 - b)).clamp(0.0, 1.0),
+            tilt_deg: wink.map_or(0.0, |b| WINK_MAX_TILT_DEG * b),
+            winking: wink.is_some(),
+        }
+    }
+}
+
+// ---- rendering --------------------------------------------------------------------------
+
+fn paint_polygon(pts: &[Pt], origin: Point<Pixels>, color: Hsla, window: &mut Window) {
+    let Some((first, rest)) = pts.split_first() else { return };
+    let at = |p: &Pt| point(origin.x + px(p.0), origin.y + px(p.1));
+    let mut b = PathBuilder::fill();
+    b.move_to(at(first));
+    for p in rest {
+        b.line_to(at(p));
+    }
+    b.close();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// 34×34 px flat avatar painted on the GPU (no SVG, no bitmap).
+pub fn render(kind: AvatarKind, pose: AvatarPose) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let origin = bounds.origin;
+            let body: Hsla = rgb(kind.hex()).into();
+            for poly in shape_polygons(kind, AVATAR_SIZE, pose.tilt_deg) {
+                paint_polygon(&poly, origin, body, window);
+            }
+            let eye: Hsla = rgb(EYE_COLOR).into();
+            for poly in eye_polygons(kind, AVATAR_SIZE, &pose) {
+                paint_polygon(&poly, origin, eye, window);
+            }
+        },
+    )
+    .size(px(AVATAR_SIZE))
+    .flex_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn avatar_for_key_is_deterministic_and_covers_all_six_kinds() {
+        let key = "/Users/me/Projects/MyAgentApp";
+        let first = avatar_for_key(key);
+        for _ in 0..10 {
+            assert_eq!(avatar_for_key(key), first);
+        }
+        assert_eq!(fnv1a64(b""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63dc4c8601ec8c);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..64 {
+            seen.insert(avatar_for_key(&format!("/projects/p{i}")));
+        }
+        for kind in AvatarKind::ALL {
+            assert!(seen.contains(&kind), "{kind:?} never produced");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn all_six_avatars_have_expected_hex_and_non_empty_paths() {
+        let expected = [0xD95338, 0xE89B24, 0xE84776, 0x4B7BF5, 0x1CC47D, 0xB87344];
+        assert_eq!(AvatarKind::ALL.map(AvatarKind::hex), expected);
+        assert_eq!(EYE_COLOR, 0x191614);
+        let pose = AvatarPose::default();
+        for kind in AvatarKind::ALL {
+            let shapes = shape_polygons(kind, AVATAR_SIZE, 0.0);
+            assert!(!shapes.is_empty(), "{kind:?}");
+            for poly in &shapes {
+                assert!(poly.len() >= 3, "{kind:?}");
+                assert!(poly.iter().all(|p| p.0.is_finite() && p.1.is_finite()), "{kind:?}");
+            }
+            for eye in eye_polygons(kind, AVATAR_SIZE, &pose) {
+                assert!(eye.len() >= 3, "{kind:?}");
+                assert!(eye.iter().all(|p| p.0.is_finite() && p.1.is_finite()), "{kind:?}");
+            }
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn hover_gaze_clamps_and_smooths_to_target() {
+        let mut st = AvatarAnimState::new("conv", 0);
+        st.set_hover_target(50.0, -50.0);
+        assert_eq!(st.target, (2.5, -2.5));
+
+        let mut now = 0;
+        while now < 120 {
+            now += 8;
+            assert!(st.advance(now, 8.0));
+        }
+        let mid = st.pose(now);
+        assert!(mid.look_dx > 1.4 && mid.look_dx < 2.5, "{mid:?}");
+        assert!(mid.look_dy < -1.4 && mid.look_dy > -2.5, "{mid:?}");
+
+        let mut settled = false;
+        for _ in 0..200 {
+            now += 16;
+            if !st.advance(now, 16.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        let p = st.pose(now);
+        assert_eq!((p.look_dx, p.look_dy), (2.5, -2.5));
+
+        st.clear_hover();
+        let mut settled = false;
+        for _ in 0..200 {
+            now += 16;
+            if !st.advance(now, 16.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled && now < BLINK_MIN_MS);
+        let p = st.pose(now);
+        assert_eq!((p.look_dx, p.look_dy), (0.0, 0.0));
+        assert!(!st.advance(now + 16, 16.0));
+    }
+
+    #[core::prelude::v1::test]
+    fn idle_blink_interval_and_140ms_cycle() {
+        for i in 0..200u64 {
+            let ms = blink_interval_ms(&format!("k{i}"), i);
+            assert!((BLINK_MIN_MS..=BLINK_MAX_MS).contains(&ms), "{ms}");
+        }
+        let mut st = AvatarAnimState::new("conv-blink", 1_000);
+        assert!((1_000 + BLINK_MIN_MS..=1_000 + BLINK_MAX_MS).contains(&st.next_blink_ms));
+        assert!(!st.advance(1_016, 16.0), "idle must not request frames");
+
+        let start = st.next_blink_ms;
+        assert!(st.advance(start, 16.0));
+        let mid = st.pose(start + 70);
+        assert!(mid.left_open < 0.2 && mid.right_open < 0.2, "{mid:?}");
+
+        assert!(!st.advance(start + 140, 16.0));
+        let end = st.pose(start + 140);
+        assert_eq!((end.left_open, end.right_open), (1.0, 1.0));
+        assert!((start + 140 + BLINK_MIN_MS..=start + 140 + BLINK_MAX_MS).contains(&st.next_blink_ms));
+    }
+
+    #[core::prelude::v1::test]
+    fn wink_and_tilt_bounds_over_240ms() {
+        let mut st = AvatarAnimState::new("conv-wink", 0);
+        st.trigger_wink(100);
+        let mut now = 100;
+        while now < 100 + WINK_DURATION_MS {
+            let p = st.pose(now);
+            assert!(p.winking);
+            assert_eq!(p.left_open, 1.0);
+            assert!(p.tilt_deg.abs() <= WINK_MAX_TILT_DEG);
+            assert!(st.advance(now, 16.0));
+            now += 16;
+        }
+        let mid = st.pose(100 + WINK_DURATION_MS / 2);
+        assert!(mid.tilt_deg != 0.0 && mid.right_open < 0.2, "{mid:?}");
+
+        assert!(!st.advance(100 + WINK_DURATION_MS, 16.0));
+        let end = st.pose(100 + WINK_DURATION_MS);
+        assert_eq!(end.tilt_deg, 0.0);
+        assert!(!end.winking);
+        assert_eq!(end.right_open, 1.0);
+    }
+}

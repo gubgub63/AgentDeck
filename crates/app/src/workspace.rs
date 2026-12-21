@@ -1,8 +1,11 @@
 //! Root view: owns projects, panes, layout and focus; routes sidebar actions to panes.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
@@ -15,6 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::auth::{AuthAction, AuthOutcome};
+use crate::avatar::{AvatarAnimState, AvatarPose, GAZE_MAX_PX};
 use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::changes::{self, ChangesState};
 use crate::data;
@@ -94,6 +98,14 @@ pub struct Workspace {
     pub alpha_slider: Entity<SliderState>,
     /// Panes waiting for `/usage`: the summary is posted once that agent's fetch ends.
     usage_waiters: Vec<(WeakEntity<ChatPane>, AgentKind)>,
+    /// Animation state of the sidebar avatars on screen, keyed by conversation id.
+    pub avatar_anim: HashMap<String, AvatarAnimState>,
+    /// Last painted bounds of each visible avatar, for gaze tracking.
+    pub avatar_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    avatar_epoch: Instant,
+    avatar_last_ms: u64,
+    avatar_animating: bool,
+    avatar_ticker: Option<Task<()>>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -115,6 +127,9 @@ impl Workspace {
                     }
                 }
                 PaneEvent::Activity(path) => {
+                    if let Some(id) = pane.read(cx).session_id() {
+                        this.trigger_avatar_wink(&id, cx);
+                    }
                     this.remember_pane_conversation(pane, cx);
                     this.reload_path(PathBuf::from(path), cx);
                 }
@@ -194,6 +209,12 @@ impl Workspace {
             settings_open: false,
             alpha_slider,
             usage_waiters: Vec::new(),
+            avatar_anim: HashMap::new(),
+            avatar_bounds: Rc::new(RefCell::new(HashMap::new())),
+            avatar_epoch: Instant::now(),
+            avatar_last_ms: 0,
+            avatar_animating: false,
+            avatar_ticker: None,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -439,10 +460,117 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.trigger_avatar_wink(&conv.id, cx);
         self.select(project_ix, cx);
         let pane = self.panes[self.focused].clone();
         let kind = conv.agent;
         self.start_in_pane(pane, project_ix, kind, Some(conv), window, cx);
+    }
+
+    // ---- avatars -----------------------------------------------------------------------
+
+    fn avatar_now_ms(&self) -> u64 {
+        self.avatar_epoch.elapsed().as_millis() as u64
+    }
+
+    pub fn avatar_pose(&self, id: &str) -> AvatarPose {
+        let now = self.avatar_now_ms();
+        self.avatar_anim.get(id).map(|s| s.pose(now)).unwrap_or_default()
+    }
+
+    /// One state per visible row; nothing runs once the sidebar shows no chat.
+    fn sync_avatars(&mut self, cx: &mut Context<Self>) {
+        let ids: HashSet<String> =
+            if self.sidebar_visible { sidebar::visible_chat_ids(self, cx).into_iter().collect() } else { HashSet::new() };
+        self.avatar_anim.retain(|id, _| ids.contains(id));
+        self.avatar_bounds.borrow_mut().retain(|id, _| ids.contains(id));
+        let now = self.avatar_now_ms();
+        let mut added = false;
+        for id in ids {
+            if !self.avatar_anim.contains_key(&id) {
+                self.avatar_anim.insert(id.clone(), AvatarAnimState::new(&id, now));
+                added = true;
+            }
+        }
+        if self.avatar_anim.is_empty() {
+            self.avatar_ticker = None;
+            self.avatar_animating = false;
+        } else if added || self.avatar_ticker.is_none() {
+            self.wake_avatars(cx);
+        }
+    }
+
+    /// Restarts the ticker now: 16 ms frames while something moves, otherwise
+    /// a single sleep until the nearest blink.
+    fn wake_avatars(&mut self, cx: &mut Context<Self>) {
+        self.avatar_animating = true;
+        self.avatar_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(Some(wait)) = this.update(cx, |ws, cx| ws.step_avatars(cx)) else { break };
+                cx.background_executor().timer(wait).await;
+            }
+        }));
+    }
+
+    fn wake_avatars_if_idle(&mut self, cx: &mut Context<Self>) {
+        if !self.avatar_animating {
+            self.wake_avatars(cx);
+        }
+    }
+
+    fn step_avatars(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        if self.avatar_anim.is_empty() {
+            self.avatar_animating = false;
+            return None;
+        }
+        let now = self.avatar_now_ms();
+        let dt = now.saturating_sub(self.avatar_last_ms).clamp(1, 33) as f32;
+        self.avatar_last_ms = now;
+        let mut active = false;
+        for st in self.avatar_anim.values_mut() {
+            active |= st.advance(now, dt);
+        }
+        if active || self.avatar_animating {
+            cx.notify();
+        }
+        self.avatar_animating = active;
+        if active {
+            return Some(Duration::from_millis(16));
+        }
+        let next = self.avatar_anim.values().map(|s| s.next_blink_ms).min()?;
+        Some(Duration::from_millis(next.saturating_sub(now).max(1)))
+    }
+
+    /// Sidebar row hover: eyes follow the pointer, then return to rest.
+    pub fn avatar_hover(&mut self, id: &str, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            return;
+        }
+        if let Some(st) = self.avatar_anim.get_mut(id) {
+            st.clear_hover();
+            self.wake_avatars_if_idle(cx);
+        }
+    }
+
+    pub fn avatar_look_at(&mut self, id: &str, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(b) = self.avatar_bounds.borrow().get(id).copied() else { return };
+        let Some(st) = self.avatar_anim.get_mut(id) else { return };
+        let c = b.center();
+        let (dx, dy) = (f32::from(pos.x - c.x), f32::from(pos.y - c.y));
+        // Saturates toward GAZE_MAX_PX as the pointer moves away from the avatar.
+        let k = GAZE_MAX_PX / (dx.hypot(dy) + 16.0);
+        st.set_hover_target(dx * k, dy * k);
+        self.wake_avatars_if_idle(cx);
+    }
+
+    /// Click or send: wink + small bounce on that conversation's avatar.
+    pub fn trigger_avatar_wink(&mut self, id: &str, cx: &mut Context<Self>) {
+        let now = self.avatar_now_ms();
+        self.avatar_anim
+            .entry(id.to_string())
+            .or_insert_with(|| AvatarAnimState::new(id, now))
+            .trigger_wink(now);
+        self.wake_avatars_if_idle(cx);
     }
 
     // ---- usage -------------------------------------------------------------------------
@@ -1045,6 +1173,7 @@ impl Render for Workspace {
         theme::apply(cx);
         let window_w = f32::from(window.bounds().size.width);
         self.layout_changes(window_w);
+        self.sync_avatars(cx);
         div()
             .id("workspace")
             .track_focus(&self.focus_handle)
