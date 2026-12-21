@@ -1,7 +1,7 @@
 //! Left sidebar: quiet action rows, projects with their conversations, usage footer.
 
 use agentdeck_core::AgentKind;
-use agentdeck_store::ConversationSummary;
+use agentdeck_store::{ChangeKind, ConversationSummary, FileChange};
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
@@ -13,6 +13,7 @@ use gpui_kit::*;
 use crate::avatar;
 use crate::data::relative_time;
 use crate::session::Status;
+use crate::summary;
 use crate::theme;
 use crate::ui::{self, icon};
 use crate::workspace::{DragSidebar, ProjectEntry, Workspace};
@@ -355,6 +356,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 let failed = errored.contains(&conv.id);
                 let pane_badge = pane_of.iter().find(|(id, _)| id == &conv.id).map(|(_, n)| *n);
                 let show_delete = ws.hovered_conversation.as_deref() == Some(conv.id.as_str());
+                let summary_open = ws.summary_open.contains(&conv.id);
                 block = block.child(conversation_row(
                     pi,
                     ci,
@@ -367,9 +369,13 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         pane_badge,
                         show_pane_badge: ws.layout.count() > 1,
                         show_delete,
+                        summary_open,
                     },
                     cx,
                 ));
+                if summary_open {
+                    block = block.child(summary_panel(conv));
+                }
             }
             if matching.len() > COLLAPSED_LIMIT && query.is_empty() {
                 let label = if entry.show_all {
@@ -709,6 +715,7 @@ struct ChatRowState {
     pane_badge: Option<usize>,
     show_pane_badge: bool,
     show_delete: bool,
+    summary_open: bool,
 }
 
 /// Compact conversation line under its project: title, then one discreet status and
@@ -725,6 +732,8 @@ fn conversation_row(
     let leave_id = conv.id.clone();
     let current = state.current;
     let show_delete = state.show_delete;
+    let summary_open = state.summary_open;
+    let toggle_id = conv.id.clone();
     div()
         .id(("conv", pi * 10_000 + ci))
         .relative()
@@ -749,6 +758,30 @@ fn conversation_row(
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_conversation(pi, c.clone(), window, cx)
         }))
+        .when(show_delete || summary_open, |d| {
+            d.child(
+                div()
+                    .id(("conv-summary-toggle", pi * 10_000 + ci))
+                    .absolute()
+                    .left(px(4.))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(18.))
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .text_color(theme::text_faint())
+                    .hover(|d| d.text_color(theme::text()))
+                    .tooltip(ui::tip("Files changed"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_summary(&toggle_id, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(icon(if summary_open { "chevron-down" } else { "chevron-right" }).size_3()),
+            )
+        })
         .child(
             div()
                 .flex_1()
@@ -820,6 +853,88 @@ fn conversation_row(
                     .child(conversation_trash(pi, ci, conv.clone(), cx)),
             )
         })
+}
+
+/// Unfolded under a conversation: one-line recap, then a mini table of the files the
+/// session changed (kind, path, +added -removed).
+fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
+    let note = |text: &str| {
+        div()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(theme::text_faint())
+            .child(text.to_string())
+            .into_any_element()
+    };
+    let body = match &conv.summary {
+        None => note("Summary unavailable"),
+        Some(s) if s.files.is_empty() => note("No file changes"),
+        Some(s) => {
+            let (adds, dels) = summary::totals(&s.files);
+            let (shown, hidden) = summary::visible_rows(&s.files, summary::MAX_ROWS);
+            div()
+                .v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child(s.recap.clone()),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(theme::border_faint())
+                        .py_0p5()
+                        .children(shown.iter().map(file_row))
+                        .when(hidden > 0, |d| {
+                            d.child(
+                                div()
+                                    .px_1p5()
+                                    .text_size(px(theme::TEXT_TINY))
+                                    .text_color(theme::text_faint())
+                                    .child(format!("+{hidden} more")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child(format!("{} files  +{adds} -{dels}", s.files.len())),
+                )
+                .into_any_element()
+        }
+    };
+    div().pl(px(CHAT_INDENT)).pr_2().pb_1p5().child(body)
+}
+
+fn file_row(f: &FileChange) -> impl IntoElement {
+    let color = match f.kind {
+        ChangeKind::Added => theme::green(),
+        ChangeKind::Modified => theme::amber(),
+        ChangeKind::Deleted => theme::red(),
+    };
+    let count = |n: Option<u32>, sign: char, color: Hsla| {
+        div()
+            .flex_none()
+            .text_color(color)
+            .child(n.map_or_else(|| "–".to_string(), |n| format!("{sign}{n}")))
+    };
+    div()
+        .h_flex()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .h(px(18.))
+        .font_family(theme::MONO)
+        .text_size(px(theme::TEXT_TINY))
+        .child(div().flex_none().w(px(10.)).text_color(color).child(summary::kind_badge(f.kind)))
+        .child(div().flex_1().min_w_0().truncate().text_color(theme::text_muted()).child(f.path.clone()))
+        .child(count(f.adds, '+', theme::green()))
+        .child(count(f.dels, '-', theme::red()))
 }
 
 /// Per-conversation trash button, matching the project trash icon ergonomics.

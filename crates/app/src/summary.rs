@@ -93,11 +93,42 @@ pub fn recap(files: &[FileChange], last_reply: Option<&str>) -> String {
     format!("{n} file{} changed, +{adds} -{dels}.", if n == 1 { "" } else { "s" })
 }
 
+/// Rows shown in the history table before "+N more".
+pub const MAX_ROWS: usize = 6;
+
+/// Single-letter badge, same letters as the Changes drawer.
+pub fn kind_badge(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "A",
+        ChangeKind::Modified => "M",
+        ChangeKind::Deleted => "D",
+    }
+}
+
+/// The first `max` files and how many were left out.
+pub fn visible_rows(files: &[FileChange], max: usize) -> (&[FileChange], usize) {
+    let shown = files.len().min(max);
+    (&files[..shown], files.len() - shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checkpoint::{init_temp_repo, run};
     use std::fs;
+
+    #[test]
+    fn long_file_lists_are_cut_with_a_remainder() {
+        let files: Vec<FileChange> =
+            (0..9).map(|i| change(&format!("f{i}.rs"), ChangeKind::Modified, Some(1), Some(0))).collect();
+        let (shown, hidden) = visible_rows(&files, MAX_ROWS);
+        assert_eq!((shown.len(), hidden), (MAX_ROWS, 3));
+        let (shown, hidden) = visible_rows(&files[..2], MAX_ROWS);
+        assert_eq!((shown.len(), hidden), (2, 0));
+        assert_eq!(visible_rows(&[], MAX_ROWS).1, 0);
+        assert_eq!(kind_badge(ChangeKind::Added), "A");
+        assert_eq!(kind_badge(ChangeKind::Deleted), "D");
+    }
 
     fn change(path: &str, kind: ChangeKind, adds: Option<u32>, dels: Option<u32>) -> FileChange {
         FileChange { path: path.into(), kind, adds, dels }

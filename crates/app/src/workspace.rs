@@ -99,6 +99,8 @@ pub struct Workspace {
     pub hovered_project: Option<usize>,
     /// Conversation id under the pointer; used to reveal the quiet trash action.
     pub hovered_conversation: Option<String>,
+    /// Conversations whose change summary is unfolded in the sidebar.
+    pub summary_open: HashSet<String>,
     /// Project whose `+` or `…` menu is open, so the actions stay visible.
     pub sidebar_menu_project: Option<usize>,
     /// Sidebar filter field (projects and conversation titles).
@@ -320,6 +322,7 @@ impl Workspace {
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
             hovered_project: None,
             hovered_conversation: None,
+            summary_open: HashSet::new(),
             sidebar_menu_project: None,
             search,
             usage,
@@ -531,6 +534,13 @@ impl Workspace {
     pub fn toggle_show_all(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(e) = self.projects.get_mut(ix) {
             e.show_all = !e.show_all;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_summary(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.summary_open.remove(id) {
+            self.summary_open.insert(id.to_string());
         }
         cx.notify();
     }
