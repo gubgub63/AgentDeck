@@ -29,6 +29,8 @@ pub fn items(ws: &Workspace, query: &str) -> Vec<PaletteItem> {
         ("toggle-changes", "Toggle Changes panel", "⌘⇧D"),
         ("run-verify", "Run verification", ""),
         ("toggle-sidebar", "Toggle Sidebar", "⌘B"),
+        ("mission-control", "Mission Control", "⌘⇧J"),
+        ("jump-attention", "Next session needing attention", "⌘J"),
         ("layout-1", "Switch layout 1", ""),
         ("layout-2", "Switch layout 2", ""),
         ("layout-4", "Switch layout 4", ""),
@@ -159,6 +161,8 @@ pub fn run_action(ws: &mut Workspace, id: &str, window: &mut Window, cx: &mut Co
             ws.start_verify(false, cx);
         }
         "toggle-sidebar" => ws.toggle_sidebar(cx),
+        "mission-control" => ws.toggle_mission_control(cx),
+        "jump-attention" => ws.jump_attention(window, cx),
         "layout-1" => ws.set_layout(Layout::One, cx),
         "layout-2" => ws.set_layout(Layout::Two, cx),
         "layout-4" => ws.set_layout(Layout::Four, cx),

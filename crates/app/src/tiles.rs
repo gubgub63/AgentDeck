@@ -111,6 +111,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         Layout::Four => div().size_full().v_flex().child(row(0, 1, false)).child(row(2, 3, true)),
     };
 
+    let sessions = ws.session_snapshots(cx);
+    let running = ws.running_entries(cx);
     div()
         .flex_1()
         .min_w_0()
@@ -118,5 +120,77 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .h_full()
         .bg(theme::bg_chat())
         .child(top_bar(ws, cx))
-        .child(div().flex_1().min_h_0().flex().child(grid))
+        .children(running_strip(&running, cx))
+        .child(if ws.mission_control {
+            crate::mission::render(ws, &sessions, &running, cx).into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().child(grid).into_any_element()
+        })
+}
+
+/// Compact live strip of working sessions and Claude subagents.
+fn running_strip(running: &[crate::running::RunningEntry], cx: &mut Context<Workspace>) -> Option<impl IntoElement> {
+    if running.is_empty() {
+        return None;
+    }
+    let now = crate::usage::now_ms();
+    let mut row = div()
+        .id("running-agents-strip")
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .flex_none()
+        .border_b_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(theme::TEXT_TINY))
+                .text_color(theme::text_muted())
+                .child(format!("Running agents · {}", running.len())),
+        );
+    for (ix, entry) in running.iter().take(8).enumerate() {
+        let pane = entry.pane;
+        let elapsed = crate::running::elapsed_label(entry.started_at_ms, now);
+        let label = if entry.is_session {
+            entry.label.clone()
+        } else if entry.subagent_type.is_empty() {
+            entry.label.clone()
+        } else {
+            format!("{} · {}", entry.subagent_type, entry.label)
+        };
+        row = row.child(
+            div()
+                .id(("running-pill", ix))
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .h(px(22.))
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(theme::bg_hover())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| this.jump_to_pane(pane, window, cx)))
+                .child(ui::dot(theme::blue(), 6.))
+                .child(
+                    div()
+                        .max_w(px(180.))
+                        .truncate()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text())
+                        .child(label),
+                )
+                .when(!elapsed.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(theme::TEXT_TINY))
+                            .text_color(theme::text_faint())
+                            .child(elapsed),
+                    )
+                }),
+        );
+    }
+    Some(row)
 }

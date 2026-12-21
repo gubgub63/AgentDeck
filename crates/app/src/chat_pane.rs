@@ -66,6 +66,14 @@ pub enum PaneEvent {
     UserTurn,
     /// The agent finished a turn.
     TurnCompleted,
+    /// A user turn started (send or backend `TurnStarted`).
+    TurnBegan,
+    /// The turn ended. `is_error` mirrors `TurnCompleted`.
+    TurnFinished { is_error: bool },
+    /// The agent is waiting for Allow / Deny.
+    ApprovalNeeded { tool: String },
+    /// The session entered `Error`.
+    SessionFailed,
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -258,6 +266,25 @@ impl ChatPane {
             updated_at_ms: self.last_activity_ms.unwrap_or_else(crate::usage::now_ms),
             source: PathBuf::new(),
         })
+    }
+
+    /// Last visible line of this session, for Mission Control and notifications.
+    pub fn last_snippet(&self) -> String {
+        if !self.transcript.streaming.trim().is_empty() {
+            return session::one_line(&self.transcript.streaming, 90);
+        }
+        self.transcript
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Item::Assistant(t) | Item::User(t) | Item::Error(t) => Some(session::one_line(t, 90)),
+                Item::Approval { tool, description, state: ApprovalState::Pending, .. } => {
+                    Some(session::one_line(&format!("{tool}: {description}"), 90))
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// The approval the user can answer with the keyboard (the latest pending one).
@@ -460,6 +487,13 @@ impl ChatPane {
         if matches!(event, AgentEvent::AssistantMessage { .. } | AgentEvent::TurnCompleted { .. }) {
             self.last_activity_ms = Some(crate::usage::now_ms());
         }
+        match &event {
+            AgentEvent::TurnStarted => cx.emit(PaneEvent::TurnBegan),
+            AgentEvent::TurnCompleted { is_error, .. } => cx.emit(PaneEvent::TurnFinished { is_error: *is_error }),
+            AgentEvent::ApprovalRequested(req) => cx.emit(PaneEvent::ApprovalNeeded { tool: req.tool.clone() }),
+            AgentEvent::Error { .. } => cx.emit(PaneEvent::SessionFailed),
+            _ => {}
+        }
         let stick = self.near_bottom(cx);
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
         if let AgentEvent::ModelChanged { model, effort } = &event {
@@ -557,6 +591,7 @@ impl ChatPane {
                 self.clear_input(window, cx);
                 self.send_command(Command::SendMessage(text.clone()));
                 self.record_user_turn(text, cx);
+                cx.emit(PaneEvent::TurnBegan);
                 cx.notify();
             }
         }
@@ -572,6 +607,7 @@ impl ChatPane {
         let label = images_label(&text, &images);
         self.send_command(Command::SendMessageWithImages { text, images });
         self.record_user_turn(label, cx);
+        cx.emit(PaneEvent::TurnBegan);
         cx.notify();
     }
 
@@ -809,6 +845,7 @@ impl ChatPane {
             ComposerLine::Agent(text) => {
                 self.send_command(Command::SendMessage(text.clone()));
                 self.record_user_turn(text, cx);
+                cx.emit(PaneEvent::TurnBegan);
                 cx.notify();
             }
         }
@@ -975,6 +1012,7 @@ impl ChatPane {
 
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.send_command(Command::Interrupt);
+        self.transcript.cancel_running_subagents();
         cx.notify();
     }
 

@@ -30,7 +30,11 @@ pub const USER_BUBBLE_ORDER: [UserBubbleColor; 7] = [
     UserBubbleColor::Violet,
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+fn default_notifications() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub chat_alpha: Option<f32>,
@@ -42,6 +46,21 @@ pub struct Settings {
     /// Per-project override of the auto-detected verification command.
     #[serde(default)]
     pub verify_commands: HashMap<String, String>,
+    /// Native desktop notifications for background sessions. Default on.
+    #[serde(default = "default_notifications")]
+    pub notifications: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            chat_alpha: None,
+            user_bubble: UserBubbleColor::RustRed,
+            verify_disabled: false,
+            verify_commands: HashMap::new(),
+            notifications: true,
+        }
+    }
 }
 
 /// Unknown or malformed values fall back to the default instead of failing the whole file.
@@ -124,6 +143,10 @@ pub fn chat_alpha_override() -> Option<f32> {
 
 pub fn user_bubble() -> UserBubbleColor {
     saved().read().map(|s| s.user_bubble).unwrap_or_default()
+}
+
+pub fn notifications_enabled() -> bool {
+    saved().read().map(|s| s.notifications).unwrap_or(true)
 }
 
 /// Runtime settings. Build updates as `Settings { field: x, ..current() }` so one
@@ -332,6 +355,32 @@ mod tests {
         assert!(loaded.verify_disabled);
         assert_eq!(loaded.verify_commands.get("/tmp/proj").map(String::as_str), Some("cargo test --lib"));
         assert!(!loaded.verify_commands.contains_key("/tmp/empty"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_notifications_key_defaults_on() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"chat_alpha":0.4}"#).unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.notifications);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn notifications_toggle_roundtrips_and_keeps_other_fields() {
+        let _guard = test_lock();
+        let path = temp_settings();
+        set_runtime(Settings { chat_alpha: Some(0.3), user_bubble: UserBubbleColor::Blue, ..Settings::default() });
+        persist_to(Some(&path), Settings { notifications: false, ..current() });
+        assert!(!notifications_enabled());
+        assert_eq!(user_bubble(), UserBubbleColor::Blue);
+        assert_eq!(chat_alpha_override(), Some(0.3));
+        let loaded = load_from(&path);
+        assert!(!loaded.notifications);
+        persist_to(Some(&path), Settings { notifications: true, ..current() });
+        assert!(load_from(&path).notifications);
+        set_runtime(Settings::default());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

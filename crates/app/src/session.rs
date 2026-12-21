@@ -162,6 +162,31 @@ pub struct Transcript {
     pub rate_limit: Option<Value>,
     /// Context window fill of the live conversation, once the agent reported it.
     pub context: Option<ContextUsage>,
+    /// Claude Code subagents spawned in this session (`Agent` / `Task`).
+    pub subagents: Vec<Subagent>,
+    /// True between `TurnStarted` and `TurnCompleted`.
+    turn_open: bool,
+}
+
+/// Lifecycle of one Claude Code subagent inside a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// One tracked subagent: id is the spawning `tool_use` id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subagent {
+    pub id: String,
+    pub label: String,
+    pub subagent_type: String,
+    pub parent_id: Option<String>,
+    pub status: SubagentStatus,
+    pub started_at_ms: i64,
+    /// Survives the parent `tool_result` / turn end until Claude reports the task done.
+    pub backgrounded: bool,
 }
 
 impl Default for Transcript {
@@ -174,6 +199,8 @@ impl Default for Transcript {
             session_id: None,
             rate_limit: None,
             context: None,
+            subagents: Vec::new(),
+            turn_open: false,
         }
     }
 }
@@ -280,7 +307,10 @@ impl Transcript {
                 self.status = Status::Idle;
             }
             AgentEvent::Completions { .. } | AgentEvent::AvailableModels { .. } => {}
-            AgentEvent::TurnStarted => self.status = Status::Working,
+            AgentEvent::TurnStarted => {
+                self.turn_open = true;
+                self.status = Status::Working;
+            }
             AgentEvent::TextDelta { text } => {
                 self.streaming.push_str(&text);
                 self.status = Status::Working;
@@ -321,6 +351,29 @@ impl Transcript {
                         break;
                     }
                 }
+                let backgrounded = self.subagents.iter().any(|s| s.id == id && s.backgrounded);
+                if !backgrounded {
+                    self.finish_subagent(&id, is_error);
+                }
+            }
+            AgentEvent::SubagentStarted { id, label, subagent_type, parent_id, backgrounded } => {
+                self.start_subagent(id, label, subagent_type, parent_id, backgrounded);
+            }
+            AgentEvent::SubagentProgress { id } => {
+                if let Some(s) = self.subagents.iter_mut().find(|s| s.id == id)
+                    && s.status == SubagentStatus::Running
+                {
+                    self.status = Status::Working;
+                }
+            }
+            AgentEvent::SubagentFinished { id, failed } => {
+                self.finish_subagent(&id, failed);
+                if !self.turn_open
+                    && self.status == Status::Working
+                    && !self.subagents.iter().any(|s| s.status == SubagentStatus::Running)
+                {
+                    self.status = Status::Idle;
+                }
             }
             AgentEvent::ApprovalRequested(req) => {
                 self.flush_streaming();
@@ -335,9 +388,14 @@ impl Transcript {
             AgentEvent::RateLimit { info } => self.rate_limit = Some(info),
             AgentEvent::TurnCompleted { is_error, error } => {
                 self.flush_streaming();
+                self.turn_open = false;
+                self.finish_foreground_subagents(is_error);
                 if is_error {
                     self.items.push(Item::Error(error.unwrap_or_else(|| "turn failed".into())));
                     self.status = Status::Error;
+                } else if self.subagents.iter().any(|s| s.status == SubagentStatus::Running) {
+                    // Background Claude agents keep working after the parent turn ends.
+                    self.status = Status::Working;
                 } else {
                     self.status = Status::Idle;
                 }
@@ -349,12 +407,88 @@ impl Transcript {
             }
             AgentEvent::Exited { code } => {
                 self.flush_streaming();
+                self.finish_running_subagents(code.is_some_and(|c| c != 0));
                 if code.is_some_and(|c| c != 0) && self.status != Status::Error {
                     self.items.push(Item::Error(format!("agent exited with code {}", code.unwrap_or(-1))));
                 }
                 self.status = Status::Exited;
             }
         }
+    }
+
+    fn start_subagent(
+        &mut self,
+        id: String,
+        label: String,
+        subagent_type: String,
+        parent_id: Option<String>,
+        backgrounded: bool,
+    ) {
+        if let Some(existing) = self.subagents.iter_mut().find(|s| s.id == id) {
+            existing.status = SubagentStatus::Running;
+            if !label.is_empty() {
+                existing.label = label;
+            }
+            if !subagent_type.is_empty() {
+                existing.subagent_type = subagent_type;
+            }
+            if parent_id.is_some() {
+                existing.parent_id = parent_id;
+            }
+            existing.backgrounded |= backgrounded;
+            self.status = Status::Working;
+            return;
+        }
+        self.subagents.push(Subagent {
+            id,
+            label,
+            subagent_type,
+            parent_id,
+            status: SubagentStatus::Running,
+            started_at_ms: crate::usage::now_ms(),
+            backgrounded,
+        });
+        self.status = Status::Working;
+    }
+
+    fn finish_subagent(&mut self, id: &str, failed: bool) {
+        if let Some(s) = self.subagents.iter_mut().find(|s| s.id == id)
+            && s.status == SubagentStatus::Running
+        {
+            s.status = if failed { SubagentStatus::Failed } else { SubagentStatus::Completed };
+        }
+    }
+
+    fn finish_running_subagents(&mut self, failed: bool) {
+        for s in &mut self.subagents {
+            if s.status == SubagentStatus::Running {
+                s.status = if failed { SubagentStatus::Failed } else { SubagentStatus::Completed };
+            }
+        }
+    }
+
+    fn finish_foreground_subagents(&mut self, failed: bool) {
+        for s in &mut self.subagents {
+            if s.status == SubagentStatus::Running && !s.backgrounded {
+                s.status = if failed { SubagentStatus::Failed } else { SubagentStatus::Completed };
+            }
+        }
+    }
+
+    /// User interrupt / cancel: remaining running subagents stop.
+    pub fn cancel_running_subagents(&mut self) {
+        self.finish_running_subagents(true);
+        self.turn_open = false;
+    }
+
+    #[cfg(test)]
+    pub fn running_subagents(&self) -> impl Iterator<Item = &Subagent> {
+        self.subagents.iter().filter(|s| s.status == SubagentStatus::Running)
+    }
+
+    #[cfg(test)]
+    pub fn running_subagent_count(&self) -> usize {
+        self.running_subagents().count()
     }
 
     /// Keep streamed text that never got its final message (interrupt, crash).
@@ -462,6 +596,87 @@ mod tests {
         t.apply(AgentEvent::AssistantMessage { text: "pong".into() });
         assert!(t.streaming.is_empty());
         assert_eq!(t.items.len(), 1);
+    }
+
+    #[test]
+    fn subagent_running_count_tracks_start_progress_and_finish() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::TurnStarted);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "a".into(),
+            label: "Scan".into(),
+            subagent_type: "Explore".into(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        t.apply(AgentEvent::SubagentStarted {
+            id: "b".into(),
+            label: "Tests".into(),
+            subagent_type: "Task".into(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        assert_eq!(t.running_subagent_count(), 2);
+        t.apply(AgentEvent::SubagentProgress { id: "a".into() });
+        assert_eq!(t.running_subagent_count(), 2);
+        t.apply(AgentEvent::SubagentFinished { id: "a".into(), failed: false });
+        assert_eq!(t.running_subagent_count(), 1);
+        t.apply(AgentEvent::ToolResult { id: "b".into(), output: "nope".into(), is_error: true });
+        assert_eq!(t.running_subagent_count(), 0);
+        assert_eq!(t.subagents[1].status, SubagentStatus::Failed);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "c".into(),
+            label: " leftover".into(),
+            subagent_type: String::new(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        t.apply(AgentEvent::TurnCompleted { is_error: false, error: None });
+        assert_eq!(t.running_subagent_count(), 0);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "d".into(),
+            label: "cancel me".into(),
+            subagent_type: String::new(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        t.cancel_running_subagents();
+        assert_eq!(t.running_subagent_count(), 0);
+        assert_eq!(t.subagents.iter().find(|s| s.id == "d").unwrap().status, SubagentStatus::Failed);
+    }
+
+    #[test]
+    fn background_subagent_survives_tool_result_and_turn_end() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::TurnStarted);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "bg".into(),
+            label: "Scan api".into(),
+            subagent_type: "Explore".into(),
+            parent_id: None,
+            backgrounded: true,
+        });
+        t.apply(AgentEvent::ToolResult {
+            id: "bg".into(),
+            output: "Async agent launched".into(),
+            is_error: false,
+        });
+        assert_eq!(t.running_subagent_count(), 1);
+        t.apply(AgentEvent::TurnCompleted { is_error: false, error: None });
+        assert_eq!(t.running_subagent_count(), 1);
+        assert_eq!(t.status, Status::Working);
+        t.apply(AgentEvent::SubagentFinished { id: "bg".into(), failed: false });
+        assert_eq!(t.running_subagent_count(), 0);
+        assert_eq!(t.status, Status::Idle);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "bg2".into(),
+            label: "Write tests".into(),
+            subagent_type: "Explore".into(),
+            parent_id: None,
+            backgrounded: true,
+        });
+        t.cancel_running_subagents();
+        assert_eq!(t.running_subagent_count(), 0);
     }
 
     #[test]

@@ -1,20 +1,14 @@
 #[cfg(target_os = "macos")]
 use speech::{AuthorizationStatus, SpeechError, SpeechRecognizer};
+#[cfg(not(target_os = "macos"))]
+use crate::speech_stub::{AuthorizationStatus, SpeechError};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
 pub use speech::{LiveRecognition, LiveUpdate};
 
-/// Linux / non-macOS stand-in so the crate still typechecks; dictation stays macOS-only.
 #[cfg(not(target_os = "macos"))]
-#[derive(Clone, Debug)]
-pub struct LiveUpdate {
-    pub transcript: String,
-}
-
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug)]
-pub struct LiveRecognition;
+pub use crate::speech_stub::{LiveRecognition, LiveUpdate};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dictation {
@@ -49,7 +43,6 @@ pub fn composed(prefix: &str, spoken: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub fn blocked_from_auth(status: AuthorizationStatus) -> Option<String> {
     match status {
         AuthorizationStatus::Denied | AuthorizationStatus::Restricted => Some(SPEECH_DENIED.into()),
@@ -57,7 +50,6 @@ pub fn blocked_from_auth(status: AuthorizationStatus) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub fn blocked_from_error(error: &SpeechError) -> String {
     match error {
         SpeechError::NotAuthorized(_) => SPEECH_DENIED.into(),
@@ -163,7 +155,6 @@ mod tests {
         assert_eq!(after_final, second);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn speech_denial_maps_to_blocked_message() {
         let denied = blocked_from_auth(AuthorizationStatus::Denied).expect("denied");

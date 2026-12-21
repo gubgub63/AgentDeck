@@ -11,16 +11,27 @@ fn workspace_root() -> PathBuf {
 }
 
 fn plist_value(plist: &Path, key: &str) -> String {
-    let output = Command::new("/usr/libexec/PlistBuddy")
-        .args(["-c", &format!("Print :{key}"), plist.to_str().unwrap()])
-        .output()
-        .expect("PlistBuddy");
-    assert!(
-        output.status.success(),
-        "PlistBuddy failed for {key}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", &format!("Print :{key}"), plist.to_str().unwrap()])
+            .output()
+            .expect("PlistBuddy");
+        assert!(
+            output.status.success(),
+            "PlistBuddy failed for {key}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return String::from_utf8_lossy(&output.stdout).trim().to_string();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let xml = std::fs::read_to_string(plist).expect("Info.plist");
+        let needle = format!("<key>{key}</key><string>");
+        let start = xml.find(&needle).unwrap_or_else(|| panic!("missing {key} in Info.plist")) + needle.len();
+        let end = xml[start..].find("</string>").unwrap_or_else(|| panic!("unterminated {key}"));
+        xml[start..start + end].to_string()
+    }
 }
 
 #[test]

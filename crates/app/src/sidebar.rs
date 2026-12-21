@@ -144,7 +144,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(
             action_row("search")
                 .child(div().flex_1().min_w_0().child(Input::new(&ws.search).appearance(false).bordered(false).small())),
-        );
+        )
+        .child(mission_control_row(ws, cx));
 
     let section = div()
         .group("projects-header")
@@ -242,7 +243,11 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     .relative()
                     .flex_none()
                     .size(px(avatar::AVATAR_SIZE))
-                    .child(avatar::render(avatar::avatar_for_key(&key), ws.avatar_pose(&key)))
+                    .child(avatar::render(
+                        avatar::avatar_for_key(&key),
+                        ws.avatar_pose(&key),
+                        ws.avatar_cue(&key, cx),
+                    ))
                     .child(
                         canvas(
                             move |b, _, _| {
@@ -388,6 +393,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .border_color(theme::border())
         .child(top)
         .child(actions)
+        .children(attention_queue(ws, cx))
         .child(section)
         .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
         .child(crate::usage::footer(ws, cx))
@@ -422,6 +428,133 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .on_drag(DragSidebar, |_, _, _, cx| cx.new(|_| crate::workspace::DragGhost))
                 .child(div().mx_auto().w(px(2.)).h_full().hover(|d| d.bg(theme::white(0.14)))),
         )
+}
+
+/// First-class Mission Control entry under Search: always visible, with live counts.
+fn mission_control_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let nav = ws.mission_nav(cx);
+    let active = ws.mission_control;
+    div()
+        .id("sidebar-mission-control")
+        .h_flex()
+        .items_center()
+        .gap_2p5()
+        .h(px(30.))
+        .px_2()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .cursor_pointer()
+        .when(active, |d| d.bg(theme::bg_selected()).text_color(theme::text()))
+        .when(!active, |d| d.text_color(theme::text_muted()))
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_control(cx)))
+        .child(icon("layout-dashboard").size_4().flex_none())
+        .child(div().flex_1().min_w_0().child("Mission Control"))
+        .when(nav.badge().is_some(), |d| {
+            d.when(nav.running > 0, |d| d.child(ui::badge(nav.running.to_string(), theme::blue())))
+                .when(nav.attention > 0, |d| d.child(ui::badge(nav.attention.to_string(), theme::amber())))
+        })
+        .child(ui::kbd("⌘⇧J"))
+}
+
+/// Compact queue of sessions that need the user. Hidden when nothing needs attention.
+fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl IntoElement> {
+    let sessions = ws.session_snapshots(cx);
+    let queue = crate::attention::queue(&sessions);
+    if queue.is_empty() {
+        return None;
+    }
+    let mut list = div().v_flex().gap_px().px_2().pb_2().flex_none();
+    list = list.child(
+        div()
+            .h(px(22.))
+            .pl_2()
+            .h_flex()
+            .items_center()
+            .text_size(px(theme::TEXT_TINY))
+            .text_color(theme::text_faint())
+            .child("Attention"),
+    );
+    for item in queue {
+        let pane = item.pane;
+        let needs = item.state == crate::attention::AttentionState::NeedsApproval;
+        let color = match item.state {
+            crate::attention::AttentionState::NeedsApproval => theme::amber(),
+            crate::attention::AttentionState::Error => theme::red(),
+            _ => theme::green(),
+        };
+        let label = match item.state {
+            crate::attention::AttentionState::NeedsApproval => "Approve",
+            crate::attention::AttentionState::Error => "Error",
+            _ => "Done",
+        };
+        list = list.child(
+            div()
+                .id(("attn", pane))
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_hover()))
+                .on_click(cx.listener(move |this, _, window, cx| this.jump_to_pane(pane, window, cx)))
+                .child(ui::dot(color, 7.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text())
+                        .child(item.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(color)
+                        .child(label),
+                )
+                .when(needs, |d| {
+                    d.child(
+                        div()
+                            .h_flex()
+                            .gap_1()
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(queue_btn(("attn-allow", pane), "Allow", true, pane, cx))
+                            .child(queue_btn(("attn-deny", pane), "Deny", false, pane, cx)),
+                    )
+                }),
+        );
+    }
+    Some(list)
+}
+
+fn queue_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    allow: bool,
+    pane: usize,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(20.))
+        .px_1p5()
+        .rounded(px(6.))
+        .h_flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(theme::TEXT_TINY))
+        .when(allow, |d| d.bg(theme::primary()).text_color(theme::on_primary()))
+        .when(!allow, |d| d.text_color(theme::red()))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.decide_approval(pane, allow, cx);
+            cx.stop_propagation();
+        }))
+        .child(label)
 }
 
 struct ChatRowState {
