@@ -1223,13 +1223,13 @@ impl ChatPane {
             self._ticker = None;
         }
         let status = self.transcript.status;
-        let label = crate::activity::live_activity_label_for(&self.transcript);
+        let activity = crate::activity::activity_for(&self.transcript);
         let avatar_key = self
             .project
             .as_ref()
             .map(|p| crate::avatar::project_avatar_key(&p.path.to_string_lossy(), &p.name))
             .unwrap_or_else(|| "agentdeck".into());
-        self.working.update(cx, |w, cx| w.sync(status, label, avatar_key, cx));
+        self.working.update(cx, |w, cx| w.sync(status, activity, avatar_key, cx));
     }
 
     pub(crate) fn approve(&mut self, request_id: String, decision: ApprovalDecision, cx: &mut Context<Self>) {

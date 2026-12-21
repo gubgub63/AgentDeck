@@ -72,6 +72,9 @@ pub struct Palette {
     pub diff_del_bg: Hsla,
     pub status_warning: Hsla,
     pub status_danger: Hsla,
+    /// Activity accents: thinking (violet) and file reads (cyan).
+    pub accent_violet: Hsla,
+    pub accent_cyan: Hsla,
 }
 
 fn hex(v: u32) -> Hsla {
@@ -113,6 +116,8 @@ fn dark_palette() -> Palette {
         diff_del_bg: rgba(255, 92, 108, 0.12),
         status_warning: hex(0xF2A03D),
         status_danger: hex(0xFC4B55),
+        accent_violet: hex(0xA48CF5),
+        accent_cyan: hex(0x4CC3D6),
     }
 }
 
@@ -142,6 +147,8 @@ fn light_palette() -> Palette {
         diff_del_bg: rgba(214, 51, 68, 0.10),
         status_warning: hex(0xC97810),
         status_danger: hex(0xD92D38),
+        accent_violet: hex(0x6E4FD0),
+        accent_cyan: hex(0x0C7F95),
     }
 }
 
@@ -283,6 +290,15 @@ pub fn red() -> Hsla {
 }
 pub fn blue() -> Hsla {
     current().agent_codex
+}
+pub fn violet() -> Hsla {
+    current().accent_violet
+}
+pub fn cyan() -> Hsla {
+    current().accent_cyan
+}
+pub fn claude_orange() -> Hsla {
+    current().agent_claude
 }
 
 // ---- user message bubble ----------------------------------------------------------------
