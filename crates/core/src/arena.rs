@@ -1,18 +1,19 @@
-//! Dual-worktree Arena lifecycle: two isolated checkouts from the same `HEAD`,
-//! winner adoption via regular merge/rebase, loser (and winner) cleanup.
+//! Arena lifecycle: two or three isolated checkouts from the same `HEAD`,
+//! winner adoption via regular merge/rebase, then cleanup of every candidate.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::cli::ArenaSlot;
 use crate::worktree::{self, ApplyMode, ApplyResult, DiffStat, Worktree};
 
-/// Which column the user kept.
+/// Which candidate the user kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Winner {
     A,
     B,
+    C,
 }
 
 impl Winner {
@@ -20,6 +21,16 @@ impl Winner {
         match self {
             Winner::A => 0,
             Winner::B => 1,
+            Winner::C => 2,
+        }
+    }
+
+    pub fn from_index(ix: usize) -> Option<Self> {
+        match ix {
+            0 => Some(Winner::A),
+            1 => Some(Winner::B),
+            2 => Some(Winner::C),
+            _ => None,
         }
     }
 
@@ -27,63 +38,79 @@ impl Winner {
         match self {
             Winner::A => "A",
             Winner::B => "B",
+            Winner::C => "C",
         }
     }
 }
 
-/// Live Arena: one verbatim prompt, two slots, two worktrees from the same HEAD.
+/// Live Arena: one verbatim prompt, 2 or 3 slots, matching worktrees from the same HEAD.
 #[derive(Debug, Clone)]
 pub struct ArenaRun {
     pub repo: PathBuf,
     pub store: PathBuf,
-    /// Exact prompt both sessions receive. Never rewritten.
+    /// Exact prompt every session receives. Never rewritten.
     pub prompt: String,
-    pub slots: [ArenaSlot; 2],
-    pub worktrees: [Worktree; 2],
+    pub slots: Vec<ArenaSlot>,
+    pub worktrees: Vec<Worktree>,
     pub apply_mode: ApplyMode,
 }
 
 impl ArenaRun {
-    /// Create two isolated worktrees from current `HEAD`. Does not start CLIs.
-    pub fn start(repo: &Path, store: &Path, prompt: impl Into<String>, slots: [ArenaSlot; 2]) -> Result<Self> {
-        let a = worktree::create(repo, store, "arena-a").context("arena worktree A")?;
-        let b = match worktree::create(repo, store, "arena-b") {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = worktree::remove(&a);
-                return Err(e).context("arena worktree B");
+    /// Create isolated worktrees from current `HEAD`. Does not start CLIs.
+    pub fn start(repo: &Path, store: &Path, prompt: impl Into<String>, slots: impl Into<Vec<ArenaSlot>>) -> Result<Self> {
+        let slots = slots.into();
+        if !(2..=3).contains(&slots.len()) {
+            bail!("arena needs 2 or 3 candidates, got {}", slots.len());
+        }
+        let labels = ["arena-a", "arena-b", "arena-c"];
+        let mut worktrees = Vec::with_capacity(slots.len());
+        for (ix, _) in slots.iter().enumerate() {
+            match worktree::create(repo, store, labels[ix]) {
+                Ok(wt) => worktrees.push(wt),
+                Err(e) => {
+                    for wt in &worktrees {
+                        let _ = worktree::remove(wt);
+                    }
+                    return Err(e).with_context(|| format!("arena worktree {}", Winner::from_index(ix).map(Winner::label).unwrap_or("?")));
+                }
             }
-        };
+        }
         Ok(Self {
-            repo: a.repo.clone(),
+            repo: worktrees[0].repo.clone(),
             store: store.to_path_buf(),
             prompt: prompt.into(),
             slots,
-            worktrees: [a, b],
+            worktrees,
             apply_mode: ApplyMode::Merge,
         })
     }
 
-    pub fn worktree(&self, winner: Winner) -> &Worktree {
-        &self.worktrees[winner.index()]
+    pub fn candidate_count(&self) -> usize {
+        self.worktrees.len()
     }
 
-    pub fn diff_stats(&self) -> Result<[DiffStat; 2]> {
-        Ok([worktree::diff_stat(&self.worktrees[0])?, worktree::diff_stat(&self.worktrees[1])?])
+    pub fn worktree(&self, winner: Winner) -> Result<&Worktree> {
+        self.worktrees
+            .get(winner.index())
+            .with_context(|| format!("arena has no candidate {}", winner.label()))
     }
 
-    /// Apply the winner onto the working branch, then remove both worktrees.
+    pub fn diff_stats(&self) -> Result<Vec<DiffStat>> {
+        self.worktrees.iter().map(worktree::diff_stat).collect()
+    }
+
+    /// Apply the winner onto the working branch, then remove every worktree.
     ///
-    /// On conflict or apply failure both worktrees are kept so the user can retry.
+    /// On conflict or apply failure every worktree is kept so the user can retry.
     pub fn keep_winner(&self, winner: Winner) -> Result<ApplyResult> {
-        let result = worktree::apply(self.worktree(winner), self.apply_mode)?;
+        let result = worktree::apply(self.worktree(winner)?, self.apply_mode)?;
         if matches!(result, ApplyResult::Applied { .. }) {
             self.cleanup_both()?;
         }
         Ok(result)
     }
 
-    /// Drop both worktrees without applying either.
+    /// Drop every worktree without applying any of them.
     pub fn cleanup_both(&self) -> Result<()> {
         let mut err = None;
         for wt in &self.worktrees {
@@ -101,7 +128,7 @@ impl ArenaRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::default_arena_slots;
+    use crate::cli::{default_arena_slots, default_arena_slots_n};
     use crate::worktree::{self, test_init_repo, test_temp_root};
     use crate::AgentKind;
 
@@ -187,6 +214,35 @@ mod tests {
         assert!(run.worktrees[0].path.exists() && run.worktrees[1].path.exists());
 
         run.cleanup_both().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn three_candidates_keep_c_cleans_every_worktree() {
+        let root = test_temp_root("arena-c");
+        let repo = test_init_repo(&root);
+        let store = root.join("store");
+        let slots = default_arena_slots_n(3, Some(AgentKind::Claude), &[AgentKind::Claude]);
+        let run = ArenaRun::start(&repo, &store, "three way", slots).unwrap();
+        assert_eq!(run.candidate_count(), 3);
+        assert_eq!(run.worktrees[0].base, run.worktrees[2].base);
+        std::fs::write(run.worktrees[2].path.join("from-c.txt"), "c\n").unwrap();
+        let result = run.keep_winner(Winner::C).unwrap();
+        assert!(matches!(result, ApplyResult::Applied { .. }));
+        assert_eq!(std::fs::read_to_string(repo.join("from-c.txt")).unwrap(), "c\n");
+        assert!(run.worktrees.iter().all(|w| !w.path.exists()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_rejects_one_or_four_candidates() {
+        let root = test_temp_root("arena-count");
+        let repo = test_init_repo(&root);
+        let store = root.join("store");
+        let one = default_arena_slots_n(1, Some(AgentKind::Claude), &[AgentKind::Claude]);
+        assert!(ArenaRun::start(&repo, &store, "nope", one).is_err());
+        let four = default_arena_slots_n(4, Some(AgentKind::Claude), &[AgentKind::Claude]);
+        assert!(ArenaRun::start(&repo, &store, "nope", four).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

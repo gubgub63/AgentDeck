@@ -12,6 +12,7 @@ use crate::workspace::Workspace;
 pub enum Layout {
     One,
     Two,
+    Three,
     Four,
 }
 
@@ -20,6 +21,7 @@ impl Layout {
         match self {
             Layout::One => 1,
             Layout::Two => 2,
+            Layout::Three => 3,
             Layout::Four => 4,
         }
     }
@@ -97,6 +99,13 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let grid = match ws.layout {
         Layout::One => div().size_full().flex().child(cell(0, false, false)),
         Layout::Two => div().size_full().flex().flex_row().child(cell(0, false, false)).child(cell(1, true, false)),
+        Layout::Three => div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .child(cell(0, false, false))
+            .child(cell(1, true, false))
+            .child(cell(2, true, false)),
         Layout::Four => div().size_full().v_flex().child(row(0, 1, false)).child(row(2, 3, true)),
     };
 

@@ -25,7 +25,7 @@ pub fn items(ws: &Workspace, query: &str) -> Vec<PaletteItem> {
     let actions = [
         ("new-claude", "New Claude chat", "⌘N"),
         ("new-codex", "New Codex chat", "⌘⇧N"),
-        ("arena", "Arena: compare two sessions", ""),
+        ("arena", "Arena: compare isolated candidates", ""),
         ("audit-diff", "Audit diff in fresh session", ""),
         ("switch-model", "Switch model", "⌘/"),
         ("toggle-changes", "Toggle Changes panel", "⌘⇧D"),

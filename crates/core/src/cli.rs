@@ -86,8 +86,15 @@ pub struct ArenaSlot {
 /// installed CLI is used. If nothing is installed, both slots still name Claude
 /// so the UI can render; start will fail later with a visible error.
 pub fn default_arena_slots(active: Option<AgentKind>, installed: &[AgentKind]) -> [ArenaSlot; 2] {
+    let slots = default_arena_slots_n(2, active, installed);
+    [slots[0].clone(), slots[1].clone()]
+}
+
+/// `count` parallel sessions of the active CLI. Count is clamped to `2..=3` for a
+/// live Arena; tests may pass other values to assert start-time validation.
+pub fn default_arena_slots_n(count: usize, active: Option<AgentKind>, installed: &[AgentKind]) -> Vec<ArenaSlot> {
     let kind = pick_active(active, installed);
-    [ArenaSlot { kind, model: None }, ArenaSlot { kind, model: None }]
+    (0..count.max(1)).map(|_| ArenaSlot { kind, model: None }).collect()
 }
 
 /// Backends the user may pick for a slot: every installed CLI, or both names when
@@ -138,5 +145,12 @@ mod tests {
         let slots = default_arena_slots(Some(AgentKind::Codex), &[AgentKind::Claude]);
         assert_eq!(slots[0].kind, AgentKind::Claude);
         assert_eq!(selectable_backends(&[AgentKind::Claude]), vec![AgentKind::Claude]);
+    }
+
+    #[test]
+    fn three_slot_defaults_stay_on_the_active_cli() {
+        let slots = default_arena_slots_n(3, Some(AgentKind::Claude), &[AgentKind::Claude, AgentKind::Codex]);
+        assert_eq!(slots.len(), 3);
+        assert!(slots.iter().all(|s| s.kind == AgentKind::Claude));
     }
 }

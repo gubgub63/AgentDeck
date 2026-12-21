@@ -15,7 +15,7 @@ use agentdeck_core::interrogate;
 use agentdeck_core::worktree::{self, ApplyMode, ApplyResult, Worktree};
 use agentdeck_core::{AgentBackend, AgentKind};
 use agentdeck_store::{ConversationSummary, Project, Store};
-use gpui_kit::component::input::{Escape, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, InputEvent, InputState, TextareaState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -116,8 +116,11 @@ pub struct Workspace {
     _subs: Vec<Subscription>,
     /// Arena setup overlay.
     pub arena_setup_open: bool,
-    pub arena_prompt: Entity<InputState>,
-    pub arena_slots: [ArenaSlot; 2],
+    pub arena_prompt: Entity<TextareaState>,
+    pub arena_slots: Vec<ArenaSlot>,
+    pub arena_candidate_count: usize,
+    pub arena_secondary_cli: bool,
+    pub arena_setup_error: Option<String>,
     pub arena_run: Option<ArenaRun>,
     pub arena_live: Option<ArenaLive>,
     /// Default CLI for Interrogate; `Some` while the backend picker is open.
@@ -197,7 +200,17 @@ impl Workspace {
                 _ => {}
             }
         }));
-        let arena_prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Arena prompt — sent verbatim to both slots"));
+        let arena_prompt = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 8)
+                .placeholder("Describe the task. It is sent verbatim to every candidate.")
+        });
+        subs.push(cx.subscribe_in(&arena_prompt, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.arena_setup_error = None;
+                cx.notify();
+            }
+        }));
         let alpha_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -249,7 +262,10 @@ impl Workspace {
             _subs: subs,
             arena_setup_open: false,
             arena_prompt,
-            arena_slots: arena_ui::default_slots_for(None),
+            arena_slots: arena_ui::default_slots_for(None, 2),
+            arena_candidate_count: 2,
+            arena_secondary_cli: false,
+            arena_setup_error: None,
             arena_run: None,
             arena_live: None,
             interrogate_pick: None,
@@ -548,8 +564,18 @@ impl Workspace {
     }
 
     pub fn open_arena_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.arena_run.is_some() {
+            self.arena_setup_open = true;
+            self.arena_setup_error = None;
+            self.refresh_arena_stats(cx);
+            cx.notify();
+            return;
+        }
         let active = self.panes[self.focused].read(cx).kind;
-        self.arena_slots = arena_ui::default_slots_for(active);
+        self.arena_candidate_count = arena_ui::clamp_candidate_count(self.arena_candidate_count);
+        self.arena_secondary_cli = false;
+        self.arena_slots = arena_ui::default_slots_for(active, self.arena_candidate_count);
+        self.arena_setup_error = None;
         self.arena_setup_open = true;
         self.arena_prompt.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
@@ -558,12 +584,60 @@ impl Workspace {
     pub fn close_arena_setup(&mut self, cx: &mut Context<Self>) {
         if self.arena_setup_open {
             self.arena_setup_open = false;
+            self.arena_setup_error = None;
             cx.notify();
         }
     }
 
+    pub fn set_arena_candidate_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.arena_run.is_some() {
+            return;
+        }
+        let count = arena_ui::clamp_candidate_count(count);
+        self.arena_candidate_count = count;
+        let active = self.panes[self.focused].read(cx).kind;
+        let defaults = arena_ui::default_slots_for(active, count);
+        if self.arena_slots.len() > count {
+            self.arena_slots.truncate(count);
+        }
+        while self.arena_slots.len() < count {
+            let ix = self.arena_slots.len();
+            self.arena_slots.push(defaults[ix].clone());
+        }
+        if !self.arena_secondary_cli {
+            self.lock_arena_slots_to_primary(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_arena_secondary_cli(&mut self, cx: &mut Context<Self>) {
+        if self.arena_run.is_some() {
+            return;
+        }
+        if !arena_ui::secondary_cli_available(&installed_clis()) {
+            self.arena_secondary_cli = false;
+            return;
+        }
+        self.arena_secondary_cli = !self.arena_secondary_cli;
+        if !self.arena_secondary_cli {
+            self.lock_arena_slots_to_primary(cx);
+        }
+        cx.notify();
+    }
+
+    fn lock_arena_slots_to_primary(&mut self, cx: &App) {
+        let active = self.panes[self.focused].read(cx).kind;
+        let primary = arena_ui::default_slots_for(active, 2)[0].kind;
+        for slot in &mut self.arena_slots {
+            if slot.kind != primary {
+                slot.kind = primary;
+                slot.model = None;
+            }
+        }
+    }
+
     pub fn cycle_arena_slot_kind(&mut self, ix: usize, backends: &[AgentKind], cx: &mut Context<Self>) {
-        if backends.is_empty() || ix > 1 {
+        if !self.arena_secondary_cli || backends.is_empty() || ix >= self.arena_slots.len() {
             return;
         }
         let cur = self.arena_slots[ix].kind;
@@ -574,7 +648,7 @@ impl Workspace {
     }
 
     pub fn cycle_arena_slot_model(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix > 1 {
+        if ix >= self.arena_slots.len() {
             return;
         }
         let models = crate::chat_pane::default_models(self.arena_slots[ix].kind);
@@ -599,7 +673,15 @@ impl Workspace {
 
     pub fn start_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.arena_prompt.read(cx).value().to_string();
-        if prompt.trim().is_empty() {
+        let has_project = self.selected.is_some();
+        let is_git = self
+            .selected
+            .and_then(|i| self.projects.get(i))
+            .map(|e| worktree::is_git_repo(&e.project.path))
+            .unwrap_or(false);
+        if let Some(reason) = arena_ui::launch_blocked_reason(&prompt, has_project, is_git, self.arena_candidate_count) {
+            self.arena_setup_error = Some(reason.to_string());
+            cx.notify();
             return;
         }
         let Some(pi) = self.selected else { return };
@@ -607,21 +689,37 @@ impl Workspace {
         let store = match worktree::store_for_repo(&project.path, &worktree::default_store_root()) {
             Ok(s) => s,
             Err(e) => {
-                self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Arena needs a Git repo: {e:#}"), cx));
+                self.arena_setup_error = Some(format!("Arena needs a Git repo: {e:#}"));
+                cx.notify();
                 return;
             }
         };
-        let slots = self.arena_slots.clone();
+        let count = arena_ui::clamp_candidate_count(self.arena_candidate_count);
+        let mut slots = self.arena_slots.clone();
+        slots.truncate(count);
+        while slots.len() < count {
+            slots.push(slots.first().cloned().unwrap_or(ArenaSlot { kind: AgentKind::Claude, model: None }));
+        }
+        if !self.arena_secondary_cli
+            && let Some(kind) = slots.first().map(|s| s.kind)
+        {
+            for slot in &mut slots {
+                slot.kind = kind;
+            }
+        }
         let run = match ArenaRun::start(&project.path, &store, prompt.clone(), slots.clone()) {
             Ok(r) => r,
             Err(e) => {
-                self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Could not start Arena: {e:#}"), cx));
+                self.arena_setup_error = Some(format!("Could not start Arena: {e:#}"));
+                cx.notify();
                 return;
             }
         };
         self.arena_setup_open = false;
-        self.set_layout(crate::tiles::Layout::Two, cx);
-        for i in 0..2 {
+        self.arena_setup_error = None;
+        let layout = if count == 3 { crate::tiles::Layout::Three } else { crate::tiles::Layout::Two };
+        self.set_layout(layout, cx);
+        for i in 0..count {
             let pane = self.panes[i].clone();
             let wt = run.worktrees[i].clone();
             let slot = slots[i].clone();
@@ -630,8 +728,9 @@ impl Workspace {
                 p.autosend(prompt.clone(), cx);
             });
         }
+        let branches = run.worktrees.iter().map(|w| w.branch.clone()).collect();
         self.arena_run = Some(run);
-        self.arena_live = Some(ArenaLive::default());
+        self.arena_live = Some(ArenaLive::for_run(count, branches));
         self.refresh_arena_stats(cx);
         cx.notify();
     }
@@ -641,22 +740,50 @@ impl Workspace {
         if let Some(live) = self.arena_live.as_mut() {
             live.compare = !live.compare;
             if live.compare {
-                live.diff_a = worktree::unified_diff(&run.worktrees[0].path, &run.worktrees[0].base).unwrap_or_default();
-                live.diff_b = worktree::unified_diff(&run.worktrees[1].path, &run.worktrees[1].base).unwrap_or_default();
+                live.diffs = run
+                    .worktrees
+                    .iter()
+                    .map(|wt| worktree::unified_diff(&wt.path, &wt.base).unwrap_or_default())
+                    .collect();
             }
         }
         cx.notify();
     }
 
+    pub fn inspect_arena_candidate(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.arena_setup_open = false;
+        if ix < self.panes.len() {
+            self.focused = ix;
+            self.apply_focus(cx);
+        }
+        if let Some(live) = self.arena_live.as_mut()
+            && !live.compare
+        {
+            self.toggle_arena_compare(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub fn interrogate_arena_candidate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.arena_setup_open = false;
+        let Some(pane) = self.panes.get(ix).cloned() else { return };
+        self.focused = ix;
+        self.apply_focus(cx);
+        self.begin_interrogate(pane, window, cx);
+    }
+
     pub fn keep_arena_winner(&mut self, winner: Winner, window: &mut Window, cx: &mut Context<Self>) {
         let Some(run) = self.arena_run.clone() else { return };
+        let count = run.candidate_count();
         match run.keep_winner(winner) {
             Ok(ApplyResult::Applied { branch, .. }) => {
-                for pane in self.panes.iter().take(2) {
+                for pane in self.panes.iter().take(count) {
                     pane.update(cx, |p, cx| p.close_session(cx));
                 }
                 self.arena_run = None;
                 self.arena_live = None;
+                self.arena_setup_open = false;
                 self.set_layout(crate::tiles::Layout::One, cx);
                 self.panes[0].update(cx, |p, cx| {
                     p.push_notice(format!("Kept Arena {} and applied it onto {branch}.", winner.label()), cx);
@@ -688,11 +815,13 @@ impl Workspace {
     }
 
     pub fn close_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.arena_run.as_ref().map(|r| r.candidate_count()).unwrap_or(2);
         if let Some(run) = self.arena_run.take() {
             let _ = run.cleanup_both();
         }
         self.arena_live = None;
-        for pane in self.panes.iter().take(2) {
+        self.arena_setup_open = false;
+        for pane in self.panes.iter().take(count) {
             pane.update(cx, |p, cx| p.close_session(cx));
         }
         let _ = window;
@@ -701,14 +830,15 @@ impl Workspace {
 
     fn refresh_arena_stats(&mut self, cx: &App) {
         let Some(run) = self.arena_run.as_ref() else { return };
-        let stats = run.diff_stats().unwrap_or_default();
-        let status = [
-            pane_status_label(self.panes[0].read(cx).transcript.status),
-            pane_status_label(self.panes[1].read(cx).transcript.status),
-        ];
+        let stats = run.diff_stats().unwrap_or_else(|_| vec![Default::default(); run.candidate_count()]);
+        let status: Vec<String> = (0..run.candidate_count())
+            .map(|i| pane_status_label(self.panes[i].read(cx).transcript.status))
+            .collect();
+        let branches: Vec<String> = run.worktrees.iter().map(|w| w.branch.clone()).collect();
         if let Some(live) = self.arena_live.as_mut() {
             live.stats = stats;
             live.status = status;
+            live.branches = branches;
         }
     }
 
@@ -1561,6 +1691,21 @@ impl Render for Workspace {
                 }
                 if this.settings_open {
                     this.close_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if arena_ui::escape_closes_modal(this.arena_setup_open) {
+                    this.close_arena_setup(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.interrogate_pick.is_some() {
+                    this.close_interrogate_pick(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.arena_live.as_ref().is_some_and(|live| live.compare) {
+                    this.toggle_arena_compare(cx);
                     cx.stop_propagation();
                 }
             }))

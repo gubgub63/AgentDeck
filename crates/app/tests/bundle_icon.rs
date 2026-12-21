@@ -1,6 +1,9 @@
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -8,6 +11,7 @@ fn workspace_root() -> PathBuf {
         .expect("workspace root")
 }
 
+#[cfg(target_os = "macos")]
 fn plist_value(plist: &Path, key: &str) -> String {
     let output = Command::new("/usr/libexec/PlistBuddy")
         .args(["-c", &format!("Print :{key}"), plist.to_str().unwrap()])
@@ -21,6 +25,7 @@ fn plist_value(plist: &Path, key: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn bundle_script_installs_app_icon_and_keeps_speech_privacy_keys() {
     let root = workspace_root();
@@ -48,4 +53,13 @@ fn bundle_script_installs_app_icon_and_keeps_speech_privacy_keys() {
         !plist_value(&plist, "NSSpeechRecognitionUsageDescription").is_empty(),
         "NSSpeechRecognitionUsageDescription must stay in Info.plist"
     );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn bundle_script_declares_icon_and_privacy_keys() {
+    let script = include_str!("../../../scripts/bundle.sh");
+    assert!(script.contains("AgentDeck.icns") || script.contains("CFBundleIconFile"));
+    assert!(script.contains("NSMicrophoneUsageDescription"));
+    assert!(script.contains("NSSpeechRecognitionUsageDescription"));
 }

@@ -1,4 +1,4 @@
-use speech::{AuthorizationStatus, LiveRecognition, LiveUpdate, SpeechError, SpeechRecognizer};
+use crate::speech_api::{AuthorizationStatus, LiveRecognition, LiveUpdate, SpeechError, SpeechRecognizer};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub fn blocked_from_error(error: &SpeechError) -> String {
         SpeechError::NotAuthorized(_) => SPEECH_DENIED.into(),
         SpeechError::AudioLoadFailed(_) => MICROPHONE_DENIED.into(),
         SpeechError::RecognizerUnavailable(_) => RECOGNIZER_UNAVAILABLE.into(),
+        #[cfg(target_os = "macos")]
         other => format!("Dictation failed: {other}"),
     }
 }

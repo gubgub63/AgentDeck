@@ -18,7 +18,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use speech::{LiveRecognition, LiveUpdate};
+use crate::speech_api::{LiveRecognition, LiveUpdate};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::bash::{self, BashControl, BashEvent, ComposerLine};

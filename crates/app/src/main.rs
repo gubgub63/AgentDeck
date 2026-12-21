@@ -16,6 +16,7 @@ mod messages;
 mod palette;
 mod session;
 mod settings;
+mod speech_api;
 mod sidebar;
 mod slash;
 mod theme;

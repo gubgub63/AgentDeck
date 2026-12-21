@@ -199,6 +199,7 @@ impl Transcript {
 
     /// Insert loaded history in front of any live items already on this transcript.
     /// Used when a resumed conversation's store load finishes after the session started.
+    #[cfg(test)]
     pub fn prepend_history(&mut self, entries: Vec<TranscriptEntry>) {
         self.prepend_history_with_bash(entries, Vec::new());
     }
