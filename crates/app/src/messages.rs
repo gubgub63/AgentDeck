@@ -64,15 +64,51 @@ fn tool_group_summary(items: &[Item]) -> String {
 }
 
 fn markdown_style() -> TextViewStyle {
-    TextViewStyle::default().paragraph_gap(rems(0.7)).code_block(
-        StyleRefinement::default()
-            .bg(theme::bg_field())
-            .border_1()
-            .border_color(theme::border_faint())
-            .rounded(px(12.))
-            .p(px(14.))
-            .text_size(px(13.)),
-    )
+    TextViewStyle::default()
+        .paragraph_gap(rems(0.8))
+        .heading_font_size(|level, base| match level {
+            1 => px(20.),
+            2 => px(17.),
+            3 => px(15.),
+            _ => base,
+        })
+        .code_block(
+            StyleRefinement::default()
+                .bg(theme::bg_field())
+                .border_1()
+                .border_color(theme::border_faint())
+                .rounded(px(10.))
+                .px(px(14.))
+                .pt(px(12.))
+                .pb(px(12.))
+                .font_family(theme::MONO)
+                .line_height(relative(1.55))
+                .text_size(px(12.5)),
+        )
+}
+
+/// Corner of a fenced code block: language tag and a copy button.
+fn code_block_corner(lang: Option<SharedString>, code: SharedString) -> Div {
+    let id = crate::avatar::fnv1a64(code.as_bytes()) as usize;
+    div()
+        .h_flex()
+        .items_center()
+        .gap_1()
+        .when_some(lang.filter(|l| !l.is_empty()), |d, lang| {
+            d.child(
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child(lang),
+            )
+        })
+        .child(
+            ui::icon_button(("code-copy", id), "copy", "Copy code")
+                .size(px(22.))
+                .text_color(theme::text_faint())
+                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
+        )
 }
 
 fn inline_code_style() -> StyleRefinement {
@@ -124,6 +160,16 @@ pub(crate) fn tool_icon(name: &str) -> &'static str {
     } else {
         "wrench"
     }
+}
+
+/// Column holding a run of tool steps: a thin left rail, lit while a step runs.
+fn tool_rail(running: bool) -> Div {
+    div()
+        .v_flex()
+        .w_full()
+        .pl_3()
+        .border_l_2()
+        .border_color(if running { theme::border_strong() } else { theme::border() })
 }
 
 fn delta_label(adds: u32, dels: u32) -> Div {
@@ -280,6 +326,13 @@ impl TranscriptView {
         let Some(pane_ent) = pane.upgrade() else {
             return div().into_any_element();
         };
+        let (pad_top, pad_bottom) = match &row {
+            Row::Tools { .. } => (4., 4.),
+            Row::Item { ix } if matches!(pane_ent.read(cx).transcript.items.get(*ix), Some(Item::User(_))) => {
+                (if *ix == 0 { 8. } else { 22. }, 10.)
+            }
+            _ => (8., 8.),
+        };
         let inner = match row {
             Row::Streaming => self.render_stream(cx),
             Row::Tools { start, end } => {
@@ -316,13 +369,21 @@ impl TranscriptView {
             .w_full()
             .h_flex()
             .justify_center()
-            .child(div().w_full().max_w(px(theme::CONTENT_MAX_W)).px_6().py_2().child(inner))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(theme::CONTENT_MAX_W))
+                    .px_6()
+                    .pt(px(pad_top))
+                    .pb(px(pad_bottom))
+                    .child(inner),
+            )
             .into_any_element()
     }
 
     fn render_stream(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(state) = &self.stream {
-            markdown_block(state.clone())
+            markdown_view(state.clone(), true)
         } else {
             let text = self.stream_text.clone();
             if text.is_empty() {
@@ -330,13 +391,18 @@ impl TranscriptView {
             } else {
                 let state = cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true));
                 self.stream = Some(state.clone());
-                markdown_block(state)
+                markdown_view(state, true)
             }
         }
     }
 }
 
 fn markdown_block(state: Entity<TextViewState>) -> AnyElement {
+    markdown_view(state, false)
+}
+
+/// Assistant prose. `streaming` fades new words in (off under reduced motion).
+fn markdown_view(state: Entity<TextViewState>, streaming: bool) -> AnyElement {
     div()
         .w_full()
         .text_size(px(theme::TEXT_CHAT))
@@ -346,6 +412,8 @@ fn markdown_block(state: Entity<TextViewState>) -> AnyElement {
             TextView::new(&state)
                 .style(markdown_style())
                 .inline_code_style(inline_code_style())
+                .code_block_actions(|block, _, _| code_block_corner(block.lang(), block.code()))
+                .stream_fade(streaming)
                 .selectable(true),
         )
         .into_any_element()
@@ -370,7 +438,7 @@ impl ChatPane {
         let expanded = self.expanded_groups.contains(&start);
         if count >= 3 && !expanded && !running && !failed {
             let summary = tool_group_summary(&self.transcript.items[start..end]);
-            return div()
+            return tool_rail(running).child(div()
                 .id(("tool-group", self.index * 100_000 + start))
                 .h_flex()
                 .items_center()
@@ -388,11 +456,11 @@ impl ChatPane {
                     cx.notify();
                 }))
                 .child(icon("chevron-right").size_3())
-                .child(summary)
+                .child(summary))
                 .into_any_element();
         }
         let show_from = if count >= 3 && running && !expanded { end.saturating_sub(3).max(start) } else { start };
-        let mut group = div().v_flex().gap_0p5();
+        let mut group = tool_rail(running).gap_0p5();
         if show_from > start {
             group = group.child(
                 div()
@@ -867,14 +935,15 @@ impl ChatPane {
         let failed = *state == ToolState::Failed;
         let ic = tool_icon(name);
         let verb = tool_verb(ic, running);
-        let lead: AnyElement = if running {
-            div().size(px(12.)).child(Spinner::new().xsmall().color(theme::text_faint())).into_any_element()
+        let accent = running.then(|| crate::working::phase_color(crate::activity::tool_phase(name)));
+        let lead: AnyElement = if let Some(accent) = accent {
+            div().size(px(12.)).child(Spinner::new().xsmall().color(accent)).into_any_element()
         } else if failed {
             icon("x").size_3p5().text_color(theme::red()).into_any_element()
         } else {
             icon(ic).size_3p5().text_color(theme::text_faint()).into_any_element()
         };
-        let mono = ic == "terminal";
+        let mono = matches!(ic, "terminal" | "file-pen" | "file-text" | "search");
         let target = tool_target(ic, summary);
         let group = format!("tool-{}-{ix}", self.index);
         div()
@@ -913,12 +982,17 @@ impl ChatPane {
                         ))
                     })
                     .child(div().flex_none().size(px(14.)).h_flex().items_center().justify_center().child(lead))
-                    .child(div().flex_none().text_color(if failed { theme::red() } else { theme::text_muted() }).child(
+                    .child(
+                        div()
+                            .flex_none()
+                            .when(running, |d| d.font_weight(FontWeight::MEDIUM))
+                            .text_color(if failed { theme::red() } else { accent.unwrap_or(theme::text_muted()) })
+                            .child(
                         match verb {
                             Some(v) => v.to_string(),
                             None => name.clone(),
-                        },
-                    ))
+                        }),
+                    )
                     .child(
                         div()
                             .min_w_0()

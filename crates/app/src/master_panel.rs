@@ -962,7 +962,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         feed
     };
 
-    let activity = crate::activity::master_live_activity_label(
+    let activity = crate::activity::master_live_activity(
         m.status == MasterStatus::Thinking,
         m.status == MasterStatus::Speaking,
         None,
@@ -984,14 +984,14 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         }))
         .child(header)
         .child(div().flex_1().min_h_0().flex().child(feed))
-        .when_some(activity, |d, label| {
+        .when_some(activity, |d, activity| {
             d.child(
                 div()
                     .w_full()
                     .flex_none()
                     .h_flex()
                     .justify_center()
-                    .child(crate::working::activity_row(AVATAR_KIND, label)),
+                    .child(crate::working::activity_row(AVATAR_KIND, activity)),
             )
         })
         .child(composer(ws, cx))
