@@ -42,8 +42,8 @@ pub fn state_of(status: Status, done_unread: bool) -> AttentionState {
     match status {
         Status::WaitingApproval => AttentionState::NeedsApproval,
         Status::Error => AttentionState::Error,
-        Status::Working | Status::Starting => AttentionState::Working,
-        Status::Idle | Status::Exited | Status::Empty => {
+        Status::Working => AttentionState::Working,
+        Status::Starting | Status::Idle | Status::Exited | Status::Empty => {
             if done_unread {
                 AttentionState::DoneUnread
             } else {

@@ -16,7 +16,7 @@ use agentdeck_core::worktree::{self, ApplyMode, ApplyResult, Worktree};
 use agentdeck_core::{AgentBackend, AgentKind};
 use agentdeck_store::{ConversationSummary, Project, Store};
 use gpui_kit::component::input::{Escape, InputEvent, InputState, TextareaState};
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -38,8 +38,7 @@ use crate::master_panel::{self, MasterState};
 use crate::settings::{self, Settings, UserBubbleColor};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
-use crate::ui;
-use crate::{messages, sidebar, theme, tiles};
+use crate::{settings_page, sidebar, theme, tiles, verify_panel};
 
 actions!(
     agentdeck,
@@ -120,6 +119,8 @@ pub struct Workspace {
     pub palette_query: Entity<InputState>,
     pub palette_sel: usize,
     pub settings_open: bool,
+    /// Unfolded sections of the settings page.
+    pub settings_sections: HashSet<settings_page::Section>,
     pub alpha_slider: Entity<SliderState>,
     /// Panes waiting for `/usage`: the summary is posted once that agent's fetch ends.
     usage_waiters: Vec<(WeakEntity<ChatPane>, AgentKind)>,
@@ -230,20 +231,20 @@ impl Workspace {
             async {}
         }));
 
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher"));
         subs.push(cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
             }
         }));
-        let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions, actions, projects"));
-        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this line"));
+        let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher une conversation, une action, un projet"));
+        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commenter cette ligne"));
         subs.push(cx.subscribe_in(&comment_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.queue_diff_comment(window, cx);
             }
         }));
-        let verify_cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detect"));
+        let verify_cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder("Détection automatique"));
         subs.push(cx.subscribe_in(&verify_cmd_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.save_verify_override(cx);
@@ -262,7 +263,7 @@ impl Workspace {
         let arena_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 8)
-                .placeholder("Describe the task. It is sent verbatim to every candidate.")
+                .placeholder("Décris la tâche. Chaque candidat la reçoit telle quelle.")
         });
         subs.push(cx.subscribe_in(&arena_prompt, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -333,6 +334,7 @@ impl Workspace {
             palette_query,
             palette_sel: 0,
             settings_open: false,
+            settings_sections: HashSet::from([settings_page::Section::Theme]),
             alpha_slider,
             usage_waiters: Vec::new(),
             avatar_anim: HashMap::new(),
@@ -464,7 +466,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Add project".into()),
+            prompt: Some("Ajouter le projet".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -583,6 +585,48 @@ impl Workspace {
 
     // ---- sessions ---------------------------------------------------------------------
 
+    /// Pane where a conversation can start, brought in place of the focused one. An agent at
+    /// work is never replaced: its pane goes on hidden. `None` when nothing has to start:
+    /// `wanted` was already open (now shown), or every pane is at work (the user is told).
+    fn pane_to_start_in(
+        &mut self,
+        wanted: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChatPane>> {
+        use crate::tiles::{PaneUse, Slot, choose_slot};
+        self.mission_control = false;
+        let uses: Vec<PaneUse> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let p = p.read(cx);
+                PaneUse {
+                    wanted: wanted.is_some_and(|id| p.holds_conversation(id)),
+                    busy: p.has_live_work(),
+                    empty: p.kind.is_none(),
+                    visible: self.layout.contains(i),
+                }
+            })
+            .collect();
+        let (ix, start) = match choose_slot(self.focused, &uses) {
+            Slot::Show(ix) => (ix, false),
+            Slot::Start(ix) => (ix, true),
+            Slot::Full => {
+                self.panes[self.focused].update(cx, |p, cx| {
+                    p.push_notice("Quatre agents travaillent déjà. Attends qu'un agent finisse ou arrête-le.".into(), cx)
+                });
+                return None;
+            }
+        };
+        if !self.layout.contains(ix) {
+            self.layout.replace(self.focused, ix);
+        }
+        self.set_focus(ix, window, cx);
+        start.then(|| self.panes[ix].clone())
+    }
+
     pub(crate) fn start_in_pane(
         &mut self,
         pane: Entity<ChatPane>,
@@ -620,7 +664,7 @@ impl Workspace {
                 pane.update(cx, |p, cx| p.begin_with(kind, project, None, Some(wt), None, window, cx));
             }
             Err(e) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Could not create worktree: {e:#}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(format!("Impossible de créer la worktree : {e:#}"), cx));
             }
         }
         cx.notify();
@@ -630,7 +674,7 @@ impl Workspace {
     pub fn new_session(&mut self, project_ix: usize, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
         self.master_open = false;
         self.select(project_ix, cx);
-        let pane = self.panes[self.focused].clone();
+        let Some(pane) = self.pane_to_start_in(None, window, cx) else { return };
         self.start_in_pane(pane, project_ix, kind, None, window, cx);
     }
 
@@ -644,7 +688,7 @@ impl Workspace {
     ) {
         self.master_open = false;
         self.select(project_ix, cx);
-        let pane = self.panes[self.focused].clone();
+        let Some(pane) = self.pane_to_start_in(None, window, cx) else { return };
         self.start_isolated_in_pane(pane, project_ix, kind, window, cx);
     }
 
@@ -654,18 +698,18 @@ impl Workspace {
             Ok(ApplyResult::Applied { branch, .. }) => {
                 pane.update(cx, |p, cx| {
                     p.refresh_worktree_stat();
-                    p.push_notice(format!("Applied worktree onto {branch}."), cx);
+                    p.push_notice(format!("Worktree appliquée sur {branch}."), cx);
                 });
             }
             Ok(ApplyResult::Conflict { files, output }) => {
                 let list = if files.is_empty() { output } else { files.join(", ") };
-                pane.update(cx, |p, cx| p.push_notice(format!("Apply conflict: {list}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(format!("Conflit à l'application : {list}"), cx));
             }
             Ok(ApplyResult::Failed { message }) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Apply failed: {message}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(format!("Application échouée : {message}"), cx));
             }
             Err(e) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Apply failed: {e:#}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(format!("Application échouée : {e:#}"), cx));
             }
         }
         self.reload_changes(cx);
@@ -676,7 +720,7 @@ impl Workspace {
         let Some(wt) = pane.read(cx).worktree.clone() else { return };
         pane.update(cx, |p, cx| p.close_session(cx));
         if let Err(e) = worktree::remove(&wt) {
-            pane.update(cx, |p, cx| p.push_notice(format!("Worktree cleanup failed: {e:#}"), cx));
+            pane.update(cx, |p, cx| p.push_notice(format!("Nettoyage de la worktree échoué : {e:#}"), cx));
         }
         let _ = window;
         cx.notify();
@@ -809,7 +853,7 @@ impl Workspace {
         let store = match worktree::store_for_repo(&project.path, &worktree::default_store_root()) {
             Ok(s) => s,
             Err(e) => {
-                self.arena_setup_error = Some(format!("Arena needs a Git repo: {e:#}"));
+                self.arena_setup_error = Some(format!("Arena a besoin d'un dépôt Git : {e:#}"));
                 cx.notify();
                 return;
             }
@@ -830,7 +874,7 @@ impl Workspace {
         let run = match ArenaRun::start(&project.path, &store, prompt.clone(), slots.clone()) {
             Ok(r) => r,
             Err(e) => {
-                self.arena_setup_error = Some(format!("Could not start Arena: {e:#}"));
+                self.arena_setup_error = Some(format!("Impossible de lancer l'Arena : {e:#}"));
                 cx.notify();
                 return;
             }
@@ -948,15 +992,15 @@ impl Workspace {
                 }
                 self.reload_all(cx);
                 self.panes[0].update(cx, |p, cx| {
-                    p.push_notice(format!("Kept Arena {} and applied it onto {branch}.", winner.label()), cx);
+                    p.push_notice(format!("Arena {} retenu et appliqué sur {branch}.", winner.label()), cx);
                 });
             }
             Ok(ApplyResult::Conflict { files, output }) => {
                 if let Some(live) = self.arena_live.as_mut() {
                     live.notice = Some(if files.is_empty() {
-                        format!("Conflict: {output}")
+                        format!("Conflit : {output}")
                     } else {
-                        format!("Conflict: {}", files.join(", "))
+                        format!("Conflit : {}", files.join(", "))
                     });
                 }
             }
@@ -1053,7 +1097,7 @@ impl Workspace {
         self.master_open = false;
         self.wink_project(project_ix, cx);
         self.select(project_ix, cx);
-        let pane = self.panes[self.focused].clone();
+        let Some(pane) = self.pane_to_start_in(Some(&conv.id), window, cx) else { return };
         let kind = conv.agent;
         self.start_in_pane(pane, project_ix, kind, Some(conv), window, cx);
     }
@@ -1724,53 +1768,97 @@ impl Workspace {
         if !self.changes.visible {
             self.toggle_changes(cx);
         }
-        let staged = self
+        // Tool calls report absolute paths, the snapshot holds repo-relative ones.
+        let path = self
             .changes
             .snapshot
             .files
             .iter()
             .find(|f| f.path.ends_with(&path) || path.ends_with(&f.path))
-            .map(|f| f.staged)
-            .unwrap_or(false);
-        self.select_change(path, staged, cx);
+            .map(|f| f.path.clone())
+            .unwrap_or(path);
+        self.show_change(path, cx);
     }
 
-    pub fn select_change(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        if !self.changes.expanded.remove(&path) {
-            self.changes.expanded.insert(path.clone());
-        }
+    /// Click on a file row: fold or unfold its diff.
+    pub fn select_change(&mut self, path: String, cx: &mut Context<Self>) {
+        self.changes.revert_armed = None;
         self.changes.selected = Some(path.clone());
-        let cwd = self.focused_session_cwd(cx);
-        if let Some(cwd) = cwd {
-            let load = cx.background_spawn({
-                let path = path.clone();
-                async move { changes::load_diff(cwd, path, staged) }
-            });
-            cx.spawn(async move |this, cx| {
-                let diff = load.await;
-                this.update(cx, |ws, cx| {
-                    ws.changes.diff = diff;
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+        if self.changes.expanded.remove(&path) {
+            // Folded here, but the wide layout still shows the selected file.
+            self.load_diffs(vec![path], cx);
+        } else {
+            self.show_change(path, cx);
         }
         cx.notify();
+    }
+
+    fn show_change(&mut self, path: String, cx: &mut Context<Self>) {
+        self.changes.selected = Some(path.clone());
+        self.changes.expanded.insert(path.clone());
+        self.load_diffs(vec![path], cx);
+        cx.notify();
+    }
+
+    /// Read the diffs of `paths` off the UI thread.
+    fn load_diffs(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let Some(cwd) = self.focused_session_cwd(cx) else { return };
+        let files: Vec<(String, bool)> = paths
+            .into_iter()
+            .map(|p| {
+                let staged = self.changes.snapshot.files.iter().any(|f| f.path == p && f.staged);
+                (p, staged)
+            })
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let load = cx.background_spawn(async move {
+            files
+                .into_iter()
+                .map(|(path, staged)| {
+                    let diff = changes::load_diff(cwd.clone(), path.clone(), staged);
+                    (path, diff)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let diffs = load.await;
+            this.update(cx, |ws, cx| {
+                ws.changes.diffs.extend(diffs);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn toggle_expand_all(&mut self, cx: &mut Context<Self>) {
-        self.changes.expand_all = !self.changes.expand_all;
+        let paths: Vec<String> = self.changes.visible_files().into_iter().map(|f| f.path).collect();
+        if paths.iter().all(|p| self.changes.expanded.contains(p)) {
+            self.changes.expanded.clear();
+        } else {
+            self.changes.expanded.extend(paths.iter().cloned());
+            self.load_diffs(paths, cx);
+        }
         cx.notify();
     }
 
+    /// Undoing a file's changes loses work: the first click arms, the second one does it.
     pub fn revert_change(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.changes.revert_armed.as_deref() != Some(path.as_str()) {
+            self.changes.revert_armed = Some(path);
+            cx.notify();
+            return;
+        }
+        self.changes.revert_armed = None;
         let Some(cwd) = self.focused_session_cwd(cx) else { return };
         if let Err(err) = git::revert_file(&cwd, &path) {
-            self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Revert failed: {err}"), cx));
+            self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Annulation échouée : {err}"), cx));
         }
+        self.changes.diffs.remove(&path);
         if self.changes.selected.as_deref() == Some(path.as_str()) {
-            self.changes.diff.clear();
+            self.changes.selected = None;
             self.changes.comment_target = None;
         }
         self.reload_changes(cx);
@@ -1854,7 +1942,7 @@ impl Workspace {
         let override_cmd = settings::verify_override(&override_key);
         let Some(command) = verify::resolve_command(&cwd, override_cmd.as_deref()) else {
             self.verify_status = VerifyStatus::Unavailable;
-            self.verify_output = "No verification command for this project.".into();
+            self.verify_output = "Aucune commande de vérification pour ce projet.".into();
             cx.notify();
             return;
         };
@@ -1909,7 +1997,7 @@ impl Workspace {
         self.panes[self.focused].update(cx, |p, cx| p.prefill_composer(text, window, cx));
     }
 
-    fn focused_cwd(&self) -> Option<std::path::PathBuf> {
+    pub fn focused_cwd(&self) -> Option<std::path::PathBuf> {
         self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.path.clone())
     }
 
@@ -1926,6 +2014,9 @@ impl Workspace {
             this.update(cx, |ws, cx| {
                 ws.changes.snapshot = snap;
                 ws.changes.session_paths = session_paths;
+                ws.changes.diffs.clear();
+                let open: Vec<String> = ws.changes.expanded.iter().chain(&ws.changes.selected).cloned().collect();
+                ws.load_diffs(open, cx);
                 ws.refresh_arena_stats(cx);
                 cx.notify();
             })
@@ -2125,6 +2216,19 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn toggle_settings_section(&mut self, section: settings_page::Section, cx: &mut Context<Self>) {
+        if !self.settings_sections.remove(&section) {
+            self.settings_sections.insert(section);
+        }
+        cx.notify();
+    }
+
+    pub fn set_color_theme(&mut self, color_theme: settings::ColorTheme, cx: &mut Context<Self>) {
+        settings::persist(Settings { color_theme, ..settings::current() });
+        theme::apply(cx);
+        cx.refresh_windows();
+    }
+
     pub fn set_user_bubble(&mut self, c: UserBubbleColor, cx: &mut Context<Self>) {
         settings::persist(Settings { user_bubble: c, ..settings::current() });
         for pane in &self.panes {
@@ -2138,509 +2242,6 @@ impl Workspace {
 fn sync_alpha_slider(slider: &Entity<SliderState>, window: &mut Window, cx: &mut App) {
     let alpha = settings::effective_alpha(settings::chat_alpha_override(), theme::is_dark());
     slider.update(cx, |s, cx| s.set_value(alpha, window, cx));
-}
-
-fn render_settings(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let alpha = ws.alpha_slider.read(cx).value().end();
-    let pct = (alpha * 100.0).round() as i32;
-    div()
-        .id("settings-page")
-        .flex_1()
-        .min_w_0()
-        .v_flex()
-        .h_full()
-        .bg(theme::bg_chat())
-        .child(
-            div()
-                .h(px(theme::TOPBAR_H))
-                .flex_none()
-                .window_control_area(WindowControlArea::Drag)
-                .when(!ws.sidebar_visible, |d| d.pl(px(78.))),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .v_flex()
-                .items_center()
-                .pt(px(28.))
-                .px_6()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(theme::CONTENT_MAX_W))
-                        .v_flex()
-                        .gap_4()
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    ui::icon_button("settings-back", "arrow-left", "Back")
-                                        .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(18.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::text())
-                                        .child("Réglages"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(theme::TEXT_UI))
-                                                .text_color(theme::text())
-                                                .child("Transparence du fond"),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(theme::MONO)
-                                                .text_size(px(theme::TEXT_SMALL))
-                                                .text_color(theme::text_muted())
-                                                .child(format!("{pct}%")),
-                                        ),
-                                )
-                                .child(Slider::new(&ws.alpha_slider).horizontal()),
-                        )
-                        .child(
-                            div()
-                                .id("restore-chat-alpha")
-                                .h(px(30.))
-                                .px_3()
-                                .rounded(px(theme::RADIUS_CONTROL))
-                                .h_flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(theme::text_muted())
-                                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-                                .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
-                                .child("Rétablir la valeur par défaut"),
-                        )
-                        .child(render_default_models_card(cx))
-                        .child(render_master_card(cx))
-                        .child(render_notifications_row(cx))
-                        .child(render_user_bubble_card(cx))
-                        .child(render_verify_card(ws, cx)),
-                ),
-        )
-}
-
-fn render_default_models_card(cx: &mut Context<Workspace>) -> impl IntoElement {
-    let s = settings::current();
-    let claude = settings::claude_model(&s.default_claude_model);
-    let codex = settings::codex_model(&s.default_codex_model);
-    let claude_ids: Vec<&'static str> = settings::CLAUDE_MODELS.iter().map(|m| m.id).collect();
-    let claude_picker = ui::segmented_text(
-        settings::CLAUDE_MODELS
-            .iter()
-            .map(|m| ui::TextSegment { id: m.id, label: m.label, active: m.id == claude.id })
-            .collect(),
-        {
-            let this = cx.entity().downgrade();
-            let ids = claude_ids.clone();
-            move |ix, _, cx| {
-                let id = ids[ix];
-                this.update(cx, |ws, cx| ws.set_default_claude_model(id, cx)).ok();
-            }
-        },
-    );
-    let codex_ids: Vec<&'static str> = settings::CODEX_MODELS.iter().map(|m| m.id).collect();
-    let codex_picker = ui::segmented_text(
-        settings::CODEX_MODELS
-            .iter()
-            .map(|m| ui::TextSegment { id: m.id, label: m.label, active: m.id == codex.id })
-            .collect(),
-        {
-            let this = cx.entity().downgrade();
-            move |ix, _, cx| {
-                let id = codex_ids[ix];
-                this.update(cx, |ws, cx| ws.set_default_codex_model(id, cx)).ok();
-            }
-        },
-    );
-    div()
-        .mt_2()
-        .p_4()
-        .rounded(px(theme::RADIUS_CARD))
-        .border_1()
-        .border_color(theme::border())
-        .v_flex()
-        .gap_4()
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Modèles par défaut"))
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .child("Utilisés pour chaque nouvelle session Claude ou Codex, et affichés ici sans ambiguïté."),
-                ),
-        )
-        .child(
-            div()
-                .v_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(theme::TEXT_UI)).child("Default Claude Model"))
-                        .child(
-                            div()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(theme::text_muted())
-                                .child(claude.label),
-                        ),
-                )
-                .child(claude_picker),
-        )
-        .child(
-            div()
-                .v_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(theme::TEXT_UI)).child("Default Codex Model"))
-                        .child(
-                            div()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(theme::text_muted())
-                                .child(codex.label),
-                        ),
-                )
-                .child(codex_picker),
-        )
-}
-
-fn render_master_card(cx: &mut Context<Workspace>) -> impl IntoElement {
-    div()
-        .mt_2()
-        .p_4()
-        .rounded(px(theme::RADIUS_CARD))
-        .border_1()
-        .border_color(theme::border())
-        .v_flex()
-        .gap_4()
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Master vocal"))
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .child("L'agent principal qui lance et suit les autres. Ouvre-le avec ⌘⇧M."),
-                ),
-        )
-        .child(master_panel::settings_body(cx))
-}
-
-fn render_notifications_row(cx: &mut Context<Workspace>) -> impl IntoElement {
-    let on = settings::notifications_enabled();
-    div()
-        .id("toggle-notifications")
-        .h_flex()
-        .items_center()
-        .justify_between()
-        .h(px(36.))
-        .px_1()
-        .rounded(px(theme::RADIUS_CONTROL))
-        .cursor_pointer()
-        .hover(|d| d.bg(theme::bg_hover()))
-        .on_click(cx.listener(move |this, _, _, cx| this.set_notifications(!on, cx)))
-        .child(
-            div()
-                .v_flex()
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_UI))
-                        .text_color(theme::text())
-                        .child("Notifications bureau"),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .child("Alerter quand une session en arrière-plan termine ou demande une validation."),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(if on { theme::green() } else { theme::text_muted() })
-                .child(if on { "Activées" } else { "Désactivées" }),
-        )
-}
-
-fn render_user_bubble_card(cx: &mut Context<Workspace>) -> impl IntoElement {
-    let selected = settings::user_bubble();
-    let dark = theme::is_dark();
-    let swatches = settings::USER_BUBBLE_ORDER.into_iter().map(|c| {
-        let active = c == selected;
-        let key = serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-        let swatch = match theme::user_bubble_style(c, dark) {
-            Some(s) => div().size(px(44.)).rounded_full().bg(s.swatch).into_any_element(),
-            None => ui::icon("ban").size(px(44.)).text_color(theme::text_faint()).into_any_element(),
-        };
-        div()
-            .v_flex()
-            .items_center()
-            .gap_1p5()
-            .child(
-                div()
-                    .id(SharedString::from(format!("user-bubble-{key}")))
-                    .size(px(62.))
-                    .rounded_full()
-                    .border_3()
-                    .border_color(if active { theme::white(1.) } else { hsla(0., 0., 0., 0.) })
-                    .h_flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_user_bubble(c, cx)))
-                    .child(swatch),
-            )
-            .child(
-                div()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .when(active, |d| d.font_weight(FontWeight::BOLD).text_color(theme::text()))
-                    .when(!active, |d| d.text_color(theme::text_muted()))
-                    .child(theme::user_bubble_label(c)),
-            )
-    });
-    div()
-        .mt_2()
-        .p_4()
-        .rounded(px(theme::RADIUS_CARD))
-        .border_1()
-        .border_color(theme::border())
-        .v_flex()
-        .gap_4()
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_UI))
-                        .text_color(theme::text())
-                        .child("Couleur des messages envoyés"),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .child("Couleur de fond de tes messages envoyés dans le fil."),
-                ),
-        )
-        .child(div().h_flex().flex_wrap().gap_3().children(swatches))
-        .child(
-            div()
-                .v_flex()
-                .gap_3()
-                .pt_3()
-                .border_t_1()
-                .border_color(theme::border())
-                .child(
-                    div()
-                        .font_family(theme::MONO)
-                        .text_size(px(theme::TEXT_TINY))
-                        .text_color(theme::text_faint())
-                        .child(format!(
-                            "APERÇU EN DIRECT · {}",
-                            theme::user_bubble_label(selected).to_uppercase()
-                        )),
-                )
-                .child(
-                    div().w_full().h_flex().justify_end().child(
-                        messages::user_bubble(div(), selected, dark)
-                            .max_w(relative(0.80))
-                            .min_w_0()
-                            .text_size(px(theme::TEXT_CHAT))
-                            .line_height(relative(theme::LINE_CHAT))
-                            .child("Peux-tu relire le diff et ajouter un test ?"),
-                    ),
-                )
-                .child(
-                    div()
-                        .max_w(relative(0.80))
-                        .text_size(px(theme::TEXT_CHAT))
-                        .line_height(relative(theme::LINE_CHAT))
-                        .text_color(theme::text())
-                        .child("Bien sûr. Je lis les fichiers modifiés puis j'ajoute un test qui couvre le cas limite."),
-                ),
-        )
-}
-
-fn render_verify_card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let disabled = settings::verify_disabled();
-    let detected = ws
-        .focused_cwd()
-        .and_then(|p| verify::detect_stack(&p).map(|d| d.command))
-        .unwrap_or_else(|| "none".into());
-    div()
-        .mt_2()
-        .p_4()
-        .rounded(px(theme::RADIUS_CARD))
-        .border_1()
-        .border_color(theme::border())
-        .v_flex()
-        .gap_3()
-        .child(div().text_size(px(theme::TEXT_UI)).text_color(theme::text()).child("Verify gate"))
-        .child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(theme::text_muted())
-                .child(format!("Auto-detected command: {detected}. Runs locally after a dirty turn.")),
-        )
-        .child(
-            div()
-                .id("verify-disable-toggle")
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_disabled(cx)))
-                .child(ui::badge(if disabled { "Disabled" } else { "Enabled" }, if disabled { theme::text_faint() } else { theme::green() }))
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .child(if disabled { "Verification is off" } else { "Verification is on" }),
-                ),
-        )
-        .child(
-            div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text())
-                        .child("Override command for this project"),
-                )
-                .child(gpui_kit::component::input::Input::new(&ws.verify_cmd_input).appearance(true))
-                .child(
-                    div()
-                        .id("save-verify-override")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .cursor_pointer()
-                        .hover(|d| d.text_color(theme::text()))
-                        .on_click(cx.listener(|this, _, _, cx| this.save_verify_override(cx)))
-                        .child("Save override"),
-                ),
-        )
-}
-
-pub fn render_verify_drawer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let (label, color) = match ws.verify_status {
-        VerifyStatus::Idle => ("Verify", theme::text_muted()),
-        VerifyStatus::Running => ("Verify…", theme::amber()),
-        VerifyStatus::Passed => ("Verify", theme::green()),
-        VerifyStatus::Failed => ("Verify", theme::red()),
-        VerifyStatus::Disabled => ("Verify off", theme::text_faint()),
-        VerifyStatus::Unavailable => ("Verify", theme::text_faint()),
-    };
-    let output = if ws.verify_output.is_empty() {
-        if ws.verify_command.is_empty() {
-            "No output yet.".to_string()
-        } else {
-            format!("$ {}\n(running)", ws.verify_command)
-        }
-    } else {
-        format!("$ {}\n{}", ws.verify_command, verify::trim_output(&ws.verify_output))
-    };
-    div()
-        .id("verify-drawer")
-        .absolute()
-        .top(px(theme::TOPBAR_H + 8.0))
-        .right(px(16.))
-        .w(px(420.))
-        .max_h(px(360.))
-        .v_flex()
-        .rounded(px(theme::RADIUS_CARD))
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::bg_raised())
-        .shadow_lg()
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .h(px(36.))
-                .border_b_1()
-                .border_color(theme::border())
-                .child(ui::badge(label, color))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("verify-rerun")
-                        .text_size(px(theme::TEXT_SMALL))
-                        .cursor_pointer()
-                        .text_color(theme::text_muted())
-                        .on_click(cx.listener(|this, _, _, cx| this.start_verify(false, cx)))
-                        .child("Run"),
-                )
-                .child(
-                    ui::icon_button("verify-close", "x", "Close")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.verify_drawer = false;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .id("verify-output")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px_3()
-                .py_2()
-                .font_family(theme::MONO)
-                .text_size(px(11.5))
-                .text_color(theme::text_muted())
-                .child(output),
-        )
-        .when(matches!(ws.verify_status, VerifyStatus::Failed), |d| {
-            d.child(
-                div()
-                    .id("verify-send-failure")
-                    .h(px(34.))
-                    .px_3()
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .h_flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .hover(|d| d.bg(theme::bg_hover()))
-                    .on_click(cx.listener(|this, _, window, cx| this.send_verify_failure(window, cx)))
-                    .child("Send failure to composer"),
-            )
-        })
 }
 
 impl Render for Workspace {
@@ -2696,11 +2297,6 @@ impl Render for Workspace {
                     cx.stop_propagation();
                     return;
                 }
-                if this.settings_open {
-                    this.close_settings(window, cx);
-                    cx.stop_propagation();
-                    return;
-                }
                 if this.master_open && this.master.popover_open {
                     this.master.popover_open = false;
                     cx.notify();
@@ -2722,14 +2318,20 @@ impl Render for Workspace {
                     cx.stop_propagation();
                     return;
                 }
-                if this.arena_live.as_ref().is_some_and(|live| live.compare) {
-                    this.toggle_arena_compare(cx);
-                    cx.stop_propagation();
-                    return;
-                }
                 if this.verify_drawer {
                     this.verify_drawer = false;
                     cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                // Page level: only once every popup above it is closed.
+                if this.settings_open {
+                    this.close_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.arena_live.as_ref().is_some_and(|live| live.compare) {
+                    this.toggle_arena_compare(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -2766,7 +2368,7 @@ impl Render for Workspace {
                 d.child(div().h_full().flex_none().bg(theme::bg_window()).child(sidebar::render(self, cx)))
             })
             .child(if self.settings_open {
-                render_settings(self, cx).into_any_element()
+                settings_page::render(self, cx).into_any_element()
             } else if self.master_open {
                 master_panel::render(self, cx).into_any_element()
             } else {
@@ -2774,7 +2376,7 @@ impl Render for Workspace {
             })
             .when(self.changes.visible && !self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
-            .when(self.verify_drawer, |d| d.child(render_verify_drawer(self, cx)))
+            .when(self.verify_drawer, |d| d.child(verify_panel::render(self, cx)))
             .when(self.usage_open && self.sidebar_visible, |d| d.child(usage::card(self, cx)))
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))
             .children(arena_ui::setup_overlay(self, cx))

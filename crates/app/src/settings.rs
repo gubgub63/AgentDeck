@@ -30,6 +30,20 @@ pub const USER_BUBBLE_ORDER: [UserBubbleColor; 7] = [
     UserBubbleColor::Violet,
 ];
 
+/// Colors of the window panels. Each theme has a dark and a light version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorTheme {
+    #[default]
+    Blur,
+    Grok,
+    Claude,
+    Codex,
+}
+
+pub const COLOR_THEME_ORDER: [ColorTheme; 4] =
+    [ColorTheme::Blur, ColorTheme::Grok, ColorTheme::Claude, ColorTheme::Codex];
+
 fn default_notifications() -> bool {
     true
 }
@@ -46,8 +60,11 @@ fn default_codex_model() -> String {
     DEFAULT_CODEX_MODEL.into()
 }
 
-/// Built-in Claude models AgentDeck offers before a session reports its catalog.
-pub const CLAUDE_MODELS: [SessionModel; 3] = [
+/// Claude models AgentDeck always offers. Unversioned ids are CLI aliases: the installed CLI
+/// decides which release they mean, and may lag behind or omit the versioned ones.
+pub const CLAUDE_MODELS: [SessionModel; 5] = [
+    SessionModel { id: "claude-opus-5-6", label: "Opus 5.6" },
+    SessionModel { id: "claude-sonnet-5-6", label: "Sonnet 5.6" },
     SessionModel { id: "opus", label: "Opus" },
     SessionModel { id: "sonnet", label: "Sonnet" },
     SessionModel { id: "haiku", label: "Haiku" },
@@ -68,7 +85,8 @@ pub struct SessionModel {
 }
 
 pub fn claude_model(id: &str) -> SessionModel {
-    CLAUDE_MODELS.iter().copied().find(|m| m.id == id).unwrap_or(CLAUDE_MODELS[0])
+    let find = |id: &str| CLAUDE_MODELS.iter().copied().find(|m| m.id == id);
+    find(id).or_else(|| find(DEFAULT_CLAUDE_MODEL)).unwrap_or(CLAUDE_MODELS[0])
 }
 
 pub fn codex_model(id: &str) -> SessionModel {
@@ -132,7 +150,9 @@ fn default_master_cap() -> u64 {
 pub struct Settings {
     #[serde(default)]
     pub chat_alpha: Option<f32>,
-    #[serde(default, deserialize_with = "lenient_bubble")]
+    #[serde(default, deserialize_with = "lenient")]
+    pub color_theme: ColorTheme,
+    #[serde(default, deserialize_with = "lenient")]
     pub user_bubble: UserBubbleColor,
     /// Skip the local verify gate entirely.
     #[serde(default)]
@@ -172,6 +192,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             chat_alpha: None,
+            color_theme: ColorTheme::Blur,
             user_bubble: UserBubbleColor::RustRed,
             verify_disabled: false,
             verify_commands: HashMap::new(),
@@ -189,7 +210,7 @@ impl Default for Settings {
 }
 
 /// Unknown or malformed values fall back to the default instead of failing the whole file.
-fn lenient_bubble<'de, D: Deserializer<'de>>(d: D) -> Result<UserBubbleColor, D::Error> {
+fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
@@ -297,6 +318,10 @@ pub fn chat_alpha_override() -> Option<f32> {
 
 pub fn user_bubble() -> UserBubbleColor {
     saved().read().map(|s| s.user_bubble).unwrap_or_default()
+}
+
+pub fn color_theme() -> ColorTheme {
+    saved().read().map(|s| s.color_theme).unwrap_or_default()
 }
 
 pub fn notifications_enabled() -> bool {
@@ -455,6 +480,22 @@ mod tests {
         assert_eq!(loaded.chat_alpha, Some(0.25));
         std::fs::write(&path, br#"{"user_bubble":"pink"}"#).unwrap();
         assert_eq!(load_from(&path).user_bubble, UserBubbleColor::RustRed);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn color_theme_defaults_to_blur_and_roundtrips() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"chat_alpha":0.4}"#).unwrap();
+        assert_eq!(load_from(&path).color_theme, ColorTheme::Blur);
+        std::fs::write(&path, br#"{"chat_alpha":0.4,"color_theme":"neon"}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.color_theme, ColorTheme::Blur);
+        assert_eq!(loaded.chat_alpha, Some(0.4));
+        for theme in COLOR_THEME_ORDER {
+            save_to(&path, &Settings { color_theme: theme, ..Settings::default() }).unwrap();
+            assert_eq!(load_from(&path).color_theme, theme);
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

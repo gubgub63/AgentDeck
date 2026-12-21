@@ -27,6 +27,7 @@ mod palette;
 mod running;
 mod session;
 mod settings;
+mod settings_page;
 #[cfg(not(target_os = "macos"))]
 mod speech_stub;
 mod sidebar;
@@ -41,6 +42,7 @@ mod ui;
 mod usage;
 mod usage_sync;
 mod verify;
+mod verify_panel;
 mod voice;
 mod workspace;
 

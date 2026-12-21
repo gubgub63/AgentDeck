@@ -1,8 +1,13 @@
 //! Small reusable UI pieces: icons, monograms, dots, icon buttons, segmented control.
 
 mod controls;
+mod dialog;
 
-pub use controls::{badge, icon_button, kbd, pill_button, progress_bar, segmented_text, TextSegment};
+pub use controls::{badge, composer_action, composer_card, icon_button, kbd, pill_button, progress_bar, segmented_text, switch, TextSegment};
+pub use dialog::{
+    backdrop, dialog_card, dialog_footer, dialog_header, field_label, floating, ghost_button, outline_button,
+    primary_button, row_group,
+};
 
 use agentdeck_core::AgentKind;
 use gpui_kit::component::tooltip::Tooltip;

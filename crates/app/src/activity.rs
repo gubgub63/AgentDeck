@@ -60,13 +60,13 @@ pub fn activity(status: Status, items: &[Item], streaming: &str, subagents: &[Su
     match status {
         Status::WaitingApproval => Some(Activity {
             phase: Phase::Waiting,
-            label: "Waiting for your approval".into(),
+            label: "Attend ta validation".into(),
             detail: pending_approval_tool(items),
         }),
         Status::Error => Some(error_activity(items)),
         Status::Exited if matches!(last_turn_item(items), Some(Item::Error(_))) => Some(error_activity(items)),
-        Status::Idle if matches!(last_turn_item(items), Some(Item::Assistant(_))) => {
-            Some(Activity { phase: Phase::Done, label: "Done".into(), detail: None })
+        Status::Idle | Status::Starting if matches!(last_turn_item(items), Some(Item::Assistant(_))) => {
+            Some(Activity { phase: Phase::Done, label: "Terminé".into(), detail: None })
         }
         _ => None,
     }
@@ -79,10 +79,10 @@ pub fn activity_for(transcript: &Transcript) -> Option<Activity> {
 
 fn error_activity(items: &[Item]) -> Activity {
     let detail = items.iter().rev().find_map(|i| match i {
-        Item::Error(msg) => Some(session::one_line(msg, DETAIL_MAX)),
+        Item::Error(msg) => Some(session::one_line(&session::readable_error(msg), DETAIL_MAX)),
         _ => None,
     });
-    Activity { phase: Phase::Error, label: "Stopped on an error".into(), detail }
+    Activity { phase: Phase::Error, label: "Arrêté sur une erreur".into(), detail }
 }
 
 /// Last item of the conversation that belongs to the agent turn (local `!` runs
@@ -133,7 +133,8 @@ pub fn live_activity_label(
     subagents: &[Subagent],
 ) -> Option<String> {
     let running_sub = subagents.iter().any(|s| s.status == SubagentStatus::Running);
-    let live = matches!(status, Status::Starting | Status::Working) || running_sub;
+    // `Starting` is the CLI booting, often just a conversation being reopened: not thinking.
+    let live = status == Status::Working || running_sub;
     if !live {
         return None;
     }
@@ -141,12 +142,12 @@ pub fn live_activity_label(
         return Some(tool_activity_label(name, summary));
     }
     if running_sub {
-        return Some("Running agent…".into());
+        return Some("Sous-agent en cours…".into());
     }
     if !streaming.trim().is_empty() {
-        return Some("Writing…".into());
+        return Some("Écrit…".into());
     }
-    Some("Thinking…".into())
+    Some("Réfléchit…".into())
 }
 
 /// Master live row: idle / listening -> `None`; thinking, writing or a tool -> an activity.
@@ -159,10 +160,10 @@ pub fn master_live_activity(thinking: bool, writing: bool, tool: Option<&str>) -
         });
     }
     if writing {
-        return Some(Activity { phase: Phase::Writing, label: "Writing…".into(), detail: None });
+        return Some(Activity { phase: Phase::Writing, label: "Écrit…".into(), detail: None });
     }
     if thinking {
-        return Some(Activity { phase: Phase::Thinking, label: "Thinking…".into(), detail: None });
+        return Some(Activity { phase: Phase::Thinking, label: "Réfléchit…".into(), detail: None });
     }
     None
 }
@@ -176,17 +177,17 @@ fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
 
 fn tool_activity_label(name: &str, summary: &str) -> String {
     if is_agent_tool(name) {
-        return "Running agent…".into();
+        return "Sous-agent en cours…".into();
     }
     match tool_icon(name) {
-        "file-text" => with_target("Reading", summary),
-        "file-pen" => with_target("Editing", summary),
-        "terminal" => "Running command…".into(),
-        "search" => "Searching…".into(),
+        "file-text" => with_target("Lit", summary),
+        "file-pen" => with_target("Modifie", summary),
+        "terminal" => "Exécute une commande…".into(),
+        "search" => "Recherche…".into(),
         _ => {
             let title = name.trim();
             if title.is_empty() {
-                "Working…".into()
+                "Travaille…".into()
             } else {
                 format!("{title}…")
             }
@@ -262,15 +263,15 @@ mod tests {
     fn waiting_or_thinking_is_thinking() {
         assert_eq!(
             live_activity_label(Status::Starting, &[], "", &[]).as_deref(),
-            Some("Thinking…")
+            None
         );
         assert_eq!(
             live_activity_label(Status::Working, &[Item::User("go".into())], "", &[]).as_deref(),
-            Some("Thinking…")
+            Some("Réfléchit…")
         );
         assert_eq!(
             live_activity_label(Status::Working, &[], "   ", &[]).as_deref(),
-            Some("Thinking…")
+            Some("Réfléchit…")
         );
     }
 
@@ -278,7 +279,7 @@ mod tests {
     fn streaming_assistant_text_is_writing() {
         assert_eq!(
             live_activity_label(Status::Working, &[Item::User("go".into())], "Hello", &[]).as_deref(),
-            Some("Writing…")
+            Some("Écrit…")
         );
     }
 
@@ -292,7 +293,7 @@ mod tests {
                 &[],
             )
             .as_deref(),
-            Some("Reading lib.rs…")
+            Some("Lit lib.rs…")
         );
         assert_eq!(
             live_activity_label(
@@ -302,7 +303,7 @@ mod tests {
                 &[],
             )
             .as_deref(),
-            Some("Editing main.rs…")
+            Some("Modifie main.rs…")
         );
         assert_eq!(
             live_activity_label(
@@ -312,7 +313,7 @@ mod tests {
                 &[],
             )
             .as_deref(),
-            Some("Running command…")
+            Some("Exécute une commande…")
         );
         assert_eq!(
             live_activity_label(
@@ -322,7 +323,7 @@ mod tests {
                 &[],
             )
             .as_deref(),
-            Some("Searching…")
+            Some("Recherche…")
         );
         assert_eq!(
             live_activity_label(
@@ -332,12 +333,12 @@ mod tests {
                 &[],
             )
             .as_deref(),
-            Some("Running agent…")
+            Some("Sous-agent en cours…")
         );
         assert_eq!(
             live_activity_label(Status::Working, &[tool("Read", "", ToolState::Running)], "", &[])
                 .as_deref(),
-            Some("Reading…")
+            Some("Lit…")
         );
     }
 
@@ -345,12 +346,12 @@ mod tests {
     fn running_subagent_is_running_agent() {
         assert_eq!(
             live_activity_label(Status::Working, &[], "", &[sub(SubagentStatus::Running)]).as_deref(),
-            Some("Running agent…")
+            Some("Sous-agent en cours…")
         );
         // Parent turn can finish while a background subagent is still going.
         assert_eq!(
             live_activity_label(Status::Idle, &[], "", &[sub(SubagentStatus::Running)]).as_deref(),
-            Some("Running agent…")
+            Some("Sous-agent en cours…")
         );
         assert_eq!(
             live_activity_label(
@@ -360,7 +361,7 @@ mod tests {
                 &[sub(SubagentStatus::Completed), sub(SubagentStatus::Running)],
             )
             .as_deref(),
-            Some("Running agent…")
+            Some("Sous-agent en cours…")
         );
     }
 
@@ -373,12 +374,12 @@ mod tests {
 
     #[test]
     fn master_thinking_writing_and_tools_have_labels() {
-        assert_eq!(master_live_activity(true, false, None).unwrap().label, "Thinking…");
-        assert_eq!(master_live_activity(false, true, None).unwrap().label, "Writing…");
-        assert_eq!(master_live_activity(true, true, None).unwrap().label, "Writing…");
+        assert_eq!(master_live_activity(true, false, None).unwrap().label, "Réfléchit…");
+        assert_eq!(master_live_activity(false, true, None).unwrap().label, "Écrit…");
+        assert_eq!(master_live_activity(true, true, None).unwrap().label, "Écrit…");
         let reading = master_live_activity(true, false, Some("Read")).unwrap().label;
         assert!(!reading.is_empty());
-        assert_eq!(reading, "Reading…");
+        assert_eq!(reading, "Lit…");
         let working = master_live_activity(false, false, Some("Bash")).unwrap().label;
         assert!(!working.is_empty());
         assert_eq!(master_live_activity(true, false, None).unwrap().phase, Phase::Thinking);
@@ -394,7 +395,7 @@ mod tests {
     #[test]
     fn live_phases_follow_the_label_derivation() {
         let user = Item::User("go".into());
-        assert_eq!(phase(Status::Starting, &[], "", &[]), Some(Phase::Thinking));
+        assert_eq!(phase(Status::Starting, &[], "", &[]), None);
         assert_eq!(phase(Status::Working, &[user.clone()], "", &[]), Some(Phase::Thinking));
         assert_eq!(phase(Status::Working, &[user.clone()], "Hello", &[]), Some(Phase::Writing));
         let read = [tool("Read", "src/lib.rs", ToolState::Running)];
@@ -417,7 +418,7 @@ mod tests {
     fn running_tool_detail_names_the_command_but_not_files() {
         let bash = [tool("Bash", "cargo  test\n -p app", ToolState::Running)];
         let a = activity(Status::Working, &bash, "", &[]).unwrap();
-        assert_eq!(a.label, "Running command…");
+        assert_eq!(a.label, "Exécute une commande…");
         assert_eq!(a.detail.as_deref(), Some("cargo test -p app"));
         let read = [tool("Read", "src/lib.rs", ToolState::Running)];
         assert_eq!(activity(Status::Working, &read, "", &[]).unwrap().detail, None);
@@ -438,6 +439,8 @@ mod tests {
 
         let replied = [Item::User("go".into()), Item::Assistant("ok".into())];
         assert_eq!(phase(Status::Idle, &replied, "", &[]), Some(Phase::Done));
+        // Reopening a finished conversation: same line before and after the CLI is ready.
+        assert_eq!(phase(Status::Starting, &replied, "", &[]), Some(Phase::Done));
         // A notice or a local `!` run after the reply does not hide "done".
         let mut noticed = replied.to_vec();
         noticed.push(Item::SystemNotice("model switched".into()));

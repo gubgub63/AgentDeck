@@ -62,7 +62,7 @@ const NATIVES: [(&str, Option<&str>, &str); 15] = [
     ("auto-edit", None, "Autoriser automatiquement les éditions de fichiers"),
     ("settings", None, "Ouvrir les Réglages"),
     ("theme", None, "Ouvrir les Réglages"),
-    ("diff", None, "Afficher ou masquer le panneau Changes"),
+    ("diff", None, "Afficher ou masquer le panneau Modifications"),
     ("help", None, "Lister les commandes disponibles"),
 ];
 
@@ -149,10 +149,10 @@ fn tui_hint(name: &str, kind: AgentKind) -> String {
         "vim" => Some("Le mode Vim n'existe que dans le terminal ; le composer AgentDeck reste un éditeur standard."),
         "terminal-setup" => Some("Rien à configurer : Entrée envoie, Maj+Entrée insère une ligne."),
         "keybindings" => {
-            Some("Raccourcis AgentDeck : ⌘K palette, ⌘N Claude, ⇧⌘N Codex, ⌘/ modèle, ⌘. effort, ⌘, réglages, ⇧⌘D changes.")
+            Some("Raccourcis AgentDeck : ⌘K palette, ⌘N Claude, ⇧⌘N Codex, ⌘/ modèle, ⌘. effort, ⌘, réglages, ⇧⌘D modifications.")
         }
         "statusline" => Some("Les quotas sont affichés en bas de la barre latérale (/usage pour le détail)."),
-        "ide" => Some("Les fichiers modifiés sont dans le panneau Changes (/diff ou ⇧⌘D)."),
+        "ide" => Some("Les fichiers modifiés sont dans le panneau Modifications (/diff ou ⇧⌘D)."),
         "mcp" => Some("Les serveurs MCP et leur statut sont listés dans le menu / du composer."),
         "doctor" => Some("Lancez le diagnostic dans un terminal, ou tapez !claude doctor ici."),
         _ => None,

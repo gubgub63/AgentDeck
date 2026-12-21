@@ -91,11 +91,11 @@ pub fn relative_time(updated_at_ms: i64) -> String {
         .unwrap_or(0);
     let secs = ((now - updated_at_ms) / 1000).max(0);
     match secs {
-        0..=59 => "now".into(),
+        0..=59 => "<1m".into(),
         60..=3599 => format!("{}m", secs / 60),
         3600..=86_399 => format!("{}h", secs / 3600),
-        86_400..=2_591_999 => format!("{}d", secs / 86_400),
-        _ => format!("{}mo", secs / 2_592_000),
+        86_400..=2_591_999 => format!("{}j", secs / 86_400),
+        _ => format!("{}mois", secs / 2_592_000),
     }
 }
 
@@ -107,10 +107,10 @@ pub fn ago(ms: i64) -> String {
         .unwrap_or(0);
     let secs = ((now - ms) / 1000).max(0);
     match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        86_400..=2_591_999 => format!("{} d ago", secs / 86_400),
-        _ => format!("{} mo ago", secs / 2_592_000),
+        0..=59 => "à l'instant".into(),
+        60..=3599 => format!("il y a {} min", secs / 60),
+        3600..=86_399 => format!("il y a {} h", secs / 3600),
+        86_400..=2_591_999 => format!("il y a {} j", secs / 86_400),
+        _ => format!("il y a {} mois", secs / 2_592_000),
     }
 }

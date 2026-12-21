@@ -846,7 +846,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .window_control_area(WindowControlArea::Drag)
         .when(!ws.sidebar_visible, |d| {
             d.pl(px(78.)).child(
-                ui::icon_button("master-show-sidebar", "panel-left", "Show sidebar  ⌘B")
+                ui::icon_button("master-show-sidebar", "panel-left", "Afficher la barre latérale  ⌘B")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
         })
@@ -1006,11 +1006,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     .max_h(px(560.))
                     .overflow_y_scroll()
                     .p_4()
-                    .rounded(px(theme::RADIUS_CARD))
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::popover())
-                    .shadow_lg()
+                    .occlude()
+                    .map(ui::floating)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(settings_body(cx)),
             )
@@ -1029,7 +1026,7 @@ fn empty_state(cx: &mut Context<Workspace>) -> impl IntoElement {
             .id(("master-example", i))
             .h(px(30.))
             .px_3()
-            .rounded_full()
+            .rounded(px(theme::RADIUS_CONTROL))
             .border_1()
             .border_color(theme::border())
             .h_flex()
@@ -1422,7 +1419,7 @@ fn call_icon_button(id: &'static str, glyph: &'static str, tip_text: &'static st
         .cursor_pointer()
         .size(px(28.))
         .flex_none()
-        .rounded_full()
+        .rounded(px(theme::RADIUS_CONTROL))
         .h_flex()
         .items_center()
         .justify_center()
@@ -1464,7 +1461,7 @@ fn voice_call_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEleme
         .w_full()
         .h(px(40.))
         .px(px(10.))
-        .rounded(px(20.))
+        .rounded(px(theme::RADIUS_CARD))
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border())
@@ -1490,7 +1487,7 @@ fn voice_call_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEleme
                 .flex_none()
                 .h(px(22.))
                 .px_2()
-                .rounded_full()
+                .rounded(px(theme::RADIUS_SM))
                 .bg(theme::amber().opacity(0.18))
                 .h_flex()
                 .items_center()
@@ -1538,7 +1535,7 @@ fn voice_call_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEleme
                         .cursor_pointer()
                         .size(px(28.))
                         .flex_none()
-                        .rounded_full()
+                        .rounded(px(theme::RADIUS_CONTROL))
                         .bg(theme::red())
                         .h_flex()
                         .items_center()
@@ -1557,92 +1554,51 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let phase = voice::call_bar_phase(m.voice_mode, m.call_muted);
     let show_call = voice::call_bar_visible(phase);
 
-    let plus = div()
-        .id("master-plus")
-        .tooltip(ui::tip(if dictating { "Arrêter la dictée" } else { "Dicter" }))
-        .cursor_pointer()
-        .size(px(28.))
-        .flex_none()
-        .rounded_full()
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .when(dictating, |d| d.bg(theme::red()))
-        .when(!dictating, |d| d.hover(|d| d.bg(theme::bg_hover())))
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_master_dictation(window, cx)))
-        .child(icon("plus").size_4().text_color(if dictating { theme::on_primary() } else { theme::text_muted() }));
-
-    let action = if has_text {
-        div()
-            .id("master-send")
-            .tooltip(ui::tip("Envoyer"))
-            .cursor_pointer()
-            .size(px(32.))
-            .flex_none()
-            .rounded_full()
-            .bg(theme::primary())
-            .h_flex()
-            .items_center()
-            .justify_center()
-            .hover(|d| d.opacity(0.88))
-            .on_click(cx.listener(|this, _, window, cx| this.master_send_input(window, cx)))
-            .child(icon("arrow-up").size_4().text_color(theme::on_primary()))
-            .into_any_element()
+    let dictate = if dictating {
+        ui::composer_action("master-dictate", "mic", "Arrêter la dictée", theme::red())
     } else {
-        div()
-            .id("master-voice-mode")
-            .tooltip(ui::tip(if m.voice_mode {
-                "Appel vocal en cours"
-            } else {
-                "Démarrer un appel vocal"
-            }))
-            .cursor_pointer()
-            .size(px(32.))
-            .flex_none()
-            .rounded_full()
-            .bg(theme::amber())
-            .h_flex()
-            .items_center()
-            .justify_center()
-            .hover(|d| d.opacity(0.88))
-            .on_click(cx.listener(|this, _, window, cx| {
-                if !this.master.voice_mode {
-                    this.toggle_master_voice_mode(window, cx);
-                }
-            }))
-            .child(icon("mic").size_4().text_color(theme::on_primary()))
-            .into_any_element()
+        ui::icon_button("master-dictate", "mic", "Dicter")
+    }
+    .on_click(cx.listener(|this, _, window, cx| this.toggle_master_dictation(window, cx)));
+
+    let call = ui::icon_button(
+        "master-voice-mode",
+        "phone",
+        if m.voice_mode { "Appel vocal en cours" } else { "Démarrer un appel vocal" },
+    )
+    .when(m.voice_mode, |d| d.text_color(theme::amber()))
+    .on_click(cx.listener(|this, _, window, cx| {
+        if !this.master.voice_mode {
+            this.toggle_master_voice_mode(window, cx);
+        }
+    }));
+
+    let send = if has_text {
+        ui::composer_action("master-send", "arrow-up", "Envoyer  ↵", theme::primary())
+            .on_click(cx.listener(|this, _, window, cx| this.master_send_input(window, cx)))
+    } else {
+        ui::icon_button("master-send", "arrow-up", "Écris un message pour l'envoyer")
+            .cursor_default()
+            .bg(theme::white(0.05))
+            .text_color(theme::text_faint())
     };
 
-    let pill = div()
-        .w_full()
-        .h(px(48.))
-        .px(px(8.))
-        .rounded_full()
-        .bg(theme::composer_fill())
-        .border_1()
-        .border_color(theme::border())
-        .h_flex()
-        .items_center()
-        .gap_1()
-        .child(plus)
+    // Same card as the chat composer.
+    let card = ui::composer_card(false)
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .h_flex()
-                .items_center()
+                .w_full()
+                .min_h(px(32.))
                 .child(Textarea::new(&ws.master_input).appearance(false).bordered(false)),
         )
-        .child(action);
+        .child(div().w_full().h_flex().items_center().gap_1().child(dictate).child(call).child(div().flex_1()).child(send));
 
     let stack = div()
         .w_full()
         .v_flex()
         .gap(px(6.))
         .when(show_call, |d| d.child(voice_call_bar(ws, cx)))
-        .child(pill)
+        .child(card)
         .when_some(m.blocked.clone(), |d, message| {
             d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
         });
@@ -1732,6 +1688,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .items_center()
                 .gap_2()
                 .h(px(32.))
+                .flex_none()
                 .px_2()
                 .rounded(px(theme::RADIUS_CONTROL))
                 .cursor_pointer()
@@ -1772,7 +1729,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                         settings::resolve_master_model(&s.master_model, &s.default_claude_model).note
                     )),
                 ))
-                .child(models),
+                .child(div().flex().child(models)),
         )
         .child(
             div()
@@ -1795,7 +1752,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                         .child("Télécharger des voix Premium (plus naturelles)…"),
                 ),
         )
-        .child(div().v_flex().gap_2().child(section("Vitesse de lecture", None)).child(speeds))
+        .child(div().v_flex().gap_2().child(section("Vitesse de lecture", None)).child(div().flex().child(speeds)))
         .child(
             div()
                 .id("master-announce")
@@ -1809,19 +1766,13 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                     "Annonces vocales",
                     Some("Lire à voix haute quand un agent lancé par le Master finit ou demande une validation.".into()),
                 ))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(if announce { theme::green() } else { theme::text_muted() })
-                        .child(if announce { "Activées" } else { "Désactivées" }),
-                ),
+                .child(ui::switch(announce)),
         )
         .child(
             div()
                 .v_flex()
                 .gap_2()
                 .child(section("Plafond quotidien", Some("Au-delà, le Master n'exécute plus que les ordres directs (0 token).".into())))
-                .child(caps),
+                .child(div().flex().child(caps)),
         )
 }

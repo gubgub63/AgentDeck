@@ -12,11 +12,11 @@ use crate::workspace::Workspace;
 
 fn status_label(state: AttentionState) -> &'static str {
     match state {
-        AttentionState::Idle => "Idle",
-        AttentionState::Working => "Working",
-        AttentionState::NeedsApproval => "Needs approval",
-        AttentionState::Error => "Error",
-        AttentionState::DoneUnread => "Done",
+        AttentionState::Idle => "Inactif",
+        AttentionState::Working => "En cours",
+        AttentionState::NeedsApproval => "À valider",
+        AttentionState::Error => "Erreur",
+        AttentionState::DoneUnread => "Terminé",
     }
 }
 
@@ -37,16 +37,29 @@ pub fn render(
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let mut body = div().v_flex().gap_4().p_4().w_full();
-    body = body.child(running_section(running, cx));
-    let mut grid = div().h_flex().flex_wrap().gap_3().w_full();
-    if sessions.is_empty() {
-        grid = grid.child(
-            div()
-                .text_size(px(theme::TEXT_UI))
-                .text_color(theme::text_muted())
-                .child("No live sessions. Start a chat in any project."),
-        );
+    if sessions.is_empty() && running.is_empty() {
+        return div()
+            .id("mission-control")
+            .flex_1()
+            .min_h_0()
+            .v_flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .pb_10()
+            .child(ui::icon("layout-dashboard").size_6().text_color(theme::text_faint()))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).child("Aucune session en cours"))
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(theme::text_muted())
+                    .child("Lance une conversation : tu suivras ici tous tes agents d'un coup d'œil."),
+            );
     }
+    if !running.is_empty() {
+        body = body.child(running_section(running, cx));
+    }
+    let mut grid = div().flex().flex_wrap().items_stretch().gap_3().w_full();
     for session in sessions {
         grid = grid.child(card(session, cx));
     }
@@ -74,18 +87,10 @@ pub fn render(
 fn running_section(running: &[RunningEntry], cx: &mut Context<Workspace>) -> impl IntoElement {
     let now = crate::usage::now_ms();
     let mut list = div().v_flex().gap_1();
-    if running.is_empty() {
-        list = list.child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(theme::text_muted())
-                .child("No agents running."),
-        );
-    }
     for (ix, entry) in running.iter().enumerate() {
         let pane = entry.pane;
         let elapsed = crate::running::elapsed_label(entry.started_at_ms, now);
-        let kind = if entry.is_session { "Session" } else { "Subagent" };
+        let kind = if entry.is_session { "Session" } else { "Sous-agent" };
         let detail = if entry.subagent_type.is_empty() {
             entry.label.clone()
         } else {
@@ -134,7 +139,7 @@ fn running_section(running: &[RunningEntry], cx: &mut Context<Workspace>) -> imp
                         .flex_none()
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child(if elapsed.is_empty() { "running".into() } else { elapsed }),
+                        .child(if elapsed.is_empty() { "en cours".into() } else { elapsed }),
                 ),
         );
     }
@@ -150,7 +155,7 @@ fn running_section(running: &[RunningEntry], cx: &mut Context<Workspace>) -> imp
                     div()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
-                        .child("Running agents"),
+                        .child("Agents en cours"),
                 )
                 .child(
                     div()
@@ -165,7 +170,7 @@ fn running_section(running: &[RunningEntry], cx: &mut Context<Workspace>) -> imp
 fn card(session: &SessionAttention, cx: &mut Context<Workspace>) -> impl IntoElement {
     let pane = session.pane;
     let needs = session.state == AttentionState::NeedsApproval && session.pending_request().is_some();
-    let snippet = if session.snippet.is_empty() { "No output yet.".to_string() } else { session.snippet.clone() };
+    let snippet = if session.snippet.is_empty() { "Pas encore de réponse.".to_string() } else { session.snippet.clone() };
     div()
         .id(("mission-card", pane))
         .w(px(280.))
@@ -174,7 +179,7 @@ fn card(session: &SessionAttention, cx: &mut Context<Workspace>) -> impl IntoEle
         .rounded(px(theme::RADIUS_CARD))
         .border_1()
         .border_color(theme::border())
-        .bg(theme::bg_surface())
+        .bg(theme::bg_card())
         .v_flex()
         .gap_2()
         .cursor_pointer()
@@ -230,8 +235,8 @@ fn card(session: &SessionAttention, cx: &mut Context<Workspace>) -> impl IntoEle
                     .gap_2()
                     .pt_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(approve_btn(("mc-allow", pane), "Approve", true, pane, cx))
-                    .child(approve_btn(("mc-deny", pane), "Deny", false, pane, cx)),
+                    .child(approve_btn(("mc-allow", pane), "Autoriser", true, pane, cx))
+                    .child(approve_btn(("mc-deny", pane), "Refuser", false, pane, cx)),
             )
         })
 }

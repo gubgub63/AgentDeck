@@ -56,6 +56,20 @@ impl Layout {
         self.leaves().contains(&ix)
     }
 
+    /// `n` panes side by side starting with `first`.
+    pub fn starting_with(first: usize, n: usize) -> Self {
+        Self::row(std::iter::once(first).chain((0..MAX_PANES).filter(|ix| *ix != first)).take(n))
+    }
+
+    /// Show pane `new` where pane `old` was; `old` keeps running, hidden.
+    pub fn replace(&mut self, old: usize, new: usize) {
+        match self {
+            Layout::Leaf(ix) if *ix == old => *ix = new,
+            Layout::Leaf(_) => {}
+            Layout::Split(_, kids) => kids.iter_mut().for_each(|k| k.replace(old, new)),
+        }
+    }
+
     /// Put pane `new` next to pane `target` (after it), in direction `dir`.
     pub fn split(&mut self, target: usize, new: usize, dir: Dir) -> bool {
         let done = self.split_in(target, new, dir);
@@ -120,6 +134,39 @@ impl Layout {
     }
 }
 
+/// What one pane holds, as far as opening a conversation is concerned.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PaneUse {
+    /// Already shows the wanted conversation, agent alive.
+    pub wanted: bool,
+    /// Has work that would be killed by starting something else in it.
+    pub busy: bool,
+    pub empty: bool,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Already open: show this pane, start nothing.
+    Show(usize),
+    /// Start the conversation in this pane.
+    Start(usize),
+    /// Every pane has an agent at work.
+    Full,
+}
+
+/// Where to open a conversation without ever stopping an agent at work.
+pub fn choose_slot(focused: usize, panes: &[PaneUse]) -> Slot {
+    if let Some(ix) = panes.iter().position(|p| p.wanted) {
+        return Slot::Show(ix);
+    }
+    if !panes[focused].busy {
+        return Slot::Start(focused);
+    }
+    let hidden = |want_empty: bool| panes.iter().position(|p| !p.visible && !p.busy && p.empty == want_empty);
+    hidden(true).or_else(|| hidden(false)).map_or(Slot::Full, Slot::Start)
+}
+
 /// Width reserved for the macOS traffic lights when they are not inside the sidebar.
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
 
@@ -134,41 +181,51 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let switcher = div()
         .h_flex()
         .gap_0p5()
-        .child(split("split-right", "columns-2", "Split côte à côte", Dir::Row, cx))
-        .child(split("split-down", "rows-2", "Split haut / bas", Dir::Column, cx));
+        .child(split("split-right", "columns-2", "Diviser côte à côte", Dir::Row, cx))
+        .child(split("split-down", "rows-2", "Diviser haut / bas", Dir::Column, cx));
     // With one pane its title chip lives in the bar; with several, each pane has its own.
     let single = ws.layout.count() == 1;
-    let header = single.then(|| ws.panes[0].update(cx, |p, cx| p.header(cx)));
+    let header = single.then(|| ws.panes[ws.layout.leaves()[0]].update(cx, |p, cx| p.header(cx)));
+
+    let separator = || div().flex_none().w(px(1.)).h(px(16.)).mx_1().bg(theme::border());
 
     div()
         .h_flex()
         .items_center()
-        .gap_2()
+        .gap_0p5()
         .h(px(theme::TOPBAR_H))
         .px_3()
         .flex_none()
         .window_control_area(WindowControlArea::Drag)
         .when(!ws.sidebar_visible, |d| {
             d.pl(px(TRAFFIC_LIGHTS_W)).child(
-                ui::icon_button("show-sidebar", "panel-left", "Show sidebar  ⌘B")
+                ui::icon_button("show-sidebar", "panel-left", "Afficher la barre latérale  ⌘B")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
         })
-        .child(div().flex_1().min_w_0().h_flex().children(header))
+        .child(div().flex_1().min_w_0().h_flex().map(|d| {
+            if ws.mission_control {
+                d.px_2().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Mission Control")
+            } else {
+                d.children(header)
+            }
+        }))
         .child(switcher)
+        .child(separator())
         .child(
             ui::icon_button("open-master", "audio-lines", "Master  ⌘⇧M")
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx))),
         )
         .child(
-            ui::icon_button("open-arena", "columns-2", "Arena")
+            ui::icon_button("open-arena", "swords", "Arena")
                 .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx))),
         )
+        .child(separator())
         .when(
             ws.panes.get(ws.focused).is_some_and(|p| p.read(cx).can_interrogate()),
             |d| {
                 d.child(
-                    ui::icon_button("audit-diff", "scan-search", "Audit diff in fresh session")
+                    ui::icon_button("audit-diff", "scan-search", "Auditer le diff dans une nouvelle session")
                         .on_click(cx.listener(|this, _, window, cx| {
                             let pane = this.panes[this.focused].clone();
                             this.begin_interrogate(pane, window, cx);
@@ -184,25 +241,41 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .child(
-                    ui::icon_button("changes-btn", "git-compare", "Changes  ⌘⇧D")
+                    ui::icon_button("changes-btn", "git-compare", "Modifications  ⌘⇧D")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
                 )
                 .when(n > 0, |d| d.child(ui::badge(n.to_string(), theme::amber())))
         })
         .child({
-            let (label, color) = match ws.verify_status {
-                crate::verify::VerifyStatus::Idle => ("Verify", theme::text_muted()),
-                crate::verify::VerifyStatus::Running => ("Verify…", theme::amber()),
-                crate::verify::VerifyStatus::Passed => ("Verify", theme::green()),
-                crate::verify::VerifyStatus::Failed => ("Verify", theme::red()),
-                crate::verify::VerifyStatus::Disabled => ("Verify off", theme::text_faint()),
-                crate::verify::VerifyStatus::Unavailable => ("Verify", theme::text_faint()),
+            use crate::verify::VerifyStatus as V;
+            let (name, label, color) = match ws.verify_status {
+                V::Idle => ("circle-check", "Vérifier", theme::text_muted()),
+                V::Running => ("loader-circle", "Vérification…", theme::amber()),
+                V::Passed => ("circle-check", "Vérifié", theme::green()),
+                V::Failed => ("circle-x", "Échec", theme::red()),
+                V::Disabled | V::Unavailable => ("circle-check", "Vérifier", theme::text_faint()),
             };
             div()
                 .id("verify-badge")
+                .flex_none()
+                .ml_1()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .border_1()
+                .border_color(theme::border())
                 .cursor_pointer()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(color)
+                .hover(|d| d.bg(theme::bg_hover()))
+                .active(|d| d.bg(theme::bg_selected()))
+                .tooltip(ui::tip("Lancer les tests du projet"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_drawer(cx)))
-                .child(ui::badge(label, color))
+                .child(ui::icon(name).size_3p5())
+                .child(label)
         })
 }
 
@@ -256,7 +329,7 @@ fn running_strip(running: &[crate::running::RunningEntry], cx: &mut Context<Work
                 .flex_none()
                 .text_size(px(theme::TEXT_TINY))
                 .text_color(theme::text_muted())
-                .child(format!("Running agents · {}", running.len())),
+                .child(format!("Agents en cours · {}", running.len())),
         );
     for (ix, entry) in running.iter().take(8).enumerate() {
         let pane = entry.pane;
@@ -325,7 +398,7 @@ fn render_node(ws: &Workspace, node: &Layout, left: bool, top: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dir, Layout};
+    use super::{Dir, Layout, PaneUse, Slot, choose_slot};
 
     #[test]
     fn same_split_twice_gives_three_panes_in_a_row() {
@@ -348,5 +421,32 @@ mod tests {
         assert_eq!(l, Layout::Leaf(1));
         assert!(!l.remove(1));
         assert_eq!(Layout::four().leaves(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn opening_a_conversation_never_stops_a_working_agent() {
+        let busy = PaneUse { busy: true, visible: true, ..Default::default() };
+        let hidden_busy = PaneUse { busy: true, ..Default::default() };
+        let empty = PaneUse { empty: true, ..Default::default() };
+        let idle = PaneUse { visible: true, ..Default::default() };
+        // Idle pane: reused. Busy pane: the new one opens in a free hidden pane.
+        assert_eq!(choose_slot(0, &[idle, empty, empty, empty]), Slot::Start(0));
+        assert_eq!(choose_slot(0, &[busy, hidden_busy, empty, empty]), Slot::Start(2));
+        // A hidden finished chat can be reused, a working one cannot.
+        let hidden_idle = PaneUse::default();
+        assert_eq!(choose_slot(0, &[busy, hidden_busy, hidden_idle, hidden_busy]), Slot::Start(2));
+        assert_eq!(choose_slot(0, &[busy, hidden_busy, hidden_busy, hidden_busy]), Slot::Full);
+        // Coming back to a conversation at work shows it as is.
+        let wanted = PaneUse { wanted: true, busy: true, ..Default::default() };
+        assert_eq!(choose_slot(0, &[busy, wanted, empty, empty]), Slot::Show(1));
+    }
+
+    #[test]
+    fn replace_swaps_one_leaf_only() {
+        let mut l = Layout::row([0, 1]);
+        l.replace(1, 3);
+        assert_eq!(l.leaves(), [0, 3]);
+        assert_eq!(Layout::starting_with(2, 1), Layout::Leaf(2));
+        assert_eq!(Layout::starting_with(2, 2).leaves(), [2, 0]);
     }
 }

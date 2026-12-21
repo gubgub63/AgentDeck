@@ -37,7 +37,7 @@ use crate::ui::{self, icon};
 use crate::working::WorkingIndicator;
 use crate::{session, settings, theme};
 
-const FOLLOW_UP: &str = "Send a follow-up";
+const FOLLOW_UP: &str = "Envoyer un message";
 
 /// What a pane tells the workspace.
 pub enum PaneEvent {
@@ -75,7 +75,7 @@ pub enum PaneEvent {
     ApprovalNeeded { tool: String },
     /// The session entered `Error`.
     SessionFailed,
-    /// "End session": the session is closed; the workspace removes its chat from the
+    /// "Terminer la session": the session is closed; the workspace removes its chat from the
     /// sidebar (like the trash button) and the pane from the split.
     Close(Option<ConversationSummary>),
     /// Start this pane in an isolated ephemeral worktree.
@@ -207,7 +207,7 @@ impl ChatPane {
             TextareaState::new(window, cx)
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
-                .placeholder("Edit message…")
+                .placeholder("Modifier le message…")
         });
         let edit_sub = cx.subscribe_in(&edit_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => this.submit_user_edit(window, cx),
@@ -301,7 +301,7 @@ impl ChatPane {
             .items
             .iter()
             .find_map(|i| if let Item::User(t) = i { Some(session::one_line(t, 80)) } else { None })
-            .unwrap_or_else(|| "New chat".into())
+            .unwrap_or_else(|| "Nouvelle conversation".into())
     }
 
     /// Snapshot of this pane's conversation for AgentDeck's own history store.
@@ -329,7 +329,8 @@ impl ChatPane {
             .iter()
             .rev()
             .find_map(|i| match i {
-                Item::Assistant(t) | Item::User(t) | Item::Error(t) => Some(session::one_line(t, 90)),
+                Item::Assistant(t) | Item::User(t) => Some(session::one_line(t, 90)),
+                Item::Error(t) => Some(session::one_line(&session::readable_error(t), 90)),
                 Item::Approval { tool, description, state: ApprovalState::Pending, .. } => {
                     Some(session::one_line(&format!("{tool}: {description}"), 90))
                 }
@@ -354,6 +355,20 @@ impl ChatPane {
 
     pub fn is_busy(&self) -> bool {
         matches!(self.transcript.status, Status::Working | Status::WaitingApproval)
+    }
+
+    /// Work that replacing this session would kill: a turn, a subagent or a `!` command.
+    pub fn has_live_work(&self) -> bool {
+        self.is_busy()
+            || !self.bash_handles.is_empty()
+            || self.transcript.subagents.iter().any(|s| s.status == session::SubagentStatus::Running)
+    }
+
+    /// `id` is loaded here and its agent still answers.
+    pub fn holds_conversation(&self, id: &str) -> bool {
+        self.kind.is_some()
+            && self.session_id().as_deref() == Some(id)
+            && !matches!(self.transcript.status, Status::Empty | Status::Error | Status::Exited)
     }
 
     /// Working directory of the live session: worktree checkout or the project folder.
@@ -443,7 +458,7 @@ impl ChatPane {
         let placeholder = if conversation.is_some() {
             FOLLOW_UP.to_string()
         } else {
-            format!("Message {}…  ( / for commands )", theme::agent_name(kind))
+            format!("Message à {}…  ( / pour les commandes )", theme::agent_name(kind))
         };
         self.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
@@ -479,7 +494,8 @@ impl ChatPane {
                 .detach();
             }
             Err(e) => {
-                self.transcript.apply(AgentEvent::Error { message: format!("could not start {kind}: {e:#}") });
+                self.transcript.apply(AgentEvent::Error { message: format!("Impossible de démarrer {kind} : {e:#}") });
+                self.sync_transcript_view(cx);
             }
         }
 
@@ -528,7 +544,9 @@ impl ChatPane {
 
     /// Push the current transcript into the virtualized view without leasing
     /// `ChatPane` a second time. The snapshot is borrowed from `self`.
+    /// The status line follows the same data, so it is refreshed here and never apart.
     pub(crate) fn sync_transcript_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_timer(cx);
         let conv_gen = self.conv_gen;
         let snapshot = crate::transcript::TranscriptSnapshot::from_transcript(&self.transcript, conv_gen);
         self.transcript_view.update(cx, |t, cx| t.sync_from_pane(snapshot, cx));
@@ -557,7 +575,6 @@ impl ChatPane {
         let stick = self.near_bottom(cx);
         self.transcript.apply(AgentEvent::TextDelta { text: chunk });
         self.sync_transcript_view(cx);
-        self.sync_timer(cx);
         if stick {
             self.transcript_view.update(cx, |t, _| t.follow_tail());
         }
@@ -577,7 +594,12 @@ impl ChatPane {
         match &event {
             AgentEvent::Usage(snap) => cx.emit(PaneEvent::Usage(snap.clone())),
             AgentEvent::Completions { items } => self.completions = Some(items.clone()),
-            AgentEvent::AvailableModels { models } => self.models = models.clone(),
+            AgentEvent::AvailableModels { models } => {
+                self.models = match self.kind {
+                    Some(kind) => with_builtin_models(kind, models.clone()),
+                    None => models.clone(),
+                };
+            }
             AgentEvent::ModelChanged { model, effort } => {
                 self.transcript.model = Some(model.clone());
                 if let Some(e) = effort {
@@ -611,7 +633,7 @@ impl ChatPane {
             let effort = effort.clone().unwrap_or_else(|| self.effort.clone());
             let kind = self.kind.map(theme::agent_name).unwrap_or("Agent");
             self.transcript.items.push(Item::SystemNotice(format!(
-                "Switched to {kind} · {} ({})",
+                "Passage à {kind} · {} ({})",
                 short_model(model),
                 effort
             )));
@@ -633,7 +655,6 @@ impl ChatPane {
         if started {
             self.persist_bash();
         }
-        self.sync_timer(cx);
         self.sync_transcript_view(cx);
         if stick {
             self.transcript_view.update(cx, |t, _| t.follow_tail());
@@ -812,10 +833,10 @@ impl ChatPane {
         let Some(ckpt) = self.checkpoints.get(&ix).cloned() else { return };
         match crate::checkpoint::restore(&cwd, &ckpt) {
             Ok(()) => {
-                self.push_notice("Rewound working tree to before this turn.".into(), cx);
+                self.push_notice("Fichiers restaurés à leur état d'avant ce tour.".into(), cx);
                 cx.emit(PaneEvent::GitDirty);
             }
-            Err(err) => self.push_notice(format!("Rewind failed: {err}"), cx),
+            Err(err) => self.push_notice(format!("Restauration échouée : {err}"), cx),
         }
     }
 
@@ -924,7 +945,7 @@ impl ChatPane {
         self.edit_input.update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(err) = restore_err {
             self.transcript.items.push(Item::SystemNotice(format!(
-                "Could not restore the working tree before editing: {err}"
+                "Impossible de restaurer les fichiers avant la modification : {err}"
             )));
         }
         self.send_command(prepared.command);
@@ -1245,6 +1266,7 @@ impl ChatPane {
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.send_command(Command::Interrupt);
         self.transcript.cancel_running_subagents();
+        self.sync_timer(cx);
         cx.notify();
     }
 
@@ -1631,12 +1653,12 @@ impl ChatPane {
                 .child(
                     ui::pill_button(("wt-apply", self.index), false)
                         .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ApplyWorktree)))
-                        .child("Apply"),
+                        .child("Appliquer"),
                 )
                 .child(
                     ui::pill_button(("wt-clean", self.index), false)
                         .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::CleanupWorktree)))
-                        .child("Clean up"),
+                        .child("Nettoyer"),
                 )
         });
 
@@ -1646,10 +1668,10 @@ impl ChatPane {
                 .ghost()
                 .xsmall()
                 .icon(icon("ellipsis"))
-                .tooltip("More")
+                .tooltip("Plus d'actions")
                 .dropdown_menu(move |menu, _, _| {
                     let this = this.clone();
-                    menu.item(PopupMenuItem::new("End session").on_click(move |_, _, cx| {
+                    menu.item(PopupMenuItem::new("Terminer la session").on_click(move |_, _, cx| {
                         this.update(cx, |p, cx| {
                             let conv = p.conversation_record();
                             p.close_session(cx);
@@ -1679,12 +1701,13 @@ impl ChatPane {
                 .h_flex()
                 .items_center()
                 .gap_2()
-                .h(px(34.))
-                .px_3()
-                .rounded_full()
+                .h(px(36.))
+                .px_4()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::border_faint())
-                .text_color(theme::text_muted())
+                .border_color(theme::border())
+                .text_color(theme::text())
                 .when(enabled, |d| {
                     d.cursor_pointer()
                         .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
@@ -1706,9 +1729,9 @@ impl ChatPane {
                 .gap_1p5()
                 .text_size(px(15.))
                 .text_color(theme::text_muted())
-                .child("Start a chat in")
+                .child("Nouvelle conversation dans")
                 .child(div().text_color(theme::text()).child(p.name.clone())),
-            None => div().text_size(px(15.)).text_color(theme::text_muted()).child("Add a project to begin"),
+            None => div().text_size(px(15.)).text_color(theme::text_muted()).child("Ajoute un projet pour commencer"),
         };
         let git_ok = project.as_ref().is_some_and(|p| worktree::is_git_repo(&p.path));
         let isolate = self.isolate_next;
@@ -1735,8 +1758,8 @@ impl ChatPane {
                         this.isolate_next = !this.isolate_next;
                         cx.notify();
                     }))
-                    .child(icon(if isolate { "check" } else { "git-compare" }).size_3p5())
-                    .child("Start in isolated worktree"),
+                    .child(icon(if isolate { "check" } else { "git-branch" }).size_3p5())
+                    .child("Démarrer dans une worktree isolée"),
             )
         })
         .when(enabled, |d| {
@@ -1799,7 +1822,7 @@ impl ChatPane {
                                 .items_center()
                                 .gap_2()
                                 .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
-                                .child(format!("{agent} wants to run {tool}"))
+                                .child(format!("{agent} demande à utiliser {tool}"))
                                 .when(n > 1, |d| {
                                     d.child(div().text_color(theme::text_faint()).child(format!("1 / {n}")))
                                 }),
@@ -1825,7 +1848,7 @@ impl ChatPane {
                                         this.approval_expanded = !this.approval_expanded;
                                         cx.notify();
                                     }))
-                                    .child(if self.approval_expanded { "Collapse" } else { "Expand" }),
+                                    .child(if self.approval_expanded { "Réduire" } else { "Tout afficher" }),
                             )
                         })
                         .child(
@@ -1848,7 +1871,7 @@ impl ChatPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.approve(a.clone(), ApprovalDecision::Allow, cx)
                                         }))
-                                        .child("Allow")
+                                        .child("Autoriser")
                                         .child(ui::kbd("↵")),
                                 )
                                 .child(
@@ -1866,7 +1889,7 @@ impl ChatPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.approve(b.clone(), ApprovalDecision::AllowForSession, cx)
                                         }))
-                                        .child("Allow for session")
+                                        .child("Autoriser pour la session")
                                         .child(ui::kbd("⇧↵")),
                                 )
                                 .child(
@@ -1883,7 +1906,7 @@ impl ChatPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.approve(c.clone(), ApprovalDecision::Deny { message: None }, cx)
                                         }))
-                                        .child("Deny")
+                                        .child("Refuser")
                                         .child(ui::kbd("Esc")),
                                 )
                                 .child(
@@ -1897,7 +1920,7 @@ impl ChatPane {
                                             this.focus_input(window, cx);
                                             cx.notify();
                                         }))
-                                        .child("Deny with note…"),
+                                        .child("Refuser avec un motif…"),
                                 ),
                         ),
                 )
@@ -1919,7 +1942,7 @@ impl ChatPane {
                 .pt_1()
                 .text_size(px(theme::TEXT_TINY))
                 .text_color(theme::text_faint())
-                .child(theme::agent_name(kind).to_uppercase()),
+                .child(theme::agent_name(kind)),
         );
         for (i, m) in self.models.iter().enumerate() {
             if !filter.is_empty()
@@ -1936,7 +1959,8 @@ impl ChatPane {
                     .h_flex()
                     .items_center()
                     .justify_between()
-                    .h(px(28.))
+                    .h(px(30.))
+                    .flex_none()
                     .px_2()
                     .rounded(px(6.))
                     .cursor_pointer()
@@ -1972,13 +1996,10 @@ impl ChatPane {
                 .v_flex()
                 .gap_2()
                 .p_2()
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::bg_raised())
-                .border_1()
-                .border_color(theme::border_strong())
-                .shadow_lg()
+                .map(ui::floating)
                 .child(list)
                 .child(div().h(px(1.)).bg(theme::border()))
+                .child(div().px_2().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child("Effort de réflexion"))
                 .child(ui::segmented_text(segs, move |ix, _, cx| {
                     pane.update(cx, |this, cx| {
                         if let Some(e) = effort_vals.get(ix) {
@@ -1990,9 +2011,10 @@ impl ChatPane {
                 }))
                 .child(
                     div()
+                        .px_2()
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child("⌘/ Model  ·  ⇧Tab Mode"),
+                        .child("⌘/ ouvre ce menu"),
                 )
                 .into_any_element(),
         )
@@ -2013,7 +2035,7 @@ impl ChatPane {
                     .h_flex()
                     .items_center()
                     .gap_2()
-                    .min_h(px(36.))
+                    .py_1p5()
                     .px_2()
                     .rounded(px(6.))
                     .cursor_pointer()
@@ -2044,17 +2066,12 @@ impl ChatPane {
                 .right_0()
                 .bottom(relative(1.))
                 .mb_2()
-                .w(px(260.))
+                .w(px(300.))
                 .max_w_full()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .v_flex()
-                .gap_0p5()
-                .p_1()
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::bg_raised())
-                .border_1()
-                .border_color(theme::border_strong())
-                .shadow_lg()
+                .p_1p5()
+                .map(ui::floating)
                 .child(list)
                 .into_any_element(),
         )
@@ -2070,19 +2087,30 @@ impl ChatPane {
             .transcript
             .model
             .as_deref()
-            .map(short_model)
             .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| "Model".into());
-        let effort = effort_label(&self.effort);
+            .map(|id| match self.models.iter().find(|m| m.id == id) {
+                Some(m) => m.display_name.clone(),
+                None => short_model(id),
+            });
+        // Nothing chosen yet: one plain label instead of "Modèle · Défaut".
+        let model_label = match (model_name, self.effort.as_str()) {
+            (None, "") => "Modèle par défaut".to_string(),
+            (None, e) => format!("Modèle par défaut · {}", effort_label(e)),
+            (Some(name), "") => name,
+            (Some(name), e) => format!("{name} · {}", effort_label(e)),
+        };
 
         let model_pill = kind.map(|k| {
-            bubble(ui::pill_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model), self.overlay == ComposerOverlay::Model)
+            toolbar_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model)
+                .min_w_0()
+                .tooltip(ui::tip("Modèle et effort  ⌘/"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.toggle_model_popover(cx);
                     cx.stop_propagation();
                 }))
                 .child(ui::agent_logo(k, 14.))
-                .child(format!("{model_name} · {effort}"))
+                .child(div().min_w_0().truncate().child(model_label))
+                .child(icon("chevron-down").size_3().flex_none().text_color(theme::text_faint()))
         });
         let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
             let label = c.token_label();
@@ -2126,82 +2154,45 @@ impl ChatPane {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme::bg_hover()))
-                            .tooltip(ui::tip("Remove image"))
+                            .tooltip(ui::tip("Retirer l'image"))
                             .on_click(cx.listener(move |this, _, _, cx| this.remove_pending_image(i, cx)))
                             .child(icon("x").size_3()),
                     )
             }))
         });
         let perm = composer_menu::permission_choice(self.permission);
-        let perm_pill = bubble(
-            ui::pill_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission),
-            self.overlay == ComposerOverlay::Permission,
-        )
-        .text_color(permission_tint(self.permission))
+        let perm_pill = toolbar_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission)
+            .flex_none()
+            .text_color(permission_tint(self.permission))
+            .tooltip(ui::tip("Permissions de l'agent"))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.toggle_permission_popover(cx);
                 cx.stop_propagation();
             }))
             .child(icon(perm.icon).size_3p5())
-            .child(perm.label);
+            .child(perm.label)
+            .child(icon("chevron-down").size_3().flex_none().text_color(theme::text_faint()));
 
-        let button = if bash_line {
-            div()
-                .id(("send", self.index))
-                .tooltip(ui::tip("Send"))
-                .cursor_pointer()
-                .bg(theme::primary())
-                .hover(|d| d.opacity(0.85))
-                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                .child(icon("arrow-up").size_3p5().text_color(theme::on_primary()))
-        } else if busy {
-            div()
-                .id(("stop", self.index))
-                .tooltip(ui::tip("Stop"))
-                .cursor_pointer()
-                .bg(theme::primary())
-                .hover(|d| d.opacity(0.85))
+        let button = if busy && !bash_line {
+            ui::composer_action(("stop", self.index), "square", "Arrêter", theme::primary())
                 .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
-                .child(icon("square").size_3().text_color(theme::on_primary()))
-        } else if has_text {
-            div()
-                .id(("send", self.index))
-                .tooltip(ui::tip("Send"))
-                .cursor_pointer()
-                .bg(theme::primary())
-                .hover(|d| d.opacity(0.85))
+        } else if bash_line || has_text {
+            ui::composer_action(("send", self.index), "arrow-up", "Envoyer  ↵", theme::primary())
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                .child(icon("arrow-up").size_3p5().text_color(theme::on_primary()))
         } else {
-            div()
-                .id(("send", self.index))
+            ui::icon_button(("send", self.index), "arrow-up", "Écris un message pour l'envoyer")
+                .cursor_default()
                 .bg(theme::white(0.05))
-                .child(icon("arrow-up").size_4().text_color(theme::text_faint()))
-        }
-        .size(px(32.))
-        .flex_none()
-        .rounded_full()
-        .h_flex()
-        .items_center()
-        .justify_center();
+                .text_color(theme::text_faint())
+        };
 
         let listening = matches!(self.dictation, Dictation::Starting | Dictation::Listening);
-        let mic = div()
-            .id(("mic", self.index))
-            .tooltip(ui::tip(if listening { "Stop dictation" } else { "Dictate" }))
-            .cursor_pointer()
-            .size(px(28.))
-            .m(px(2.))
-            .flex_none()
-            .rounded_full()
-            .h_flex()
-            .items_center()
-            .justify_center()
-            .text_color(if listening { theme::on_primary() } else { theme::text_muted() })
-            .when(listening, |d| d.bg(theme::red()))
-            .when(!listening, |d| d.hover(|d| d.bg(theme::bg_hover()).text_color(theme::text())))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)))
-            .child(icon("mic").size_4());
+        let mic = if listening {
+            ui::composer_action(("mic", self.index), "mic", "Arrêter la dictée", theme::red())
+        } else {
+            ui::icon_button(("mic", self.index), "mic", "Dicter")
+        }
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)));
 
         let blocked = match &self.dictation {
             Dictation::Blocked { message } => Some(message.clone()),
@@ -2214,73 +2205,52 @@ impl ChatPane {
             .map(|w| w.branch.clone())
             .or_else(|| self.project.as_ref().map(|p| p.name.clone()))
             .unwrap_or_default();
-        // Context bubbles above the bar: project on the left, model and permissions on the right.
-        let bubbles = div()
+        let place_icon = if self.worktree.is_some() { "git-branch" } else { "folder" };
+        // One toolbar inside the card: context on the left, how the agent runs on the right.
+        let toolbar = div()
             .w_full()
             .h_flex()
             .items_center()
-            .justify_between()
-            .gap_2()
-            .px_1()
-            .child(
-                div().min_w_0().flex_1().h_flex().items_center().when(!project_name.is_empty(), |d| {
-                    d.child(
-                        bubble(div().h_flex().items_center().gap_1().h(px(22.)).px_1p5(), false)
-                            .max_w_full()
-                            .text_size(px(theme::TEXT_SMALL))
-                            .text_color(theme::text_faint())
-                            .child(icon("folder").size_3().flex_none())
-                            .child(div().min_w_0().truncate().child(project_name)),
-                    )
-                }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .when(listening, |d| {
-                        d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Listening"))
-                    })
-                    .children(context_pill)
-                    .children(model_pill)
-                    .child(perm_pill),
-            );
-
-        // Same pill as the Master composer: dictation on the left, round send/stop on the right.
-        let pill = div()
-            .w_full()
-            .min_h(px(48.))
-            .p(px(8.))
-            .rounded(px(24.))
-            .bg(theme::composer_fill())
-            .border_1()
-            .border_color(if self.focused { theme::border_strong() } else { theme::border() })
-            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
-            .h_flex()
-            .items_end()
             .gap_1()
             .child(mic)
+            .when(listening, |d| {
+                d.child(div().flex_none().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Écoute…"))
+            })
+            .child(div().flex_1().min_w_0().when(!project_name.is_empty(), |d| {
+                d.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_1()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_faint())
+                        .child(icon(place_icon).size_3p5().flex_none())
+                        .child(div().min_w_0().truncate().child(project_name)),
+                )
+            }))
+            .children(context_pill)
+            .children(model_pill)
+            .child(perm_pill)
+            .child(button.ml_1());
+
+        let card = ui::composer_card(self.focused)
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
+            .children(image_chips)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .w_full()
                     .min_h(px(32.))
-                    .h_flex()
-                    .items_center()
                     .child(Textarea::new(&self.input).appearance(false).bordered(false)),
             )
-            .child(button);
+            .child(toolbar);
 
         let field = div()
             .w_full()
             .v_flex()
             .gap(px(6.))
-            .child(bubbles)
-            .children(image_chips.map(|chips| chips.px_1()))
-            .child(pill)
+            .child(card)
             .when_some(blocked, |d, message| {
                 d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
             });
@@ -2325,10 +2295,9 @@ impl ChatPane {
         )
     }
 }
-/// Rounded chip in the composer fill, used for the context bubbles above the bar.
-fn bubble<E: Styled>(el: E, active: bool) -> E {
-    let el = el.rounded_full().border_1();
-    if active { el } else { el.bg(theme::composer_fill()).border_color(theme::border()) }
+/// Borderless button of the composer toolbar, same height as its icon buttons.
+fn toolbar_button(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
+    ui::pill_button(id, active).h(px(28.)).px_2().gap_1p5()
 }
 
 fn permission_tint(level: PermissionLevel) -> Hsla {
@@ -2349,14 +2318,26 @@ fn approval_covered(level: PermissionLevel, tool: &str) -> bool {
 
 pub(crate) fn default_models(kind: AgentKind) -> Vec<ModelInfo> {
     match kind {
-        AgentKind::Claude => vec![
-            ModelInfo { id: "opus".into(), display_name: "Opus".into(), is_default: true, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
-            ModelInfo { id: "sonnet".into(), display_name: "Sonnet".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
-            ModelInfo { id: "haiku".into(), display_name: "Haiku".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
-        ],
+        AgentKind::Claude => settings::CLAUDE_MODELS
+            .iter()
+            .map(|m| ModelInfo {
+                id: m.id.into(),
+                display_name: m.label.into(),
+                is_default: m.id == settings::DEFAULT_CLAUDE_MODEL,
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            })
+            .collect(),
         // Codex reports its live catalog (`model/list`) right after start.
         AgentKind::Codex => Vec::new(),
     }
+}
+
+/// Live catalog of the CLI, preceded by the built-in models it does not list.
+fn with_builtin_models(kind: AgentKind, live: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    let mut models = default_models(kind);
+    models.retain(|m| !live.iter().any(|l| l.id == m.id));
+    models.extend(live);
+    models
 }
 
 fn effort_seg_id(i: usize) -> &'static str {
@@ -2366,12 +2347,12 @@ fn effort_seg_id(i: usize) -> &'static str {
 fn effort_label(e: &str) -> &'static str {
     match e {
         "" => "Défaut",
-        "low" => "Low",
-        "medium" => "Medium",
-        "high" => "High",
-        "xhigh" => "xHigh",
+        "low" => "Faible",
+        "medium" => "Moyen",
+        "high" => "Élevé",
+        "xhigh" => "Très élevé",
         "max" => "Max",
-        _ => "High",
+        _ => "Élevé",
     }
 }
 
@@ -2539,4 +2520,18 @@ fn fake_completions(kind: AgentKind) -> Vec<CompletionItem> {
         item(CompletionKind::McpServer, "figma", None, "MCP server", Some("needs-auth")),
         item(CompletionKind::McpServer, "datadog", None, "MCP server", Some("failed")),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn live_catalog_keeps_builtin_models_it_does_not_list() {
+        let live = |id: &str| ModelInfo { id: id.into(), display_name: id.into(), is_default: false, efforts: vec![] };
+        let models = with_builtin_models(AgentKind::Claude, vec![live("opus"), live("claude-opus-5-6")]);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude-sonnet-5-6", "sonnet", "haiku", "opus", "claude-opus-5-6"]);
+        assert_eq!(with_builtin_models(AgentKind::Codex, vec![live("gpt")]).len(), 1);
+    }
 }

@@ -23,21 +23,21 @@ pub fn items(ws: &Workspace, query: &str) -> Vec<PaletteItem> {
     let q = query.trim().to_lowercase();
     let mut out = Vec::new();
     let actions = [
-        ("new-claude", "New Claude chat", "⌘N"),
-        ("new-codex", "New Codex chat", "⌘⇧N"),
-        ("arena", "Arena: compare isolated candidates", ""),
-        ("audit-diff", "Audit diff in fresh session", ""),
-        ("switch-model", "Switch model", "⌘/"),
-        ("toggle-changes", "Toggle Changes panel", "⌘⇧D"),
-        ("run-verify", "Run verification", ""),
-        ("toggle-sidebar", "Toggle Sidebar", "⌘B"),
+        ("new-claude", "Nouvelle conversation Claude", "⌘N"),
+        ("new-codex", "Nouvelle conversation Codex", "⌘⇧N"),
+        ("arena", "Arena : comparer plusieurs agents", ""),
+        ("audit-diff", "Auditer le diff dans une nouvelle session", ""),
+        ("switch-model", "Changer de modèle", "⌘/"),
+        ("toggle-changes", "Afficher ou masquer les modifications", "⌘⇧D"),
+        ("run-verify", "Lancer la vérification", ""),
+        ("toggle-sidebar", "Afficher ou masquer la barre latérale", "⌘B"),
         ("mission-control", "Mission Control", "⌘⇧J"),
-        ("jump-attention", "Next session needing attention", "⌘J"),
-        ("layout-1", "Switch layout 1", ""),
-        ("layout-2", "Switch layout 2", ""),
-        ("layout-4", "Switch layout 4", ""),
-        ("theme", "Toggle Dark/Light/System theme", ""),
-        ("refresh-usage", "Refresh usage limits", ""),
+        ("jump-attention", "Prochaine session à traiter", "⌘J"),
+        ("layout-1", "Un seul volet", ""),
+        ("layout-2", "Deux volets", ""),
+        ("layout-4", "Quatre volets", ""),
+        ("theme", "Changer de mode : sombre, clair, système", ""),
+        ("refresh-usage", "Actualiser les quotas", ""),
     ];
     for (id, label, shortcut) in actions {
         if q.is_empty() || label.to_lowercase().contains(&q) {
@@ -68,7 +68,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let query = ws.palette_query.read(cx).value().to_string();
     let rows = items(ws, &query);
     let sel = ws.palette_sel.min(rows.len().saturating_sub(1));
-    let mut list = div().id("palette-list").v_flex().max_h(px(340.)).overflow_y_scroll().py_1();
+    let mut list = div().id("palette-list").v_flex().gap_px().max_h(px(360.)).overflow_y_scroll().p_1p5();
+    if rows.is_empty() {
+        list = list.child(div().px_3().py_4().text_color(theme::text_muted()).child("Aucun résultat"));
+    }
     for (i, item) in rows.iter().enumerate() {
         let active = i == sel;
         let row = match item {
@@ -77,7 +80,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .items_center()
                 .justify_between()
                 .child(label.to_string())
-                .child(ui::kbd(*shortcut)),
+                .when(!shortcut.is_empty(), |d| d.child(ui::kbd(*shortcut))),
             PaletteItem::Project { name, .. } => div().h_flex().items_center().gap_2().child(icon("folder").size_3p5()).child(name.clone()),
             PaletteItem::Session { title, agent, updated, .. } => div()
                 .h_flex()
@@ -92,55 +95,40 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .id(("pal", i))
                 .h(px(32.))
-                .px_3()
+                .flex_none()
+                .px_2p5()
+                .rounded(px(theme::RADIUS_CONTROL))
                 .h_flex()
                 .items_center()
                 .cursor_pointer()
                 .when(active, |d| d.bg(theme::bg_selected()))
                 .hover(|d| d.bg(theme::bg_hover()))
                 .on_click(cx.listener(move |this, _, window, cx| this.run_palette(item.clone(), window, cx)))
-                .child(row),
+                .child(row.w_full()),
         );
     }
 
-    div()
-        .id("palette-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(theme::white(0.18))
+    ui::backdrop("palette-backdrop")
+        .items_start()
+        .pt(relative(0.12))
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_palette(cx)))
         .child(
-            div()
-                .id("palette")
-                .absolute()
-                .top(relative(0.14))
-                .left_0()
-                .right_0()
-                .h_flex()
-                .justify_center()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            ui::dialog_card("palette", 560.)
                 .child(
                     div()
-                        .w(px(540.))
-                        .max_h(px(420.))
-                        .v_flex()
-                        .rounded(px(14.))
-                        .bg(theme::bg_raised())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .shadow_lg()
-                        .child(
-                            div()
-                                .h(px(44.))
-                                .px_3()
-                                .h_flex()
-                                .items_center()
-                                .border_b_1()
-                                .border_color(theme::border())
-                                .child(Input::new(&ws.palette_query).appearance(false).bordered(false)),
-                        )
-                        .child(list),
-                ),
+                        .h(px(46.))
+                        .pl_4()
+                        .pr_2()
+                        .flex_none()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(theme::border())
+                        .child(icon("search").size_4().text_color(theme::text_faint()))
+                        .child(div().flex_1().min_w_0().child(Input::new(&ws.palette_query).appearance(false).bordered(false))),
+                )
+                .child(list),
         )
 }
 
@@ -170,8 +158,8 @@ pub fn run_action(ws: &mut Workspace, id: &str, window: &mut Window, cx: &mut Co
         "toggle-sidebar" => ws.toggle_sidebar(cx),
         "mission-control" => ws.toggle_mission_control(cx),
         "jump-attention" => ws.jump_attention(window, cx),
-        "layout-1" => ws.set_layout(Layout::one(), cx),
-        "layout-2" => ws.set_layout(Layout::row([0, 1]), cx),
+        "layout-1" => ws.set_layout(Layout::starting_with(ws.focused, 1), cx),
+        "layout-2" => ws.set_layout(Layout::starting_with(ws.focused, 2), cx),
         "layout-4" => ws.set_layout(Layout::four(), cx),
         "theme" => {
             theme::cycle_choice();

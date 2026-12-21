@@ -60,7 +60,7 @@ impl Mapper {
 
     pub fn map_line(&mut self, line: &str) -> Vec<AgentEvent> {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || is_cli_notice(line) {
             return vec![];
         }
         match serde_json::from_str::<Value>(line) {
@@ -573,6 +573,11 @@ pub fn approval_line(
         .to_string()
 }
 
+/// Informational CLI line such as `[claude-code:unrecognized_model] {..}`: not a failure.
+pub fn is_cli_notice(line: &str) -> bool {
+    line.trim_start().starts_with("[claude-code:")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,5 +1025,13 @@ mod tests {
         let content = v["message"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["type"], "image");
+    }
+
+    #[test]
+    fn cli_notice_is_not_an_error() {
+        let line = r#"[claude-code:unrecognized_model] {"model":"claude-opus-5-6","query_source":"sdk"}"#;
+        assert!(is_cli_notice(line));
+        assert!(!is_cli_notice("API error"));
+        assert!(Mapper::new(Default::default()).map_line(line).is_empty());
     }
 }

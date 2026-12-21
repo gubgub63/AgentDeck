@@ -23,7 +23,7 @@ pub const PROJECT_ROW_H: f32 = 56.0;
 pub const CHAT_ROW_H: f32 = 30.0;
 /// Left indent of the chat rows and notes under their project.
 const CHAT_INDENT: f32 = 22.0;
-/// "Loading…", "No chats yet" and "Show more" lines under a project.
+/// "Chargement…", "Aucune conversation" and "Show more" lines under a project.
 const NOTE_ROW_H: f32 = 28.0;
 pub const SETTINGS_ROW_H: f32 = 30.0;
 pub const SETTINGS_MB: f32 = 8.0;
@@ -41,6 +41,7 @@ fn action_row(name: &str) -> Div {
         .h(px(30.))
         .px_2()
         .rounded(px(theme::RADIUS_CONTROL))
+        .text_size(px(theme::TEXT_UI))
         .text_color(theme::text_muted())
         .child(icon(name).size_4().flex_none())
 }
@@ -81,26 +82,18 @@ pub fn visible_project_keys(ws: &Workspace, cx: &App) -> Vec<String> {
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let query = ws.query(cx);
     let active_session: Option<String> = ws.panes.get(ws.focused).and_then(|p| p.read(cx).session_id());
-    // Conversations currently being worked on in a visible pane (muted spinner instead of the mark).
+    // Conversations currently being worked on, shown or not (muted spinner instead of the mark).
     let running: Vec<String> = ws
         .panes
         .iter()
-        .enumerate()
-        .filter(|(i, _)| ws.layout.contains(*i))
-        .map(|(_, p)| p)
         .filter_map(|p| {
             let p = p.read(cx);
-            (p.transcript.status == Status::Working || p.transcript.status == Status::Starting)
-                .then(|| p.session_id())
-                .flatten()
+            (p.transcript.status == Status::Working).then(|| p.session_id()).flatten()
         })
         .collect();
     let waiting: Vec<String> = ws
         .panes
         .iter()
-        .enumerate()
-        .filter(|(i, _)| ws.layout.contains(*i))
-        .map(|(_, p)| p)
         .filter_map(|p| {
             let p = p.read(cx);
             (p.transcript.status == Status::WaitingApproval).then(|| p.session_id()).flatten()
@@ -114,13 +107,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .filter_map(|(i, p)| p.read(cx).session_id().map(|id| (id, i + 1)))
         .collect();
 
-    // Conversations whose visible pane ended in an error.
+    // Conversations whose pane ended in an error.
     let errored: Vec<String> = ws
         .panes
         .iter()
-        .enumerate()
-        .filter(|(i, _)| ws.layout.contains(*i))
-        .map(|(_, p)| p)
         .filter_map(|p| {
             let p = p.read(cx);
             (p.transcript.status == Status::Error).then(|| p.session_id()).flatten()
@@ -138,7 +128,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .flex_none()
         .window_control_area(WindowControlArea::Drag)
         .child(
-            ui::icon_button("hide-sidebar", "panel-left", "Hide sidebar  ⌘B")
+            ui::icon_button("hide-sidebar", "panel-left", "Masquer la barre latérale  ⌘B")
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
         );
 
@@ -160,8 +150,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .h(px(SEARCH_ROW_H))
-                        .overflow_hidden()
+                        // The input insets its own text; pull it back onto the column of the other rows.
+                        .ml(px(-8.))
                         .child(Input::new(&ws.search).appearance(false).bordered(false).small()),
                 ),
         )
@@ -178,7 +168,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .pl_4()
         .pr_2()
         .flex_none()
-        .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Projects"))
+        .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Projets"))
         .child(
             div()
                 .h_flex()
@@ -186,12 +176,12 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .opacity(0.55)
                 .group_hover("projects-header", |s| s.opacity(1.))
                 .child(
-                    ui::icon_button("refresh", "refresh-cw", "Refresh conversations")
+                    ui::icon_button("refresh", "refresh-cw", "Actualiser les conversations")
                         .size(px(22.))
                         .on_click(cx.listener(|this, _, _, cx| this.reload_all(cx))),
                 )
                 .child(
-                    ui::icon_button("add-project", "folder-plus", "Add project folder")
+                    ui::icon_button("add-project", "folder-plus", "Ajouter un dossier de projet")
                         .size(px(22.))
                         .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx))),
                 ),
@@ -213,7 +203,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .hover(|d| d.bg(theme::bg_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx)))
                 .child(icon("folder-plus").size_4())
-                .child("Add a project folder"),
+                .child("Ajouter un dossier"),
         );
     }
 
@@ -340,11 +330,11 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
                         .child(if entry.loading {
-                            "Loading…"
+                            "Chargement…"
                         } else if entry.conversations.is_empty() {
-                            "No chats yet"
+                            "Aucune conversation"
                         } else {
-                            "No matching chats"
+                            "Aucun résultat"
                         }),
                 );
             }
@@ -373,9 +363,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             }
             if matching.len() > COLLAPSED_LIMIT && query.is_empty() {
                 let label = if entry.show_all {
-                    "Show less".to_string()
+                    "Afficher moins".to_string()
                 } else {
-                    format!("Show {} more", matching.len() - COLLAPSED_LIMIT)
+                    format!("Afficher {} de plus", matching.len() - COLLAPSED_LIMIT)
                 };
                 block = block.child(
                     div()
@@ -402,7 +392,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .p_3()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .child("No matching project or conversation"),
+                .child("Aucun projet ni conversation ne correspond"),
         );
     }
 
@@ -570,7 +560,7 @@ fn worktree_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
     let this = cx.entity().downgrade();
     let selected = ws.selected;
     let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
-        PopupMenuItem::new(format!("New isolated {} chat", theme::agent_name(kind)))
+        PopupMenuItem::new(format!("Conversation {} isolée", theme::agent_name(kind)))
             .disabled(selected.is_none())
             .on_click(move |_, window, cx| {
                 if let Some(pi) = selected {
@@ -583,7 +573,7 @@ fn worktree_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         .w_full()
         .h(px(30.))
         .px_0()
-        .child(action_row("git-compare").w_full().child("Worktree"))
+        .child(action_row("git-branch").w_full().child("Worktree"))
         .dropdown_menu(move |menu, _, _| {
             menu.item(item(AgentKind::Claude, this.clone())).item(item(AgentKind::Codex, this.clone()))
         })
@@ -591,7 +581,7 @@ fn worktree_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
 
 /// Open the Single-CLI Arena sheet from the sidebar.
 fn arena_row(cx: &mut Context<Workspace>) -> impl IntoElement {
-    action_row("columns-2")
+    action_row("swords")
         .id("sidebar-arena")
         .w_full()
         .cursor_pointer()
@@ -616,7 +606,7 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
             .items_center()
             .text_size(px(theme::TEXT_TINY))
             .text_color(theme::text_faint())
-            .child("Attention"),
+            .child("À traiter"),
     );
     for item in queue {
         let pane = item.pane;
@@ -627,9 +617,9 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
             _ => theme::green(),
         };
         let label = match item.state {
-            crate::attention::AttentionState::NeedsApproval => "Approve",
-            crate::attention::AttentionState::Error => "Error",
-            _ => "Done",
+            crate::attention::AttentionState::NeedsApproval => "À valider",
+            crate::attention::AttentionState::Error => "Erreur",
+            _ => "Terminé",
         };
         list = list.child(
             div()
@@ -667,8 +657,8 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
                             .gap_1()
                             .flex_none()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(queue_btn(("attn-allow", pane), "Allow", true, pane, cx))
-                            .child(queue_btn(("attn-deny", pane), "Deny", false, pane, cx)),
+                            .child(queue_btn(("attn-allow", pane), "Autoriser", true, pane, cx))
+                            .child(queue_btn(("attn-deny", pane), "Refuser", false, pane, cx)),
                     )
                 }),
         );
@@ -830,19 +820,19 @@ fn conversation_trash(pi: usize, ci: usize, conv: ConversationSummary, cx: &mut 
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("trash"))
-        .tooltip("Delete conversation")
+        .tooltip("Supprimer la conversation")
         .on_click(move |_, window, cx| {
             this.update(cx, |ws, cx| ws.delete_conversation(pi, conv.clone(), window, cx)).ok();
             cx.stop_propagation();
         })
 }
 
-/// "New chat" row with an agent choice, targeting the focused pane and the selected project.
+/// "Nouvelle conversation" row with an agent choice, targeting the focused pane and the selected project.
 fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let this = cx.entity().downgrade();
     let selected = ws.selected;
     let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
-        PopupMenuItem::new(format!("New {} chat", theme::agent_name(kind)))
+        PopupMenuItem::new(format!("Conversation {}", theme::agent_name(kind)))
             .disabled(selected.is_none())
             .on_click(move |_, window, cx| {
                 if let Some(pi) = selected {
@@ -855,7 +845,7 @@ fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         .w_full()
         .h(px(30.))
         .px_0()
-        .child(action_row("square-pen").w_full().text_color(theme::text()).child("New chat"))
+        .child(action_row("square-pen").w_full().text_color(theme::text()).child("Nouvelle conversation"))
         .dropdown_menu(move |menu, _, _| {
             menu.item(item(AgentKind::Claude, this.clone())).item(item(AgentKind::Codex, this.clone()))
         })
@@ -869,13 +859,13 @@ fn new_chat_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("plus"))
-        .tooltip("New conversation")
+        .tooltip("Nouvelle conversation")
         .dropdown_menu({
             let this = this.clone();
             move |menu, _, _| {
                 let mk = |kind: AgentKind| {
                     let this = this.clone();
-                    PopupMenuItem::new(format!("New {} chat", theme::agent_name(kind))).on_click(
+                    PopupMenuItem::new(format!("Conversation {}", theme::agent_name(kind))).on_click(
                         move |_, window, cx| {
                             this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
                         },
@@ -903,12 +893,12 @@ fn project_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("trash"))
-        .tooltip("Remove project")
+        .tooltip("Retirer le projet")
         .dropdown_menu({
             let this = this.clone();
             move |menu, _, _| {
                 let this = this.clone();
-                menu.item(PopupMenuItem::new("Remove from list").on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new("Retirer de la liste").on_click(move |_, _, cx| {
                     this.update(cx, |ws, cx| ws.remove_project(pi, cx)).ok();
                 }))
             }

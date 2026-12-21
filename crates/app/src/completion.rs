@@ -65,12 +65,12 @@ fn kind_rank(k: CompletionKind) -> u8 {
 
 pub fn kind_label(k: CompletionKind) -> &'static str {
     match k {
-        CompletionKind::Command => "Command",
+        CompletionKind::Command => "Commande",
         CompletionKind::Skill => "Skill",
         CompletionKind::Agent => "Agent",
         CompletionKind::McpPrompt => "MCP prompt",
         CompletionKind::McpServer => "MCP",
-        CompletionKind::File => "File",
+        CompletionKind::File => "Fichier",
     }
 }
 
@@ -212,11 +212,7 @@ pub fn popup(
     let shell = div()
         .v_flex()
         .w_full()
-        .rounded(px(theme::RADIUS_CARD))
-        .bg(theme::popover())
-        .border_1()
-        .border_color(theme::border_strong())
-        .shadow_lg()
+        .map(crate::ui::floating)
         .overflow_hidden()
         .p_1();
 
@@ -232,7 +228,7 @@ pub fn popup(
     };
 
     match state {
-        Popup::Items { items, .. } if items.is_empty() => shell.child(note("No match")),
+        Popup::Items { items, .. } if items.is_empty() => shell.child(note("Aucun résultat")),
         Popup::Items { items, selected } => {
             let mut list = div().id(("completion-list", pane)).v_flex().gap_px().max_h(px(ROW_H * MAX_ROWS as f32)).overflow_y_scroll().track_scroll(scroll);
             for (i, item) in items.iter().enumerate() {
@@ -295,7 +291,7 @@ pub fn popup(
                             div()
                                 .flex_none()
                                 .px_1p5()
-                                .rounded_full()
+                                .rounded(px(theme::RADIUS_SM))
                                 .bg(theme::white(0.06))
                                 .text_size(px(theme::TEXT_TINY))
                                 .text_color(theme::text_faint())

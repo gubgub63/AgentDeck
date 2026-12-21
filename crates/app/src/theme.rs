@@ -1,4 +1,4 @@
-//! Design tokens of AgentDeck: Dark / Light / System palettes, radii, type scale.
+//! Design tokens of AgentDeck: color themes (each dark and light), radii, type scale.
 //!
 //! Helpers stay argument-free so existing call sites keep compiling. The active
 //! palette is swapped by [`apply`] / [`set_choice`].
@@ -9,15 +9,14 @@ use agentdeck_core::AgentKind;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-use crate::settings::UserBubbleColor;
+use crate::settings::{ColorTheme, UserBubbleColor};
 
 // ---- metrics ------------------------------------------------------------------------------
 
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const RADIUS_CARD: f32 = 12.0;
-pub const RADIUS_COMPOSER: f32 = 14.0;
-pub const RADIUS_USER_BUBBLE: f32 = 14.;
+pub const RADIUS_USER_BUBBLE: f32 = 12.;
 /// Height of the integrated titlebar band (traffic lights live inside it).
 pub const TOPBAR_H: f32 = 44.0;
 pub const CONTENT_MAX_W: f32 = 760.0;
@@ -32,7 +31,8 @@ pub const CHAT_MIN_W_TWO: f32 = 680.0;
 // ---- fonts / type scale -------------------------------------------------------------------
 
 pub const UI_FONT: &str = ".AppleSystemUIFont";
-pub const MONO: &str = "SF Mono";
+/// Ships with every macOS; "SF Mono" is only there when Xcode or Terminal installs it.
+pub const MONO: &str = "Menlo";
 pub const TEXT_UI: f32 = 13.0;
 pub const TEXT_SMALL: f32 = 12.0;
 pub const TEXT_TINY: f32 = 11.0;
@@ -49,6 +49,8 @@ pub enum ThemeChoice {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
+    /// Panes let the blurred desktop through; the transparency setting applies.
+    pub glass: bool,
     pub bg_window: Hsla,
     pub bg_sidebar: Hsla,
     pub bg_pane: Hsla,
@@ -90,6 +92,7 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> Hsla {
 fn dark_palette() -> Palette {
     Palette {
         dark: true,
+        glass: true,
         bg_window: rgba(24, 23, 21, 0.72),
         bg_sidebar: rgba(14, 14, 13, 0.84),
         bg_pane: rgba(22, 21, 19, 0.96),
@@ -124,6 +127,7 @@ fn dark_palette() -> Palette {
 fn light_palette() -> Palette {
     Palette {
         dark: false,
+        glass: true,
         bg_window: rgba(244, 243, 240, 0.76),
         bg_sidebar: rgba(238, 236, 231, 0.72),
         bg_pane: rgba(252, 251, 249, 0.98),
@@ -149,6 +153,136 @@ fn light_palette() -> Palette {
         status_danger: hex(0xD92D38),
         accent_violet: hex(0x6E4FD0),
         accent_cyan: hex(0x0C7F95),
+    }
+}
+
+/// Pure neutral blacks, darkest in the sidebar.
+fn grok_palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            glass: false,
+            bg_window: hex(0x0A0A0A),
+            bg_sidebar: hex(0x0A0A0A),
+            bg_pane: hex(0x101010),
+            bg_chat: hex(0x141414),
+            bg_surface: hex(0x1D1D1D),
+            bg_elevated: hex(0x222222),
+            text_primary: hex(0xFCFCFC),
+            text_secondary: hex(0xA6A6A6),
+            text_muted: hex(0x7A7A7A),
+            primary: hex(0xFCFCFC),
+            on_primary: hex(0x0A0A0A),
+            ..dark_palette()
+        }
+    } else {
+        Palette {
+            glass: false,
+            bg_window: hex(0xF4F4F4),
+            bg_sidebar: hex(0xF4F4F4),
+            bg_pane: hex(0xF9F9F9),
+            bg_chat: hex(0xFDFDFD),
+            bg_surface: hex(0xF3F3F3),
+            bg_elevated: hex(0xFFFFFF),
+            text_primary: hex(0x0A0A0A),
+            text_secondary: hex(0x5A5A5A),
+            text_muted: hex(0x808080),
+            primary: hex(0x0A0A0A),
+            on_primary: hex(0xFCFCFC),
+            ..light_palette()
+        }
+    }
+}
+
+/// Warm slate and ivory with the clay accent.
+fn claude_palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            glass: false,
+            bg_window: hex(0x1F1E1D),
+            bg_sidebar: hex(0x1F1E1D),
+            bg_pane: hex(0x232321),
+            bg_chat: hex(0x262624),
+            bg_surface: hex(0x30302E),
+            bg_elevated: hex(0x353432),
+            text_primary: hex(0xFAF9F5),
+            text_secondary: hex(0xB8B5A9),
+            text_muted: hex(0x8C897F),
+            primary: hex(0xD97757),
+            on_primary: hex(0x1F1E1D),
+            ..dark_palette()
+        }
+    } else {
+        Palette {
+            glass: false,
+            bg_window: hex(0xF0EEE6),
+            bg_sidebar: hex(0xF0EEE6),
+            bg_pane: hex(0xF5F4ED),
+            bg_chat: hex(0xFAF9F5),
+            bg_surface: hex(0xF2F0E8),
+            bg_elevated: hex(0xFFFFFF),
+            text_primary: hex(0x141413),
+            text_secondary: hex(0x5E5D59),
+            text_muted: hex(0x85837A),
+            primary: hex(0xB4532F),
+            on_primary: hex(0xFFFFFF),
+            ..light_palette()
+        }
+    }
+}
+
+/// Graphite with a sidebar lighter than the chat, and the blue accent.
+fn codex_palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            glass: false,
+            bg_window: hex(0x232427),
+            bg_sidebar: hex(0x232427),
+            bg_pane: hex(0x1C1D1F),
+            bg_chat: hex(0x181818),
+            bg_surface: hex(0x222326),
+            bg_elevated: hex(0x2A2B2F),
+            text_primary: hex(0xFFFFFF),
+            text_secondary: hex(0xABADB3),
+            text_muted: hex(0x7F828A),
+            primary: hex(0x339CFF),
+            on_primary: hex(0x0B1016),
+            ..dark_palette()
+        }
+    } else {
+        Palette {
+            glass: false,
+            bg_window: hex(0xEEF0F3),
+            bg_sidebar: hex(0xEEF0F3),
+            bg_pane: hex(0xF7F8FA),
+            bg_chat: hex(0xFFFFFF),
+            bg_surface: hex(0xF3F4F6),
+            bg_elevated: hex(0xFFFFFF),
+            text_primary: hex(0x1A1C1F),
+            text_secondary: hex(0x5A5E66),
+            text_muted: hex(0x80848C),
+            primary: hex(0x0A69C9),
+            on_primary: hex(0xFFFFFF),
+            ..light_palette()
+        }
+    }
+}
+
+pub fn palette_for(theme: ColorTheme, dark: bool) -> Palette {
+    match theme {
+        ColorTheme::Blur if dark => dark_palette(),
+        ColorTheme::Blur => light_palette(),
+        ColorTheme::Grok => grok_palette(dark),
+        ColorTheme::Claude => claude_palette(dark),
+        ColorTheme::Codex => codex_palette(dark),
+    }
+}
+
+pub fn color_theme_label(theme: ColorTheme) -> &'static str {
+    match theme {
+        ColorTheme::Blur => "Blur",
+        ColorTheme::Grok => "Grok",
+        ColorTheme::Claude => "Claude",
+        ColorTheme::Codex => "Codex",
     }
 }
 
@@ -212,21 +346,34 @@ pub fn is_dark() -> bool {
     current().dark
 }
 pub fn bg_chat() -> Hsla {
-    let mut c = current().bg_chat;
-    if let Some(a) = crate::settings::chat_alpha_override() {
+    let p = current();
+    let mut c = p.bg_chat;
+    if p.glass
+        && let Some(a) = crate::settings::chat_alpha_override()
+    {
         c.a = crate::settings::clamp_alpha(a);
     }
     c
 }
 
 pub fn composer_fill() -> Hsla {
-    bg_chat()
+    if current().glass { bg_chat() } else { bg_surface() }
+}
+
+/// Dims the window behind a modal. Black in both modes: a white veil washes the app out.
+pub fn scrim() -> Hsla {
+    hsla(0., 0., 0., if current().dark { 0.5 } else { 0.28 })
 }
 pub fn bg_field() -> Hsla {
     bg_surface()
 }
 pub fn bg_surface() -> Hsla {
     current().bg_surface
+}
+/// Card on a chat-colored page. Denser on glass so secondary text stays readable over the desktop.
+pub fn bg_card() -> Hsla {
+    let p = current();
+    if p.glass { p.bg_elevated.opacity(0.78) } else { p.bg_surface }
 }
 pub fn bg_raised() -> Hsla {
     current().bg_elevated
@@ -366,7 +513,7 @@ pub fn agent_letter(kind: AgentKind) -> &'static str {
 /// Install the AgentDeck palette on top of the component theme.
 pub fn apply(cx: &mut App) {
     let dark = resolve_dark(cx);
-    let p = if dark { dark_palette() } else { light_palette() };
+    let p = palette_for(crate::settings::color_theme(), dark);
     if let Ok(mut slot) = PALETTE.write() {
         *slot = Some(p);
     }
@@ -386,6 +533,7 @@ pub fn apply(cx: &mut App) {
         c.input = p.border_strong;
         c.muted = p.bg_elevated;
         c.muted_foreground = p.text_secondary;
+        c.table_head_foreground = p.text_secondary;
         c.accent = p.bg_hover;
         c.accent_foreground = p.text_primary;
         c.secondary = p.bg_elevated;
@@ -426,10 +574,10 @@ pub fn apply(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bg_surface, composer_fill, dark_palette, hex, is_dark, light_palette, user_bubble_label,
+        bg_surface, composer_fill, dark_palette, hex, is_dark, light_palette, palette_for, user_bubble_label,
         user_bubble_style,
     };
-    use crate::settings::{UserBubbleColor, USER_BUBBLE_ORDER};
+    use crate::settings::{ColorTheme, UserBubbleColor, COLOR_THEME_ORDER, USER_BUBBLE_ORDER};
     use gpui_kit::Hsla;
 
     #[test]
@@ -524,6 +672,38 @@ mod tests {
         assert!((0.75..=0.90).contains(&dark.bg_sidebar.a), "a={}", dark.bg_sidebar.a);
         let light = light_palette().bg_sidebar;
         assert!(luminance(channels(light)) > 0.7, "light sidebar not light");
+    }
+
+    #[test]
+    fn only_blur_is_translucent() {
+        for theme in COLOR_THEME_ORDER {
+            for dark in [true, false] {
+                let p = palette_for(theme, dark);
+                assert_eq!(p.dark, dark);
+                assert_eq!(p.glass, theme == ColorTheme::Blur);
+                if !p.glass {
+                    for c in [p.bg_window, p.bg_sidebar, p.bg_pane, p.bg_chat, p.bg_surface, p.bg_elevated] {
+                        assert_eq!(c.a, 1.0, "{theme:?} dark={dark}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn themes_keep_text_readable_on_every_panel() {
+        for theme in COLOR_THEME_ORDER {
+            for dark in [true, false] {
+                let p = palette_for(theme, dark);
+                for bg in [p.bg_sidebar, p.bg_chat, p.bg_surface, p.bg_elevated] {
+                    let on = |c: Hsla| contrast(channels(c), channels(bg));
+                    assert!(on(p.text_primary) >= 7.0, "{theme:?} dark={dark} primary {:.2}", on(p.text_primary));
+                    assert!(on(p.text_secondary) >= 4.5, "{theme:?} dark={dark} secondary {:.2}", on(p.text_secondary));
+                }
+                let button = contrast(channels(p.on_primary), channels(p.primary));
+                assert!(button >= 4.5, "{theme:?} dark={dark} button {button:.2}");
+            }
+        }
     }
 
     #[test]

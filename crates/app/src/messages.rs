@@ -33,6 +33,10 @@ pub(crate) fn user_bubble(el: Div, c: UserBubbleColor, dark: bool) -> Div {
     }
 }
 
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 fn tool_group_summary(items: &[Item]) -> String {
     let mut reads = 0;
     let mut cmds = 0;
@@ -49,18 +53,18 @@ fn tool_group_summary(items: &[Item]) -> String {
     }
     let mut parts = Vec::new();
     if reads > 0 {
-        parts.push(format!("Read {reads} file{}", if reads == 1 { "" } else { "s" }));
+        parts.push(plural(reads, "fichier lu", "fichiers lus"));
     }
     if cmds > 0 {
-        parts.push(format!("Ran {cmds} command{}", if cmds == 1 { "" } else { "s" }));
+        parts.push(plural(cmds, "commande", "commandes"));
     }
     if edits > 0 {
-        parts.push(format!("Edited {edits} file{}", if edits == 1 { "" } else { "s" }));
+        parts.push(plural(edits, "fichier modifié", "fichiers modifiés"));
     }
     if other > 0 {
-        parts.push(format!("{other} other"));
+        parts.push(plural(other, "autre", "autres"));
     }
-    format!("{} steps · {}", items.len(), parts.join(", "))
+    format!("{} étapes · {}", items.len(), parts.join(", "))
 }
 
 fn markdown_style() -> TextViewStyle {
@@ -97,6 +101,8 @@ fn code_block_corner(lang: Option<SharedString>, code: SharedString) -> Div {
         .when_some(lang.filter(|l| !l.is_empty()), |d, lang| {
             d.child(
                 div()
+                    .flex_none()
+                    .px_1()
                     .font_family(theme::MONO)
                     .text_size(px(theme::TEXT_TINY))
                     .text_color(theme::text_faint())
@@ -104,7 +110,7 @@ fn code_block_corner(lang: Option<SharedString>, code: SharedString) -> Div {
             )
         })
         .child(
-            ui::icon_button(("code-copy", id), "copy", "Copy code")
+            ui::icon_button(("code-copy", id), "copy", "Copier le code")
                 .size(px(22.))
                 .text_color(theme::text_faint())
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
@@ -122,16 +128,16 @@ fn inline_code_style() -> StyleRefinement {
 
 fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
     Some(match (icon, running) {
-        ("terminal", false) => "Ran",
-        ("terminal", true) => "Running",
-        ("file-pen", false) => "Edited",
-        ("file-pen", true) => "Editing",
-        ("file-text", false) => "Read",
-        ("file-text", true) => "Reading",
-        ("search", false) => "Searched",
-        ("search", true) => "Searching",
-        ("globe", false) => "Fetched",
-        ("globe", true) => "Fetching",
+        ("terminal", false) => "Exécuté",
+        ("terminal", true) => "Exécute",
+        ("file-pen", false) => "Modifié",
+        ("file-pen", true) => "Modifie",
+        ("file-text", false) => "Lu",
+        ("file-text", true) => "Lit",
+        ("search", false) => "Recherché",
+        ("search", true) => "Recherche",
+        ("globe", false) => "Consulté",
+        ("globe", true) => "Consulte",
         _ => return None,
     })
 }
@@ -526,7 +532,7 @@ impl ChatPane {
             .items_center()
             .gap_1()
             .child(
-                ui::icon_button(("copy", self.index * 100_000 + ix), "copy", "Copy")
+                ui::icon_button(("copy", self.index * 100_000 + ix), "copy", "Copier")
                     .size(px(26.))
                     .text_color(theme::text_faint())
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()))),
@@ -561,7 +567,7 @@ impl ChatPane {
                         .items_center()
                         .justify_between()
                         .text_color(theme::text_muted())
-                        .child(if files.len() == 1 { "1 file changed".to_string() } else { format!("{} files changed", files.len()) })
+                        .child(if files.len() == 1 { "1 fichier modifié".to_string() } else { format!("{} fichiers modifiés", files.len()) })
                         .when(has_delta, |d| d.child(delta_label(adds, dels))),
                 );
             for (path, delta) in &files {
@@ -652,7 +658,7 @@ impl ChatPane {
                     .items_center()
                     .text_size(px(theme::TEXT_TINY))
                     .text_color(theme::text_faint())
-                    .child("Stopping…")
+                    .child("Arrêt…")
                     .into_any_element()
             } else if draft_ok {
                 div()
@@ -668,7 +674,7 @@ impl ChatPane {
                     .bg(theme::bg_selected())
                     .hover(|d| d.bg(theme::bg_hover()))
                     .on_click(cx.listener(|this, _, window, cx| this.submit_user_edit(window, cx)))
-                    .child("Send")
+                    .child("Envoyer")
                     .into_any_element()
             } else {
                 div()
@@ -680,7 +686,7 @@ impl ChatPane {
                     .items_center()
                     .text_size(px(theme::TEXT_TINY))
                     .text_color(theme::text_faint())
-                    .child("Send")
+                    .child("Envoyer")
                     .into_any_element()
             };
             user_bubble(div(), settings::user_bubble(), theme::is_dark())
@@ -714,7 +720,7 @@ impl ChatPane {
                                 .text_color(theme::text_muted())
                                 .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
                                 .on_click(cx.listener(|this, _, window, cx| this.cancel_user_edit(window, cx)))
-                                .child("Cancel"),
+                                .child("Annuler"),
                         )
                         .child(send),
                 )
@@ -732,11 +738,11 @@ impl ChatPane {
                         shown_text.clone(),
                     ))
             });
-            div().v_flex().items_end().gap_1().children(thumbs).children(bubble).into_any_element()
+            div().w_full().v_flex().items_end().gap_1().children(thumbs).children(bubble).into_any_element()
         };
 
         let copy_icon = if copied { "check" } else { "copy" };
-        let copy_tip = if copied { "Copied" } else { "Copy" };
+        let copy_tip = if copied { "Copié" } else { "Copier" };
         let actions = (!editing).then(|| {
             div()
                 .h_flex()
@@ -751,7 +757,7 @@ impl ChatPane {
                         div()
                             .text_size(px(theme::TEXT_TINY))
                             .text_color(theme::text_faint())
-                            .child("Copied"),
+                            .child("Copié"),
                     )
                 })
                 .child(
@@ -759,7 +765,7 @@ impl ChatPane {
                         .on_click(cx.listener(move |this, _, _, cx| this.copy_user_message(ix, cx))),
                 )
                 .child(
-                    Self::user_action_button(("user-edit", self.index * 100_000 + ix), "pencil", "Edit")
+                    Self::user_action_button(("user-edit", self.index * 100_000 + ix), "pencil", "Modifier")
                         .on_click(cx.listener(move |this, _, window, cx| this.begin_user_edit(ix, window, cx))),
                 )
         });
@@ -782,7 +788,7 @@ impl ChatPane {
                         .cursor_pointer()
                         .hover(|d| d.text_color(theme::text_muted()))
                         .on_click(cx.listener(move |this, _, _, cx| this.rewind_turn(ix, cx)))
-                        .child("Rewind to before turn"),
+                        .child("Restaurer les fichiers avant ce tour"),
                 )
             })
             .into_any_element()
@@ -804,7 +810,7 @@ impl ChatPane {
                 .font_family(theme::MONO)
                 .text_size(px(11.5))
                 .text_color(theme::text_faint())
-                .child(div().min_w_0().text_center().child(format!("────────  {text}  ────────")))
+                .child(div().min_w_0().text_center().child(text.clone()))
                 .into_any_element(),
             Item::Approval { request_id, tool, description, state } => {
                 if *state == ApprovalState::Pending {
@@ -824,8 +830,8 @@ impl ChatPane {
                     .bg(theme::red().opacity(0.09))
                     .text_size(px(theme::TEXT_UI))
                     .text_color(theme::red())
-                    .child(icon("circle-alert").size_4().flex_none().mt(px(1.)))
-                    .child(div().flex_1().min_w_0().child(SharedString::from(msg.clone())));
+                    .child(icon("circle-alert").size_4().flex_none().mt(px(3.5)))
+                    .child(div().flex_1().min_w_0().child(SharedString::from(session::readable_error(msg))));
                 // Auth failure: one click runs the provider login.
                 let login = self.kind.filter(|_| {
                     crate::usage::classify_usage_error(msg) == crate::usage_sync::UnavailableKind::NotLoggedIn
@@ -1082,7 +1088,7 @@ impl ChatPane {
                                 })
                                 .when(!voir_tout, |d| d.justify_end())
                                 .child(
-                                    ui::icon_button(("copy-out", self.index * 100_000 + ix), "copy", "Copy output")
+                                    ui::icon_button(("copy-out", self.index * 100_000 + ix), "copy", "Copier la sortie")
                                         .size(px(22.))
                                         .on_click({
                                             let full = full.clone();
@@ -1108,9 +1114,9 @@ impl ChatPane {
         let pending = state == ApprovalState::Pending;
         if !pending {
             let (word, color, ic) = if state == ApprovalState::Allowed {
-                ("Allowed", theme::green(), "check")
+                ("Autorisé", theme::green(), "check")
             } else {
-                ("Denied", theme::red(), "x")
+                ("Refusé", theme::red(), "x")
             };
             return div()
                 .h_flex()
@@ -1149,7 +1155,7 @@ impl ChatPane {
                     .text_size(px(theme::TEXT_UI))
                     .text_color(theme::text_muted())
                     .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
-                    .child(format!("Allow {tool}?")),
+                    .child(format!("Autoriser {tool} ?")),
             )
             .child(
                 div()
@@ -1170,7 +1176,7 @@ impl ChatPane {
                     .gap_2()
                     .child(
                         Button::new(("allow", ix))
-                            .label("Allow")
+                            .label("Autoriser")
                             .primary()
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1179,7 +1185,7 @@ impl ChatPane {
                     )
                     .child(
                         Button::new(("always", ix))
-                            .label("Allow for session")
+                            .label("Autoriser pour la session")
                             .outline()
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1188,7 +1194,7 @@ impl ChatPane {
                     )
                     .child(
                         Button::new(("deny", ix))
-                            .label("Deny")
+                            .label("Refuser")
                             .ghost()
                             .small()
                             .text_color(theme::red())

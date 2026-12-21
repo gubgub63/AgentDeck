@@ -1,6 +1,6 @@
 //! Right-side Changes / Diff panel: blast radius, revert, inline comments.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui_kit::component::input::Input;
@@ -35,9 +35,11 @@ pub struct ChangesState {
     pub filter: ChangesFilter,
     pub selected: Option<String>,
     pub expanded: HashSet<String>,
-    pub expand_all: bool,
     pub snapshot: GitSnapshot,
-    pub diff: String,
+    /// Diff text by path, for every unfolded file.
+    pub diffs: HashMap<String, String>,
+    /// File whose "undo changes" was clicked once and waits for the confirming click.
+    pub revert_armed: Option<String>,
     pub session_paths: HashSet<String>,
     pub notes: Vec<DiffNote>,
     pub comment_target: Option<CommentTarget>,
@@ -52,9 +54,9 @@ impl Default for ChangesState {
             filter: ChangesFilter::Session,
             selected: None,
             expanded: HashSet::new(),
-            expand_all: false,
             snapshot: GitSnapshot::default(),
-            diff: String::new(),
+            diffs: HashMap::new(),
+            revert_armed: None,
             session_paths: HashSet::new(),
             notes: Vec::new(),
             comment_target: None,
@@ -110,9 +112,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
 
     let filters = [
         (ChangesFilter::Session, "Session", "flt-session"),
-        (ChangesFilter::Unstaged, "Unstaged", "flt-unstaged"),
-        (ChangesFilter::Staged, "Staged", "flt-staged"),
-        (ChangesFilter::All, "All", "flt-all"),
+        (ChangesFilter::Unstaged, "Non indexés", "flt-unstaged"),
+        (ChangesFilter::Staged, "Indexés", "flt-staged"),
+        (ChangesFilter::All, "Tous", "flt-all"),
     ];
     let segs = filters
         .iter()
@@ -134,13 +136,13 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .p_3()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .child("No changes"),
+                .child("Aucune modification"),
         );
     }
     for (i, file) in files.iter().enumerate() {
         let path = file.path.clone();
-        let staged = file.staged;
-        let open = st.expand_all || st.expanded.contains(&file.path) || st.selected.as_deref() == Some(&file.path);
+        let open = if split { st.selected.as_deref() == Some(&file.path) } else { st.expanded.contains(&file.path) };
+        let armed = st.revert_armed.as_deref() == Some(file.path.as_str());
         let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_string();
         let parent = file.path.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
         let selected = st.selected.as_deref() == Some(file.path.as_str());
@@ -161,34 +163,39 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .hover(|d| d.bg(theme::bg_hover()))
                         .on_click(cx.listener({
                             let path = path.clone();
-                            move |this, _, _, cx| this.select_change(path.clone(), staged, cx)
+                            move |this, _, _, cx| this.select_change(path.clone(), cx)
                         }))
                         .child(icon(if open { "chevron-down" } else { "chevron-right" }).size_3().text_color(theme::text_faint()))
                         .child(ui::badge(file.status.badge(), status_color(file.status)))
                         .child(div().min_w_0().truncate().text_size(px(12.5)).child(name))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(theme::text_faint()).child(parent))
-                        .child(
-                            div()
-                                .font_family(theme::MONO)
-                                .text_size(px(11.5))
-                                .child(format!("+{} −{}", file.adds, file.dels)),
-                        )
+                        .child(delta(file.adds, file.dels, theme::TEXT_TINY))
                         .child(
                             div()
                                 .id(("chg-revert", i))
-                                .px_1()
+                                .flex_none()
+                                .h(px(22.))
+                                .px_1p5()
+                                .h_flex()
+                                .items_center()
+                                .rounded(px(6.))
                                 .text_size(px(theme::TEXT_TINY))
-                                .text_color(theme::text_faint())
+                                .text_color(if armed { theme::red() } else { theme::text_faint() })
+                                .when(armed, |d| d.bg(theme::red().opacity(0.12)))
                                 .cursor_pointer()
                                 .hover(|d| d.text_color(theme::red()))
+                                .tooltip(ui::tip("Annuler les modifications de ce fichier"))
                                 .on_click(cx.listener({
                                     let path = path.clone();
-                                    move |this, _, _, cx| this.revert_change(path.clone(), cx)
+                                    move |this, _, _, cx| {
+                                        this.revert_change(path.clone(), cx);
+                                        cx.stop_propagation();
+                                    }
                                 }))
-                                .child("Revert"),
+                                .map(|d| if armed { d.child("Confirmer") } else { d.child(icon("undo-2").size_3()) }),
                         ),
                 )
-                .when(open && !split, |d| d.child(diff_view(ws, &selected_path, &st.diff, i, cx))),
+                .when(open && !split, |d| d.child(diff_view(&file.path, st.diffs.get(&file.path).map(String::as_str), i, cx))),
         );
     }
 
@@ -198,7 +205,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             .min_h_0()
             .v_flex()
             .child(div().max_h(relative(0.35)).child(list))
-            .child(div().flex_1().min_h_0().child(diff_view(ws, &selected_path, &st.diff, 0, cx)))
+            .child(div().flex_1().min_h_0().child(diff_view(&selected_path, st.diffs.get(&selected_path).map(String::as_str), 0, cx)))
     } else {
         div().flex_1().min_h_0().child(list)
     };
@@ -222,61 +229,52 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .h(px(theme::TOPBAR_H))
                 .px_3()
                 .flex_none()
-                .child(div().font_weight(FontWeight::MEDIUM).child("Changes"))
+                .child(div().font_weight(FontWeight::MEDIUM).child("Modifications"))
                 .child(
                     div()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
-                        .child(format!("{count} files")),
+                        .child(format!("{count} fichier{}", if count > 1 { "s" } else { "" })),
                 )
                 .child(div().flex_1())
                 .child(
-                    ui::icon_button("chg-audit", "git-compare", "Audit diff in fresh session")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let pane = this.panes[this.focused].clone();
-                            this.begin_interrogate(pane, window, cx);
-                        })),
-                )
-                .child(
-                    ui::icon_button("chg-refresh", "refresh-cw", "Refresh changes")
+                    ui::icon_button("chg-refresh", "refresh-cw", "Actualiser")
                         .on_click(cx.listener(|this, _, _, cx| this.reload_changes(cx))),
                 )
                 .child(
-                    ui::icon_button("chg-expand", "chevrons-down-up", "Expand or collapse all")
+                    ui::icon_button("chg-expand", "chevrons-down-up", "Tout déplier ou replier")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_expand_all(cx))),
                 )
                 .child(
-                    ui::icon_button("chg-close", "x", "Close  ⌘⇧D")
+                    ui::icon_button("chg-close", "x", "Fermer  ⌘⇧D")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
                 ),
         )
         .child(blast_header(&blast))
-        .child(div().h(px(34.)).px_2p5().flex_none().border_b_1().border_color(theme::border()).child(filter_bar))
+        .child(div().h_flex().items_center().px_3().py_2().flex_none().border_b_1().border_color(theme::border()).child(filter_bar))
         .child(body)
         .when(st.comment_target.is_some(), |d| d.child(comment_editor(ws, cx)))
         .child(
             div()
+                .id("chg-audit-footer")
                 .h_flex()
                 .items_center()
                 .gap_2()
-                .h(px(34.))
+                .h(px(36.))
                 .px_3()
                 .flex_none()
                 .border_t_1()
                 .border_color(theme::border())
-                .child(
-                    ui::icon_button("chg-audit-footer", "scan-search", "Audit diff in fresh session")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let pane = this.panes[this.focused].clone();
-                            this.begin_interrogate(pane, window, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .child("Audit diff in fresh session"),
-                ),
+                .cursor_pointer()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let pane = this.panes[this.focused].clone();
+                    this.begin_interrogate(pane, window, cx);
+                }))
+                .child(icon("scan-search").size_4().flex_none())
+                .child("Auditer le diff dans une nouvelle session"),
         )
         .when(note_count > 0, |d| {
             d.child(
@@ -302,16 +300,42 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .h_flex()
         .h_full()
         .flex_none()
+        .relative()
         .when(overlay, |d| d.absolute().right_0().top_0().bottom_0().shadow_lg())
+        .child(panel)
         .child(
             div()
                 .id("changes-resize")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-3.))
                 .w(px(6.))
-                .h_full()
                 .cursor_col_resize()
+                .child(div().mx_auto().w(px(2.)).h_full().hover(|d| d.bg(theme::white(0.14))))
                 .on_drag(DragChanges, |_, _, _, cx| cx.new(|_| crate::workspace::DragGhost)),
         )
-        .child(panel)
+}
+
+fn delta(adds: impl std::fmt::Display, dels: impl std::fmt::Display, size: f32) -> Div {
+    div()
+        .flex_none()
+        .h_flex()
+        .gap_1p5()
+        .font_family(theme::MONO)
+        .text_size(px(size))
+        .child(div().text_color(theme::green()).child(format!("+{adds}")))
+        .child(div().text_color(theme::red()).child(format!("−{dels}")))
+}
+
+/// "2 modifiés, 1 ajouté", without the empty categories.
+fn blast_label(blast: &BlastRadius) -> String {
+    [(blast.modified, "modifié"), (blast.added, "ajouté"), (blast.deleted, "supprimé")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, word)| format!("{n} {word}{}", if n > 1 { "s" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn blast_header(blast: &BlastRadius) -> impl IntoElement {
@@ -328,23 +352,29 @@ fn blast_header(blast: &BlastRadius) -> impl IntoElement {
                 .h_flex()
                 .items_center()
                 .gap_2()
-                .child(div().text_size(px(theme::TEXT_SMALL)).font_weight(FontWeight::MEDIUM).child("Blast radius"))
+                .child(div().text_size(px(theme::TEXT_SMALL)).font_weight(FontWeight::MEDIUM).child("Impact"))
                 .child(
                     div()
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child(format!("{} modified · {} added · {} deleted", blast.modified, blast.added, blast.deleted)),
+                        .child(blast_label(blast)),
                 )
                 .child(div().flex_1())
                 .child(
-                    div()
-                        .font_family(theme::MONO)
-                        .text_size(px(theme::TEXT_TINY))
-                        .child(format!("+{} / −{}", blast.insertions, blast.deletions)),
+                    delta(blast.insertions, blast.deletions, theme::TEXT_TINY),
                 ),
         )
         .when(blast.missing_tests(), |d| {
-            d.child(ui::badge("Source changed · 0 test files touched", theme::amber()))
+            d.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(theme::amber())
+                    .child(icon("triangle-alert").size_3p5().flex_none())
+                    .child("Code modifié sans toucher aux tests"),
+            )
         })
 }
 
@@ -378,7 +408,7 @@ fn comment_editor(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEleme
                         .cursor_pointer()
                         .text_size(px(theme::TEXT_SMALL))
                         .on_click(cx.listener(|this, _, window, cx| this.queue_diff_comment(window, cx)))
-                        .child("Add comment"),
+                        .child("Ajouter"),
                 )
                 .child(
                     div()
@@ -389,15 +419,14 @@ fn comment_editor(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEleme
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_muted())
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_diff_comment(window, cx)))
-                        .child("Cancel"),
+                        .child("Annuler"),
                 ),
         )
 }
 
 fn diff_view(
-    ws: &Workspace,
     path: &str,
-    diff: &str,
+    diff: Option<&str>,
     salt: usize,
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
@@ -411,7 +440,9 @@ fn diff_view(
         .font_family(theme::MONO)
         .text_size(px(12.))
         .line_height(relative(1.45));
-    let parsed = diff_notes::parse_unified(diff);
+    // The file name is already in the row above: git's own header lines add nothing.
+    let mut parsed = diff_notes::parse_unified(diff.unwrap_or_default());
+    parsed.retain(|l| l.kind != DiffLineKind::Meta);
     let truncated = parsed.len() > 400;
     let path = path.to_string();
     for (i, line) in parsed.iter().take(400).enumerate() {
@@ -446,12 +477,14 @@ fn diff_view(
             div()
                 .px_1()
                 .text_color(theme::text_faint())
-                .child("Show full diff — truncated at 400 lines"),
+                .child("Diff tronqué à 400 lignes"),
         );
     }
-    if diff.is_empty() {
-        col = col.child(div().text_color(theme::text_faint()).child("Select a file"));
-    }
-    let _ = ws;
-    col
+    let hint = match diff {
+        _ if path.is_empty() => Some("Choisis un fichier pour voir son diff."),
+        None => Some("Lecture du diff…"),
+        Some("") => Some("Aucun diff texte pour ce fichier."),
+        Some(_) => None,
+    };
+    col.when_some(hint, |d, hint| d.child(div().px_1().text_color(theme::text_faint()).child(hint)))
 }

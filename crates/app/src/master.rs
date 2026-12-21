@@ -22,11 +22,13 @@ pub struct MasterModel {
     pub note: &'static str,
 }
 
-pub const MODELS: [MasterModel; 4] = [
+pub const MODELS: [MasterModel; 6] = [
     MasterModel { id: "haiku", label: "Haiku", note: "Rapide, le moins cher" },
     MasterModel { id: "sonnet", label: "Sonnet", note: "Équilibré" },
     MasterModel { id: "opus", label: "Opus", note: "Consignes plus fines" },
     MasterModel { id: "fable", label: "Fable", note: "Le plus capable" },
+    MasterModel { id: "claude-sonnet-5-6", label: "Sonnet 5.6", note: "Équilibré, dernière version" },
+    MasterModel { id: "claude-opus-5-6", label: "Opus 5.6", note: "Consignes plus fines, dernière version" },
 ];
 
 pub const DEFAULT_MODEL: &str = "haiku";

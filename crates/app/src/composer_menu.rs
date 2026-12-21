@@ -19,26 +19,26 @@ const CHOICES: [PermissionChoice; 4] = [
     PermissionChoice {
         level: PermissionLevel::Ask,
         icon: "shield",
-        label: "Ask",
-        hint: "Confirm before edits and tools",
+        label: "Demander",
+        hint: "Valider chaque modification et commande",
     },
     PermissionChoice {
         level: PermissionLevel::AcceptEdits,
         icon: "file-pen",
-        label: "Auto-edit",
-        hint: "Edit files automatically",
+        label: "Édition auto",
+        hint: "Modifier les fichiers sans demander",
     },
     PermissionChoice {
         level: PermissionLevel::Plan,
         icon: "map",
         label: "Plan",
-        hint: "Plan without changing files",
+        hint: "Planifier sans rien modifier",
     },
     PermissionChoice {
         level: PermissionLevel::AllowAll,
         icon: "zap",
-        label: "Allow all",
-        hint: "Edits and commands without asking",
+        label: "Tout autoriser",
+        hint: "Modifications et commandes sans demander",
     },
 ];
 
@@ -177,7 +177,7 @@ mod tests {
         );
         assert_eq!(permission_choices().len(), 4);
         let allow_all = permission_choice(PermissionLevel::AllowAll);
-        assert_eq!(allow_all.label, "Allow all");
+        assert_eq!(allow_all.label, "Tout autoriser");
         assert_eq!(allow_all.icon, "zap");
     }
 }

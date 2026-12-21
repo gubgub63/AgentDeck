@@ -328,6 +328,7 @@ impl Transcript {
                 self.status = Status::Working;
             }
             AgentEvent::AssistantMessage { text } => {
+                self.resume_after_warning();
                 // The final message replaces what was streamed: never show both.
                 self.streaming.clear();
                 if !text.trim().is_empty() {
@@ -336,6 +337,7 @@ impl Transcript {
             }
             AgentEvent::ToolCall { id, name, input } => {
                 self.flush_streaming();
+                self.resume_after_warning();
                 let summary = summarize_input(&name, &input);
                 let delta = edit_delta(&name, &input);
                 self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, delta });
@@ -403,7 +405,7 @@ impl Transcript {
                 self.turn_open = false;
                 self.finish_foreground_subagents(is_error);
                 if is_error {
-                    self.items.push(Item::Error(error.unwrap_or_else(|| "turn failed".into())));
+                    self.push_error(error.unwrap_or_else(|| "turn failed".into()));
                     self.status = Status::Error;
                 } else if self.subagents.iter().any(|s| s.status == SubagentStatus::Running) {
                     // Background Claude agents keep working after the parent turn ends.
@@ -414,18 +416,40 @@ impl Transcript {
             }
             AgentEvent::Error { message } => {
                 self.flush_streaming();
-                self.items.push(Item::Error(message));
+                self.push_error(message);
                 self.status = Status::Error;
             }
             AgentEvent::Exited { code } => {
                 self.flush_streaming();
                 self.finish_running_subagents(code.is_some_and(|c| c != 0));
                 if code.is_some_and(|c| c != 0) && self.status != Status::Error {
-                    self.items.push(Item::Error(format!("agent exited with code {}", code.unwrap_or(-1))));
+                    self.push_error(format!("agent exited with code {}", code.unwrap_or(-1)));
                 }
                 self.status = Status::Exited;
             }
         }
+    }
+
+    /// A stderr line marks the session failed, but the turn may simply go on.
+    fn resume_after_warning(&mut self) {
+        if self.turn_open && self.status == Status::Error {
+            self.status = Status::Working;
+        }
+    }
+
+    /// One failure often arrives several times (stderr line, turn result, exit code).
+    /// Keep the first message that explains it, and drop bare repeats that follow.
+    fn push_error(&mut self, message: String) {
+        if let Some(Item::Error(last)) = self.items.last_mut() {
+            if *last == message || is_generic_error(&message) {
+                return;
+            }
+            if is_generic_error(last) {
+                *last = message;
+                return;
+            }
+        }
+        self.items.push(Item::Error(message));
     }
 
     fn start_subagent(
@@ -576,6 +600,28 @@ pub fn visible_tool_output(full: &str, show_all: bool) -> (String, bool) {
         (full.to_string(), false)
     } else {
         (full.chars().take(MAX_TOOL_OUTPUT_CHARS).collect(), true)
+    }
+}
+
+/// Error codes that say a turn failed without saying why.
+fn is_generic_error(message: &str) -> bool {
+    matches!(message.trim(), "error_during_execution" | "turn failed") || message.starts_with("agent exited with code ")
+}
+
+/// Error text for the user: no transport prefix, and plain words for the known codes.
+pub fn readable_error(message: &str) -> String {
+    let m = message.trim();
+    let m = m.strip_prefix("claude stderr:").or_else(|| m.strip_prefix("codex stderr:")).unwrap_or(m).trim();
+    if m.starts_with("No conversation found with session ID") {
+        return "Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.".into();
+    }
+    if let Some(code) = m.strip_prefix("agent exited with code ") {
+        return format!("L'agent s'est arrêté (code {code}). Renvoie ton message pour le relancer.");
+    }
+    match m {
+        "error_during_execution" | "turn failed" => "L'agent a rencontré une erreur. Renvoie ton message pour réessayer.".into(),
+        "error_max_turns" => "L'agent a atteint son nombre maximal d'étapes. Envoie un message pour qu'il continue.".into(),
+        _ => m.to_string(),
     }
 }
 
@@ -845,5 +891,33 @@ mod tests {
         assert_eq!(fallback.percent(), 90);
         // a new session starts without context
         assert!(Transcript::default().context.is_none());
+    }
+
+    #[test]
+    fn one_failure_shows_one_error() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::Error { message: "claude stderr: rate limited".into() });
+        t.apply(AgentEvent::TurnCompleted { is_error: true, error: Some("error_during_execution".into()) });
+        t.apply(AgentEvent::Exited { code: Some(1) });
+        let errors: Vec<_> = t.items.iter().filter_map(|i| match i { Item::Error(e) => Some(e.as_str()), _ => None }).collect();
+        assert_eq!(errors, ["claude stderr: rate limited"]);
+        assert_eq!(readable_error(errors[0]), "rate limited");
+
+        // The explanation wins when it comes after the bare code; distinct errors are all kept.
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::TurnCompleted { is_error: true, error: None });
+        t.apply(AgentEvent::Error { message: "disk full".into() });
+        t.apply(AgentEvent::Error { message: "network down".into() });
+        assert_eq!(t.items.iter().filter(|i| matches!(i, Item::Error(_))).count(), 2);
+    }
+
+    #[test]
+    fn warning_during_a_turn_does_not_leave_it_failed() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::TurnStarted);
+        t.apply(AgentEvent::Error { message: "claude stderr: slow network".into() });
+        assert_eq!(t.status, Status::Error);
+        t.apply(AgentEvent::AssistantMessage { text: "still here".into() });
+        assert_eq!(t.status, Status::Working);
     }
 }

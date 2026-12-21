@@ -69,15 +69,15 @@ fn resets_in(ms: i64) -> String {
 fn resets_in_at(ms: i64, now: i64) -> String {
     let mins = ((ms - now) / 60_000).max(0);
     match mins {
-        0 => "now".into(),
+        0 => "maintenant".into(),
         1..=59 => format!("{mins}m"),
         60..=1439 => match (mins / 60, mins % 60) {
             (h, 0) => format!("{h}h"),
             (h, m) => format!("{h}h {m}m"),
         },
         _ => match (mins / 1440, (mins % 1440) / 60) {
-            (d, 0) => format!("{d}d"),
-            (d, h) => format!("{d}d {h}h"),
+            (d, 0) => format!("{d}j"),
+            (d, h) => format!("{d}j {h}h"),
         },
     }
 }
@@ -85,10 +85,10 @@ fn resets_in_at(ms: i64, now: i64) -> String {
 fn updated_ago(ms: i64) -> String {
     let mins = ((now_ms() - ms) / 60_000).max(0);
     match mins {
-        0 => "just now".into(),
-        1 => "1 min ago".into(),
-        2..=59 => format!("{mins} min ago"),
-        _ => format!("{}h ago", mins / 60),
+        0 => "à l'instant".into(),
+        1 => "il y a 1 min".into(),
+        2..=59 => format!("il y a {mins} min"),
+        _ => format!("il y a {} h", mins / 60),
     }
 }
 
@@ -155,9 +155,9 @@ pub fn format_usage_summary(kind: AgentKind, u: &AgentUsage, now: i64) -> String
 /// Footer text and color when no percentage is known.
 fn footer_status(u: &AgentUsage) -> (&'static str, Hsla) {
     match u.unavailable_kind() {
-        Some(UnavailableKind::NotLoggedIn) => ("Sign in", theme::amber()),
-        Some(UnavailableKind::BinaryNotFound) => ("Missing CLI", theme::text_faint()),
-        _ => ("Offline", theme::text_faint()),
+        Some(UnavailableKind::NotLoggedIn) => ("Se connecter", theme::amber()),
+        Some(UnavailableKind::BinaryNotFound) => ("CLI absent", theme::text_faint()),
+        _ => ("Hors ligne", theme::text_faint()),
     }
 }
 
@@ -255,7 +255,7 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
 fn window_row(w: &UsageWindow) -> impl IntoElement {
     let color = severity_color(effective(w));
     let pct = w.used_percent.clamp(0.0, 100.0);
-    let resets = w.resets_at_ms.map(|ms| format!("Resets {} ({})", local_reset(ms), resets_in(ms)));
+    let resets = w.resets_at_ms.map(|ms| format!("Réinit. {} ({})", local_reset(ms), resets_in(ms)));
     div()
         .v_flex()
         .gap_1()
@@ -331,7 +331,7 @@ fn agent_section(
                 d.child(
                     div()
                         .px_1p5()
-                        .rounded_full()
+                        .rounded(px(theme::RADIUS_SM))
                         .bg(theme::white(0.07))
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_muted())
@@ -340,12 +340,12 @@ fn agent_section(
             })
             .child({
                 let label = match (u.sync_state(now_ms()), unavailable) {
-                    (SyncState::Fresh, _) => "Fresh",
-                    (SyncState::Syncing, _) => "Syncing",
-                    (SyncState::Stale, _) => "Stale",
-                    (SyncState::Unavailable, Some(UnavailableKind::NotLoggedIn)) => "Not logged in",
-                    (SyncState::Unavailable, Some(UnavailableKind::BinaryNotFound)) => "Missing CLI",
-                    (SyncState::Unavailable, _) => "Unavailable",
+                    (SyncState::Fresh, _) => "À jour",
+                    (SyncState::Syncing, _) => "Actualisation",
+                    (SyncState::Stale, _) => "Ancien",
+                    (SyncState::Unavailable, Some(UnavailableKind::NotLoggedIn)) => "Non connecté",
+                    (SyncState::Unavailable, Some(UnavailableKind::BinaryNotFound)) => "CLI absent",
+                    (SyncState::Unavailable, _) => "Indisponible",
                 };
                 div()
                     .text_size(px(theme::TEXT_TINY))
@@ -362,7 +362,7 @@ fn agent_section(
                 div()
                     .text_size(px(theme::TEXT_TINY))
                     .text_color(theme::text_faint())
-                    .child(format!("Updated {}", updated_ago(s.fetched_at_ms))),
+                    .child(format!("Mis à jour {}", updated_ago(s.fetched_at_ms))),
             );
             if let Some(err) = &u.error {
                 col = col.child(
@@ -392,9 +392,9 @@ fn agent_section(
         }
         _ => {
             let reason = if u.loading {
-                "Loading…".to_string()
+                "Chargement…".to_string()
             } else {
-                u.error.clone().unwrap_or_else(|| "No limit reported".into())
+                u.error.clone().unwrap_or_else(|| "Aucun quota signalé".into())
             };
             col = col.child(
                 div()
@@ -402,7 +402,7 @@ fn agent_section(
                     .gap_0p5()
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(theme::text_faint())
-                    .child(if u.loading { "Reading limits…" } else { "Limits unavailable" })
+                    .child(if u.loading { "Lecture des quotas…" } else { "Quotas indisponibles" })
                     .when(!u.loading, |d| {
                         d.child(div().text_size(px(theme::TEXT_TINY)).child(crate::session::one_line(&reason, 140)))
                     }),
@@ -433,11 +433,7 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .v_flex()
         .gap_3()
         .p_3()
-        .rounded(px(theme::RADIUS_CARD))
-        .bg(theme::bg_raised())
-        .border_1()
-        .border_color(theme::border_strong())
-        .shadow_lg()
+        .map(ui::floating)
         .text_size(px(theme::TEXT_UI))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
@@ -450,10 +446,10 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .text_size(px(theme::TEXT_TINY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text_faint())
-                        .child("Usage limits"),
+                        .child("Quotas"),
                 )
                 .child(
-                    ui::icon_button("usage-refresh", "refresh-cw", "Refresh limits")
+                    ui::icon_button("usage-refresh", "refresh-cw", "Actualiser les quotas")
                         .size(px(24.))
                         .when(busy, |d| d.opacity(0.5))
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(cx))),

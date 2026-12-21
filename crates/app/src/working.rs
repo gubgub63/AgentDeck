@@ -319,7 +319,8 @@ pub fn activity_row(kind: AvatarKind, activity: Activity) -> AnyElement {
                                 ),
                         )
                         .child(div().flex_none().h_flex().items_center().child(motif(phase)))
-                        .when_some(activity.detail, |d, detail| {
+                        // The error itself is the transcript's last row, right above.
+                        .when_some(activity.detail.filter(|_| phase != Phase::Error), |d, detail| {
                             d.child(
                                 div()
                                     .min_w_0()

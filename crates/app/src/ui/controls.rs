@@ -9,6 +9,15 @@ use crate::theme;
 
 /// 28px square ghost icon button with hover state and tooltip. Add `.on_click(..)` on the result.
 pub fn icon_button(id: impl Into<ElementId>, name: &str, tooltip: &'static str) -> Stateful<Div> {
+    icon_square(id, name, tooltip)
+        .text_color(theme::text_muted())
+        .cursor_pointer()
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+        .active(|d| d.bg(theme::bg_selected()))
+}
+
+/// Shape shared by the icon buttons. No hover here: gpui panics when an element sets it twice.
+fn icon_square(id: impl Into<ElementId>, name: &str, tooltip: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -17,12 +26,31 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, tooltip: &'static str) 
         .h_flex()
         .items_center()
         .justify_center()
-        .text_color(theme::text_muted())
-        .cursor_pointer()
-        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-        .active(|d| d.bg(theme::bg_selected()))
         .tooltip(tip(tooltip))
         .child(icon(name).size_4())
+}
+
+/// Card of a message composer: text on top, one toolbar row below. Callers add the border state.
+pub fn composer_card(focused: bool) -> Div {
+    div()
+        .w_full()
+        .v_flex()
+        .gap_1()
+        .p_2()
+        .rounded(px(theme::RADIUS_CARD))
+        .bg(theme::composer_fill())
+        .border_1()
+        .border_color(if focused { theme::border_strong() } else { theme::border() })
+}
+
+/// Main action of a composer (send, stop, call), last in its toolbar.
+pub fn composer_action(id: impl Into<ElementId>, name: &str, tooltip: &'static str, fill: Hsla) -> Stateful<Div> {
+    icon_square(id, name, tooltip)
+        .bg(fill)
+        .text_color(theme::on_primary())
+        .cursor_pointer()
+        .hover(move |d| d.bg(fill.opacity(0.85)))
+        .active(move |d| d.bg(fill.opacity(0.7)))
 }
 
 /// Compact pill used by the model / permission switchers.
@@ -54,12 +82,13 @@ where
     F: Fn(usize, &mut Window, &mut App) + Clone + 'static,
 {
     let mut row = div()
-        .h_flex()
+        .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(2.))
         .p(px(2.))
         .rounded(px(theme::RADIUS_CONTROL))
-        .bg(theme::bg_field());
+        .bg(theme::white(0.06));
     for (ix, seg) in segments.into_iter().enumerate() {
         let handler = on_click.clone();
         let active = seg.active;
@@ -72,15 +101,29 @@ where
                 .h_flex()
                 .items_center()
                 .cursor_pointer()
-                .text_size(px(theme::TEXT_TINY))
+                .text_size(px(theme::TEXT_SMALL))
                 .text_color(if active { theme::text() } else { theme::text_muted() })
-                .when(active, |d| d.bg(theme::bg_selected()))
+                .when(active, |d| d.bg(theme::white(0.14)).font_weight(FontWeight::MEDIUM))
                 .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover())))
                 .on_click(move |_, window, cx| handler(ix, window, cx))
                 .child(seg.label),
         );
     }
     row
+}
+
+/// On/off switch. The clickable row around it owns the handler.
+pub fn switch(on: bool) -> Div {
+    div()
+        .flex_none()
+        .w(px(34.))
+        .h(px(20.))
+        .p(px(2.))
+        .rounded_full()
+        .flex()
+        .when(on, |d| d.justify_end().bg(theme::primary()))
+        .when(!on, |d| d.bg(theme::border_strong()))
+        .child(div().size(px(16.)).rounded_full().bg(if on { theme::on_primary() } else { theme::text_muted() }))
 }
 
 pub fn kbd(label: impl Into<SharedString>) -> Div {

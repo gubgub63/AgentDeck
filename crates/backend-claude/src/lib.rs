@@ -234,7 +234,7 @@ impl AgentBackend for ClaudeBackend {
             let mut sent = 0;
             while let Ok(Some(l)) = lines.next_line().await {
                 let l = l.trim();
-                if l.is_empty() {
+                if l.is_empty() || parse::is_cli_notice(l) {
                     continue;
                 }
                 if sent < 20 {
