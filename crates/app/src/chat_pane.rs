@@ -781,11 +781,39 @@ impl ChatPane {
 
     /// Keep the dropped files that are supported images (deduplicated).
     fn handle_external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.add_image_paths(paths.paths(), cx);
+    }
+
+    /// A new conversation with nothing in it yet: the composer sits centered.
+    fn is_fresh_chat(&self) -> bool {
+        self.kind.is_some() && self.history_ready && self.transcript.items.is_empty() && !self.is_busy()
+    }
+
+    /// "+" in the composer: pick images to attach.
+    fn pick_images(&mut self, cx: &mut Context<Self>) {
+        if self.kind.is_none() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Joindre".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update(cx, |this, cx| this.add_image_paths(&paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn add_image_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         if self.kind.is_none() {
             return;
         }
         let mut added = false;
-        for path in paths.paths() {
+        for path in paths {
             let Some(media_type) = image_media_type(path) else { continue };
             if self.pending_images.iter().any(|i| i.path == *path) {
                 continue;
@@ -2150,6 +2178,8 @@ impl ChatPane {
                 .child(div().min_w_0().truncate().child(model_label))
                 .child(icon("chevron-down").size_3().flex_none().text_color(theme::text_faint()))
         });
+        let attach = ui::icon_button(("attach", self.index), "plus", "Joindre une image")
+            .on_click(cx.listener(|this, _, _, cx| this.pick_images(cx)));
         let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
             let label = c.token_label();
             let tip = format!("{} tokens", c.used_tokens);
@@ -2237,41 +2267,54 @@ impl ChatPane {
             _ => None,
         };
 
-        let project_name = self
-            .worktree
-            .as_ref()
-            .map(|w| w.branch.clone())
-            .or_else(|| self.project.as_ref().map(|p| p.name.clone()))
-            .unwrap_or_default();
-        let place_icon = if self.worktree.is_some() { "git-branch" } else { "folder" };
-        // One toolbar inside the card: context on the left, how the agent runs on the right.
-        let toolbar = div()
+        let project_name = self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let branch = self.worktree.as_ref().map(|w| w.branch.clone());
+        // Context row above the card: project, branch, permission mode; live info on the right.
+        let context_row = div()
             .w_full()
             .h_flex()
             .items_center()
-            .gap_1()
-            .child(mic)
-            .when(listening, |d| {
-                d.child(div().flex_none().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Écoute…"))
-            })
-            .child(div().flex_1().min_w_0().when(!project_name.is_empty(), |d| {
-                d.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_1()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_faint())
-                        .child(icon(place_icon).size_3p5().flex_none())
-                        .child(div().min_w_0().truncate().child(project_name)),
-                )
-            }))
-            .children(context_pill)
-            .children(model_pill)
-            .child(perm_pill)
-            .child(button.ml_1());
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .when(!project_name.is_empty(), |d| {
+                        d.child(
+                            toolbar_button(("ctx-project", self.index), false)
+                                .min_w_0()
+                                .child(icon("folder").size_3p5().flex_none())
+                                .child(div().min_w_0().truncate().child(project_name)),
+                        )
+                    })
+                    .when_some(branch, |d, b| {
+                        d.child(
+                            toolbar_button(("ctx-branch", self.index), false)
+                                .min_w_0()
+                                .child(icon("git-branch").size_3p5().flex_none())
+                                .child(div().min_w_0().truncate().child(b)),
+                        )
+                    })
+                    .child(perm_pill),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .when(listening, |d| {
+                        d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Écoute…"))
+                    })
+                    .children(context_pill)
+                    .children(model_pill),
+            );
 
+        // Input card on one line: attach, text, dictation, send. Grows only with the text.
         let card = ui::composer_card(self.focused)
             .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
@@ -2279,15 +2322,28 @@ impl ChatPane {
             .child(
                 div()
                     .w_full()
-                    .min_h(px(32.))
-                    .child(Textarea::new(&self.input).appearance(false).bordered(false)),
-            )
-            .child(toolbar);
+                    .h_flex()
+                    .items_end()
+                    .gap_1()
+                    .child(attach)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(32.))
+                            .h_flex()
+                            .items_center()
+                            .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+                    )
+                    .child(mic)
+                    .child(button),
+            );
 
         let field = div()
             .w_full()
             .v_flex()
             .gap(px(6.))
+            .child(context_row)
             .child(card)
             .when_some(blocked, |d, message| {
                 d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
@@ -2333,7 +2389,7 @@ impl ChatPane {
         )
     }
 }
-/// Borderless button of the composer toolbar, same height as its icon buttons.
+/// Borderless button of the context row above the composer.
 fn toolbar_button(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     ui::pill_button(id, active).h(px(28.)).px_2().gap_1p5()
 }
@@ -2509,7 +2565,27 @@ impl Render for ChatPane {
                         .bg(self.kind.map(|k| theme::agent_color(k).opacity(0.65)).unwrap_or(theme::border_strong())),
                 )
             })
-            .child(if has_session {
+            .child(if self.is_fresh_chat() {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .v_flex()
+                    .justify_center()
+                    .pb(px(72.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .justify_center()
+                            .pb_5()
+                            .font_family("Georgia")
+                            .text_size(px(30.))
+                            .text_color(theme::text())
+                            .child("Quoi de prévu ?"),
+                    )
+                    .child(self.render_composer(window, cx))
+                    .into_any_element()
+            } else if has_session {
                 div()
                     .flex_1()
                     .min_h_0()
