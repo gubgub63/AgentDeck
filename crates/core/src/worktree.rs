@@ -301,6 +301,88 @@ fn apply_rebase(wt: &Worktree, working: &str) -> Result<ApplyResult> {
     }
 }
 
+/// What `integrate` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Integrated {
+    /// The worktree has nothing the working branch lacks.
+    Nothing,
+    /// The working checkout has uncommitted changes: nothing can land there.
+    Dirty,
+    /// The worktree does not merge with the working branch; its files are left as they were.
+    Conflict { files: Vec<String> },
+    /// `commit` holds the work on top of `base`, the head of the working branch.
+    Ready { commit: String, base: String },
+}
+
+/// What `land` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landed {
+    Merged { branch: String },
+    /// The working branch moved since `integrate`: the result was never verified.
+    Moved,
+    Dirty,
+    Failed { message: String },
+}
+
+/// Tracked changes in the working checkout. Untracked files do not count: git itself refuses
+/// a merge that would overwrite one.
+fn has_tracked_changes(repo: &Path) -> Result<bool> {
+    Ok(!git(repo, &["status", "--porcelain", "--untracked-files=no"])?.trim().is_empty())
+}
+
+/// Commit the work of `wt` and bring the working branch into it, so that what is verified in
+/// the worktree is what `land` then puts on the working branch.
+pub fn integrate(wt: &Worktree, message: &str) -> Result<Integrated> {
+    snapshot_commit(wt, message)?;
+    let base = git(&wt.repo, &["rev-parse", "HEAD"])?.trim().to_string();
+    let ahead = git(&wt.path, &["rev-list", "--count", &format!("{base}..HEAD")])?;
+    if ahead.trim() == "0" {
+        return Ok(Integrated::Nothing);
+    }
+    if has_tracked_changes(&wt.repo)? {
+        return Ok(Integrated::Dirty);
+    }
+    let out = git_output(&wt.path, &["merge", "--no-edit", "--no-gpg-sign", &base])?;
+    if !out.status.success() {
+        let files = conflicted_files(&wt.path);
+        let _ = git_output(&wt.path, &["merge", "--abort"]);
+        if files.is_empty() {
+            bail!("git merge failed: {}", combine_output(&out));
+        }
+        return Ok(Integrated::Conflict { files });
+    }
+    let commit = git(&wt.path, &["rev-parse", "HEAD"])?.trim().to_string();
+    Ok(Integrated::Ready { commit, base })
+}
+
+/// Fast-forward the working branch from `base` to `commit`, both from `integrate`. Never
+/// leaves the working checkout half merged.
+pub fn land(wt: &Worktree, commit: &str, base: &str) -> Result<Landed> {
+    if git(&wt.repo, &["rev-parse", "HEAD"])?.trim() != base {
+        return Ok(Landed::Moved);
+    }
+    if has_tracked_changes(&wt.repo)? {
+        return Ok(Landed::Dirty);
+    }
+    let branch = current_branch(&wt.repo)?;
+    let out = git_output(&wt.repo, &["merge", "--ff-only", "--no-gpg-sign", commit])?;
+    if out.status.success() {
+        Ok(Landed::Merged { branch })
+    } else {
+        Ok(Landed::Failed { message: combine_output(&out) })
+    }
+}
+
+/// Remove `wt` only when everything in it is already on the working branch.
+pub fn remove_if_merged(wt: &Worktree) -> Result<bool> {
+    let clean = git(&wt.path, &["status", "--porcelain"])?.trim().is_empty();
+    if !clean || git(&wt.path, &["rev-list", "--count", &format!("{}..HEAD", git(&wt.repo, &["rev-parse", "HEAD"])?.trim())])?.trim() != "0" {
+        return Ok(false);
+    }
+    remove(wt)?;
+    Ok(true)
+}
+
 /// Remove the worktree checkout and delete its AgentDeck branch.
 pub fn remove(wt: &Worktree) -> Result<()> {
     if wt.path.exists() {
@@ -610,6 +692,76 @@ branch refs/heads/agentdeck/wt-aa
         assert!(status.trim().is_empty(), "aborted merge leaves a clean tree, got {status:?}");
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "main change\n");
 
+        remove(&wt).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A repo and a worktree whose agent added `feature.txt`.
+    fn worked(prefix: &str) -> (PathBuf, PathBuf, Worktree) {
+        let root = test_temp_root(prefix);
+        let repo = test_init_repo(&root);
+        let wt = create(&repo, &root.join("store"), "job").unwrap();
+        std::fs::write(wt.path.join("feature.txt"), "done\n").unwrap();
+        (root, repo, wt)
+    }
+
+    fn head(repo: &Path) -> String {
+        git(repo, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn integrated_work_lands_even_with_untracked_files_around() {
+        let (root, repo, wt) = worked("wt-land");
+        std::fs::write(repo.join("other.txt"), "x\n").unwrap();
+        run_git(&repo, &["add", "other.txt"]);
+        run_git(&repo, &["commit", "-m", "meanwhile"]);
+        std::fs::write(repo.join("notes.txt"), "mine\n").unwrap();
+        let Integrated::Ready { commit, base } = integrate(&wt, "Mode sombre").unwrap() else { panic!("ready") };
+        assert!(wt.path.join("other.txt").exists(), "the check sees the real result");
+        // What the check itself writes in the worktree does not land.
+        std::fs::write(wt.path.join("report.txt"), "noise\n").unwrap();
+        assert_eq!(land(&wt, &commit, &base).unwrap(), Landed::Merged { branch: "main".into() });
+        assert!(repo.join("feature.txt").exists() && !repo.join("report.txt").exists());
+        assert!(git(&repo, &["log", "--format=%s"]).unwrap().contains("Mode sombre"));
+        assert!(!remove_if_merged(&wt).unwrap(), "report.txt would be lost");
+        std::fs::remove_file(wt.path.join("report.txt")).unwrap();
+        assert!(remove_if_merged(&wt).unwrap());
+        assert!(!wt.path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nothing_lands_on_a_conflict_a_dirty_or_a_moved_branch() {
+        let (root, repo, wt) = worked("wt-block");
+        std::fs::write(repo.join("README.md"), "uncommitted\n").unwrap();
+        let before = head(&repo);
+        assert_eq!(integrate(&wt, "x").unwrap(), Integrated::Dirty);
+        run_git(&repo, &["checkout", "README.md"]);
+        let Integrated::Ready { commit, base } = integrate(&wt, "x").unwrap() else { panic!("ready") };
+        std::fs::write(repo.join("README.md"), "uncommitted\n").unwrap();
+        assert_eq!(land(&wt, &commit, &base).unwrap(), Landed::Dirty);
+        assert_eq!(head(&repo), before);
+        run_git(&repo, &["commit", "-am", "moved"]);
+        assert_eq!(land(&wt, &commit, &base).unwrap(), Landed::Moved);
+        // The same line changed on both sides.
+        std::fs::write(wt.path.join("README.md"), "agent\n").unwrap();
+        let moved = head(&repo);
+        assert_eq!(integrate(&wt, "y").unwrap(), Integrated::Conflict { files: vec!["README.md".into()] });
+        assert_eq!(head(&repo), moved);
+        assert_eq!(std::fs::read_to_string(wt.path.join("README.md")).unwrap(), "agent\n");
+        assert!(!remove_if_merged(&wt).unwrap());
+        remove(&wt).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_agent_that_changed_nothing_has_nothing_to_land() {
+        let root = test_temp_root("wt-nothing");
+        let repo = test_init_repo(&root);
+        let wt = create(&repo, &root.join("store"), "job").unwrap();
+        // Even on a dirty checkout: there is nothing to say about it.
+        std::fs::write(repo.join("README.md"), "uncommitted\n").unwrap();
+        assert_eq!(integrate(&wt, "x").unwrap(), Integrated::Nothing);
         remove(&wt).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
