@@ -204,6 +204,13 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 )
                 .child(div().flex_1())
                 .child(
+                    ui::icon_button("chg-audit", "git-compare", "Audit diff in fresh session")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let pane = this.panes[this.focused].clone();
+                            this.begin_interrogate(pane, window, cx);
+                        })),
+                )
+                .child(
                     ui::icon_button("chg-refresh", "refresh-cw", "Refresh changes")
                         .on_click(cx.listener(|this, _, _, cx| this.reload_changes(cx))),
                 )

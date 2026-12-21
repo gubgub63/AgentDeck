@@ -59,6 +59,10 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         })
         .child(div().flex_1().min_w_0().h_flex().children(header))
         .child(switcher)
+        .child(
+            ui::icon_button("open-arena", "columns-2", "Arena")
+                .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx))),
+        )
         .child({
             let n = ws.changes.snapshot.files.len();
             div()
@@ -103,5 +107,14 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .h_full()
         .bg(theme::bg_chat())
         .child(top_bar(ws, cx))
-        .child(div().flex_1().min_h_0().flex().child(grid))
+        .children(crate::pstack::arena::status_bar(ws, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .flex()
+                .child(grid)
+                .children(crate::pstack::arena::compare_overlay(ws, cx)),
+        )
 }

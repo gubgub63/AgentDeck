@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use agentdeck_core::worktree::{self, DiffStat, Worktree};
 use agentdeck_core::{
     AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, ImageAttachment, ModelInfo,
     PermissionLevel, SessionConfig, UsageSnapshot, image_media_type,
@@ -62,6 +63,16 @@ pub enum PaneEvent {
     OpenSettings,
     /// `/diff`.
     ToggleChanges,
+    /// Start this pane in an isolated ephemeral worktree.
+    StartIsolated(AgentKind),
+    /// Apply the pane worktree onto the working branch.
+    ApplyWorktree,
+    /// Remove the pane worktree.
+    CleanupWorktree,
+    /// Prefill a fresh-session diff audit (user still sends explicitly).
+    Interrogate,
+    /// Open the Arena setup overlay.
+    OpenArena,
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -73,6 +84,11 @@ pub struct ChatPane {
     pub multi: bool,
     pub(crate) kind: Option<AgentKind>,
     pub(crate) project: Option<Project>,
+    /// Isolated checkout this session runs in, if any.
+    pub(crate) worktree: Option<Worktree>,
+    pub(crate) worktree_stat: DiffStat,
+    /// Empty-pane toggle: next start uses an isolated worktree.
+    pub isolate_next: bool,
     /// Project the empty pane offers to start a session in (the sidebar selection).
     pub suggested: Option<Project>,
     /// Subscription limits and login state of both agents.
@@ -171,6 +187,9 @@ impl ChatPane {
             multi: false,
             kind: None,
             project: None,
+            worktree: None,
+            worktree_stat: DiffStat::default(),
+            isolate_next: false,
             suggested: None,
             usage,
             turn_started: None,
@@ -253,6 +272,12 @@ impl ChatPane {
         })
     }
 
+    fn can_interrogate(&self) -> bool {
+        self.kind.is_some()
+            && matches!(self.transcript.status, Status::Idle | Status::Exited | Status::Error)
+            && self.transcript.items.iter().any(|i| matches!(i, Item::User(_) | Item::Assistant(_)))
+    }
+
     /// The approval the user can answer with the keyboard (the latest pending one).
     pub(crate) fn pending_approval(&self) -> Option<String> {
         self.transcript.items.iter().rev().find_map(|i| match i {
@@ -265,6 +290,32 @@ impl ChatPane {
         matches!(self.transcript.status, Status::Working | Status::WaitingApproval)
     }
 
+    /// Working directory of the live session: worktree checkout or the project folder.
+    pub fn session_cwd(&self) -> Option<PathBuf> {
+        self.worktree.as_ref().map(|w| w.path.clone()).or_else(|| self.project.as_ref().map(|p| p.path.clone()))
+    }
+
+    pub fn refresh_worktree_stat(&mut self) {
+        if let Some(wt) = &self.worktree {
+            if let Ok(stat) = worktree::diff_stat(wt) {
+                self.worktree_stat = stat;
+            }
+        } else {
+            self.worktree_stat = DiffStat::default();
+        }
+    }
+
+    /// Put `text` in the composer without sending it.
+    pub fn prefill(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.into();
+        let end = text.len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        cx.notify();
+    }
+
     /// Start (or resume, when `conversation` is given) a session in this pane.
     pub fn begin(
         &mut self,
@@ -274,9 +325,28 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_with(kind, project, conversation, None, None, window, cx);
+    }
+
+    /// Start a session, optionally inside `worktree` and with an explicit model.
+    pub fn begin_with(
+        &mut self,
+        kind: AgentKind,
+        project: Project,
+        conversation: Option<ConversationSummary>,
+        worktree: Option<Worktree>,
+        model: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_dictation(cx);
         self.shutdown();
         self.transcript = Transcript::default();
+        self.worktree = worktree;
+        self.refresh_worktree_stat();
+        if let Some(m) = model {
+            self.transcript.model = Some(m);
+        }
         self.conv_gen = self.conv_gen.wrapping_add(1);
         self.pending_delta.clear();
         self.coalesce = None;
@@ -291,8 +361,9 @@ impl ChatPane {
         self.last_activity_ms = conversation.as_ref().map(|c| c.updated_at_ms);
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        self.local_completions = slash::discover_local_commands(kind, home.as_deref(), Some(&project.path));
-        self.scan_project_files(project.path.clone(), cx);
+        let cwd = self.session_cwd().unwrap_or_else(|| project.path.clone());
+        self.local_completions = slash::discover_local_commands(kind, home.as_deref(), Some(&cwd));
+        self.scan_project_files(cwd.clone(), cx);
         self.pending_images.clear();
         self.models = default_models(kind);
         self.overlay = ComposerOverlay::Closed;
@@ -309,7 +380,7 @@ impl ChatPane {
         };
         self.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
-        let mut config = SessionConfig::new(project.path.clone());
+        let mut config = SessionConfig::new(cwd);
         config.resume = conversation.as_ref().map(|c| c.id.clone());
         config.permission = self.permission;
         config.effort = Some(self.effort.clone());
@@ -437,6 +508,7 @@ impl ChatPane {
                 }
             }
             AgentEvent::ToolResult { .. } | AgentEvent::TurnCompleted { .. } => {
+                self.refresh_worktree_stat();
                 cx.emit(PaneEvent::GitDirty);
             }
             _ => {}
@@ -739,7 +811,9 @@ impl ChatPane {
         let (Some(kind), Some(project)) = (self.kind, self.project.clone()) else { return };
         let has_user = self.transcript.items.iter().any(|i| matches!(i, Item::User(_)));
         let conv = (has_user && !self.has_auth_error()).then(|| self.conversation_record()).flatten();
-        self.begin(kind, project, conv, window, cx);
+        let wt = self.worktree.clone();
+        let model = self.transcript.model.clone();
+        self.begin_with(kind, project, conv, wt, model, window, cx);
     }
 
     /// Debug hook (AGENTDECK_AUTOSEND): send a message without the UI.
@@ -780,7 +854,8 @@ impl ChatPane {
             after_cli_items: 0,
         };
         self.transcript.push_bash(run);
-        let (control, mut rx) = bash::spawn(id.clone(), project.path, command);
+        let cwd = self.session_cwd().unwrap_or(project.path);
+        let (control, mut rx) = bash::spawn(id.clone(), cwd, command);
         self.bash_handles.insert(id, control);
         self.sync_bash_ticker(cx);
         self.bash_tasks.push(cx.spawn(async move |this, cx| {
@@ -934,6 +1009,8 @@ impl ChatPane {
         self.shutdown();
         self.kind = None;
         self.project = None;
+        self.worktree = None;
+        self.worktree_stat = DiffStat::default();
         self.conv_id = None;
         self.last_activity_ms = None;
         self.completions = None;
@@ -1277,6 +1354,40 @@ impl ChatPane {
             .children(lead)
             .child(div().min_w_0().truncate().child(self.title()));
 
+        let worktree_pill = self.worktree.as_ref().map(|wt| {
+            let label = format!("{}  {}", wt.branch, self.worktree_stat.pill());
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .id(("wt-pill", self.index))
+                        .h(px(22.))
+                        .px_1p5()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(theme::bg_raised())
+                        .border_1()
+                        .border_color(theme::border_faint())
+                        .text_size(px(theme::TEXT_TINY))
+                        .font_family(theme::MONO)
+                        .text_color(theme::text_muted())
+                        .h_flex()
+                        .items_center()
+                        .child(label),
+                )
+                .child(
+                    ui::pill_button(("wt-apply", self.index), false)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ApplyWorktree)))
+                        .child("Apply"),
+                )
+                .child(
+                    ui::pill_button(("wt-clean", self.index), false)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::CleanupWorktree)))
+                        .child("Clean up"),
+                )
+        });
+
         let menu = has_session.then(|| {
             let this = cx.entity().downgrade();
             Button::new(("pane-menu", self.index))
@@ -1291,7 +1402,15 @@ impl ChatPane {
                     }))
                 })
         });
-        div().h_flex().items_center().justify_between().gap_2().w_full().child(chip).children(menu).into_any_element()
+        div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .child(div().h_flex().items_center().gap_2().min_w_0().child(chip).children(worktree_pill))
+            .children(menu)
+            .into_any_element()
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1312,7 +1431,13 @@ impl ChatPane {
                 .when(enabled, |d| {
                     d.cursor_pointer()
                         .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Start(kind))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.isolate_next {
+                                cx.emit(PaneEvent::StartIsolated(kind));
+                            } else {
+                                cx.emit(PaneEvent::Start(kind));
+                            }
+                        }))
                 })
                 .when(!enabled, |d| d.opacity(0.45))
                 .child(ui::agent_logo(kind, 16.))
@@ -1328,6 +1453,8 @@ impl ChatPane {
                 .child(div().text_color(theme::text()).child(p.name.clone())),
             None => div().text_size(px(15.)).text_color(theme::text_muted()).child("Add a project to begin"),
         };
+        let git_ok = project.as_ref().is_some_and(|p| worktree::is_git_repo(&p.path));
+        let isolate = self.isolate_next;
         div().flex_1().min_h_0().v_flex().items_center().justify_center().gap_4().pb_10().child(line).child(
             div()
                 .h_flex()
@@ -1337,6 +1464,36 @@ impl ChatPane {
                 .child(choice(AgentKind::Claude, cx))
                 .child(choice(AgentKind::Codex, cx)),
         )
+        .when(git_ok, |d| {
+            d.child(
+                div()
+                    .id(("isolate-toggle", self.index))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(if isolate { theme::text() } else { theme::text_muted() })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.isolate_next = !this.isolate_next;
+                        cx.notify();
+                    }))
+                    .child(icon(if isolate { "check" } else { "git-compare" }).size_3p5())
+                    .child("Start in isolated worktree"),
+            )
+        })
+        .when(enabled, |d| {
+            d.child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(
+                        ui::pill_button(("empty-arena", self.index), false)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::OpenArena)))
+                            .child("Arena"),
+                    ),
+            )
+        })
     }
 
     fn render_approval_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1798,7 +1955,12 @@ impl ChatPane {
             _ => None,
         };
 
-        let project_name = self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let project_name = self
+            .worktree
+            .as_ref()
+            .map(|w| w.branch.clone())
+            .or_else(|| self.project.as_ref().map(|p| p.name.clone()))
+            .unwrap_or_default();
         let field = div()
             .w_full()
             .v_flex()
@@ -1861,6 +2023,37 @@ impl ChatPane {
                             .child(mic)
                             .child(button),
                     ),
+            )
+            .when(self.can_interrogate(), |d| {
+                d.child(
+                    div()
+                        .id(("audit-diff", self.index))
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .pt_1()
+                        .cursor_pointer()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .hover(|d| d.text_color(theme::text()))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Interrogate)))
+                        .child(icon("git-compare").size_3p5())
+                        .child("Audit diff in fresh session"),
+                )
+            })
+            .child(
+                div()
+                    .id(("composer-arena", self.index))
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .pt_0p5()
+                    .cursor_pointer()
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .hover(|d| d.text_color(theme::text_muted()))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::OpenArena)))
+                    .child("Arena"),
             );
 
         let menu = self.menu(window, cx).map(|(token, state)| {
@@ -1921,7 +2114,7 @@ fn approval_covered(level: PermissionLevel, tool: &str) -> bool {
         || (level == PermissionLevel::AcceptEdits && tool == "fileChange")
 }
 
-fn default_models(kind: AgentKind) -> Vec<ModelInfo> {
+pub(crate) fn default_models(kind: AgentKind) -> Vec<ModelInfo> {
     match kind {
         AgentKind::Claude => vec![
             ModelInfo { id: "opus".into(), display_name: "Opus".into(), is_default: true, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },

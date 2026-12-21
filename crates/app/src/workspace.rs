@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
+use agentdeck_core::arena::{ArenaRun, Winner};
+use agentdeck_core::cli::{installed_clis, ArenaSlot};
+use agentdeck_core::interrogate;
+use agentdeck_core::worktree::{self, ApplyMode, ApplyResult, Worktree};
 use agentdeck_core::{AgentBackend, AgentKind};
 use agentdeck_store::{ConversationSummary, Project, Store};
 use gpui_kit::component::input::{Escape, InputEvent, InputState};
@@ -23,6 +27,7 @@ use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::changes::{self, ChangesState};
 use crate::data;
 use crate::palette::{self, PaletteItem};
+use crate::pstack::arena::{self as arena_ui, ArenaLive};
 use crate::settings::{self, Settings, UserBubbleColor};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
@@ -109,6 +114,16 @@ pub struct Workspace {
     avatar_ticker: Option<Task<()>>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
+    /// Arena setup overlay.
+    pub arena_setup_open: bool,
+    pub arena_prompt: Entity<InputState>,
+    pub arena_slots: [ArenaSlot; 2],
+    pub arena_run: Option<ArenaRun>,
+    pub arena_live: Option<ArenaLive>,
+    /// Default CLI for Interrogate; `Some` while the backend picker is open.
+    pub interrogate_pick: Option<AgentKind>,
+    interrogate_cwd: Option<PathBuf>,
+    interrogate_base: Option<String>,
 }
 
 impl Workspace {
@@ -145,6 +160,16 @@ impl Workspace {
                 PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),
                 PaneEvent::OpenSettings => this.open_settings(window, cx),
                 PaneEvent::ToggleChanges => this.toggle_changes(cx),
+                PaneEvent::StartIsolated(kind) => {
+                    this.set_focus(i, window, cx);
+                    if let Some(pi) = this.selected {
+                        this.start_isolated_in_pane(pane.clone(), pi, *kind, window, cx);
+                    }
+                }
+                PaneEvent::ApplyWorktree => this.apply_pane_worktree(pane.clone(), cx),
+                PaneEvent::CleanupWorktree => this.cleanup_pane_worktree(pane.clone(), window, cx),
+                PaneEvent::Interrogate => this.begin_interrogate(pane.clone(), window, cx),
+                PaneEvent::OpenArena => this.open_arena_setup(window, cx),
             }));
             panes.push(pane);
         }
@@ -172,6 +197,7 @@ impl Workspace {
                 _ => {}
             }
         }));
+        let arena_prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Arena prompt — sent verbatim to both slots"));
         let alpha_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -221,6 +247,14 @@ impl Workspace {
             avatar_ticker: None,
             focus_handle: cx.focus_handle(),
             _subs: subs,
+            arena_setup_open: false,
+            arena_prompt,
+            arena_slots: arena_ui::default_slots_for(None),
+            arena_run: None,
+            arena_live: None,
+            interrogate_pick: None,
+            interrogate_cwd: None,
+            interrogate_base: None,
         };
         ws.apply_focus(cx);
         ws.load_projects(cx);
@@ -450,11 +484,271 @@ impl Workspace {
         cx.notify();
     }
 
+    fn start_isolated_in_pane(
+        &mut self,
+        pane: Entity<ChatPane>,
+        project_ix: usize,
+        kind: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.projects.get_mut(project_ix) else { return };
+        entry.expanded = true;
+        let project = entry.project.clone();
+        match create_session_worktree(&project.path, "session") {
+            Ok(wt) => {
+                pane.update(cx, |p, cx| p.begin_with(kind, project, None, Some(wt), None, window, cx));
+            }
+            Err(e) => {
+                pane.update(cx, |p, cx| p.push_notice(format!("Could not create worktree: {e:#}"), cx));
+            }
+        }
+        cx.notify();
+    }
+
     /// Sidebar: new session in the focused pane.
     pub fn new_session(&mut self, project_ix: usize, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
         self.select(project_ix, cx);
         let pane = self.panes[self.focused].clone();
         self.start_in_pane(pane, project_ix, kind, None, window, cx);
+    }
+
+    fn apply_pane_worktree(&mut self, pane: Entity<ChatPane>, cx: &mut Context<Self>) {
+        let Some(wt) = pane.read(cx).worktree.clone() else { return };
+        match worktree::apply(&wt, ApplyMode::Merge) {
+            Ok(ApplyResult::Applied { branch, .. }) => {
+                pane.update(cx, |p, cx| {
+                    p.refresh_worktree_stat();
+                    p.push_notice(format!("Applied worktree onto {branch}."), cx);
+                });
+            }
+            Ok(ApplyResult::Conflict { files, output }) => {
+                let list = if files.is_empty() { output } else { files.join(", ") };
+                pane.update(cx, |p, cx| p.push_notice(format!("Apply conflict: {list}"), cx));
+            }
+            Ok(ApplyResult::Failed { message }) => {
+                pane.update(cx, |p, cx| p.push_notice(format!("Apply failed: {message}"), cx));
+            }
+            Err(e) => {
+                pane.update(cx, |p, cx| p.push_notice(format!("Apply failed: {e:#}"), cx));
+            }
+        }
+        self.reload_changes(cx);
+        cx.notify();
+    }
+
+    fn cleanup_pane_worktree(&mut self, pane: Entity<ChatPane>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(wt) = pane.read(cx).worktree.clone() else { return };
+        pane.update(cx, |p, cx| p.close_session(cx));
+        if let Err(e) = worktree::remove(&wt) {
+            pane.update(cx, |p, cx| p.push_notice(format!("Worktree cleanup failed: {e:#}"), cx));
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    pub fn open_arena_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.panes[self.focused].read(cx).kind;
+        self.arena_slots = arena_ui::default_slots_for(active);
+        self.arena_setup_open = true;
+        self.arena_prompt.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_arena_setup(&mut self, cx: &mut Context<Self>) {
+        if self.arena_setup_open {
+            self.arena_setup_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn cycle_arena_slot_kind(&mut self, ix: usize, backends: &[AgentKind], cx: &mut Context<Self>) {
+        if backends.is_empty() || ix > 1 {
+            return;
+        }
+        let cur = self.arena_slots[ix].kind;
+        let next = backends.iter().position(|k| *k == cur).map(|i| backends[(i + 1) % backends.len()]).unwrap_or(backends[0]);
+        self.arena_slots[ix].kind = next;
+        self.arena_slots[ix].model = None;
+        cx.notify();
+    }
+
+    pub fn cycle_arena_slot_model(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix > 1 {
+            return;
+        }
+        let models = crate::chat_pane::default_models(self.arena_slots[ix].kind);
+        if models.is_empty() {
+            return;
+        }
+        let cur = self.arena_slots[ix].model.clone();
+        let next = match cur {
+            None => models.iter().find(|m| m.is_default).or(models.first()).map(|m| m.id.clone()),
+            Some(id) => {
+                let pos = models.iter().position(|m| m.id == id).unwrap_or(0);
+                if pos + 1 >= models.len() {
+                    None
+                } else {
+                    Some(models[pos + 1].id.clone())
+                }
+            }
+        };
+        self.arena_slots[ix].model = next;
+        cx.notify();
+    }
+
+    pub fn start_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.arena_prompt.read(cx).value().to_string();
+        if prompt.trim().is_empty() {
+            return;
+        }
+        let Some(pi) = self.selected else { return };
+        let project = self.projects[pi].project.clone();
+        let store = match worktree::store_for_repo(&project.path, &worktree::default_store_root()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Arena needs a Git repo: {e:#}"), cx));
+                return;
+            }
+        };
+        let slots = self.arena_slots.clone();
+        let run = match ArenaRun::start(&project.path, &store, prompt.clone(), slots.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Could not start Arena: {e:#}"), cx));
+                return;
+            }
+        };
+        self.arena_setup_open = false;
+        self.set_layout(crate::tiles::Layout::Two, cx);
+        for i in 0..2 {
+            let pane = self.panes[i].clone();
+            let wt = run.worktrees[i].clone();
+            let slot = slots[i].clone();
+            pane.update(cx, |p, cx| {
+                p.begin_with(slot.kind, project.clone(), None, Some(wt), slot.model.clone(), window, cx);
+                p.autosend(prompt.clone(), cx);
+            });
+        }
+        self.arena_run = Some(run);
+        self.arena_live = Some(ArenaLive::default());
+        self.refresh_arena_stats(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_arena_compare(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.arena_run.as_ref() else { return };
+        if let Some(live) = self.arena_live.as_mut() {
+            live.compare = !live.compare;
+            if live.compare {
+                live.diff_a = worktree::unified_diff(&run.worktrees[0].path, &run.worktrees[0].base).unwrap_or_default();
+                live.diff_b = worktree::unified_diff(&run.worktrees[1].path, &run.worktrees[1].base).unwrap_or_default();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn keep_arena_winner(&mut self, winner: Winner, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.arena_run.clone() else { return };
+        match run.keep_winner(winner) {
+            Ok(ApplyResult::Applied { branch, .. }) => {
+                for pane in self.panes.iter().take(2) {
+                    pane.update(cx, |p, cx| p.close_session(cx));
+                }
+                self.arena_run = None;
+                self.arena_live = None;
+                self.set_layout(crate::tiles::Layout::One, cx);
+                self.panes[0].update(cx, |p, cx| {
+                    p.push_notice(format!("Kept Arena {} and applied it onto {branch}.", winner.label()), cx);
+                });
+            }
+            Ok(ApplyResult::Conflict { files, output }) => {
+                if let Some(live) = self.arena_live.as_mut() {
+                    live.notice = Some(if files.is_empty() {
+                        format!("Conflict: {output}")
+                    } else {
+                        format!("Conflict: {}", files.join(", "))
+                    });
+                }
+            }
+            Ok(ApplyResult::Failed { message }) => {
+                if let Some(live) = self.arena_live.as_mut() {
+                    live.notice = Some(message);
+                }
+            }
+            Err(e) => {
+                if let Some(live) = self.arena_live.as_mut() {
+                    live.notice = Some(format!("{e:#}"));
+                }
+            }
+        }
+        let _ = window;
+        self.reload_changes(cx);
+        cx.notify();
+    }
+
+    pub fn close_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(run) = self.arena_run.take() {
+            let _ = run.cleanup_both();
+        }
+        self.arena_live = None;
+        for pane in self.panes.iter().take(2) {
+            pane.update(cx, |p, cx| p.close_session(cx));
+        }
+        let _ = window;
+        cx.notify();
+    }
+
+    fn refresh_arena_stats(&mut self, cx: &App) {
+        let Some(run) = self.arena_run.as_ref() else { return };
+        let stats = run.diff_stats().unwrap_or_default();
+        let status = [
+            pane_status_label(self.panes[0].read(cx).transcript.status),
+            pane_status_label(self.panes[1].read(cx).transcript.status),
+        ];
+        if let Some(live) = self.arena_live.as_mut() {
+            live.stats = stats;
+            live.status = status;
+        }
+    }
+
+    pub fn begin_interrogate(&mut self, pane: Entity<ChatPane>, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = pane.read(cx).kind.unwrap_or(AgentKind::Claude);
+        let cwd = pane.read(cx).session_cwd();
+        let base = pane.read(cx).worktree.as_ref().map(|w| w.base.clone()).unwrap_or_else(|| "HEAD".into());
+        self.interrogate_cwd = cwd;
+        self.interrogate_base = Some(base);
+        let installed = installed_clis();
+        if installed.len() > 1 {
+            self.interrogate_pick = Some(kind);
+            cx.notify();
+            return;
+        }
+        self.confirm_interrogate(kind, window, cx);
+    }
+
+    pub fn close_interrogate_pick(&mut self, cx: &mut Context<Self>) {
+        self.interrogate_pick = None;
+        cx.notify();
+    }
+
+    pub fn confirm_interrogate(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrogate_pick = None;
+        let Some(pi) = self.selected else { return };
+        let project = self.projects[pi].project.clone();
+        let cwd = self.interrogate_cwd.clone().unwrap_or_else(|| project.path.clone());
+        let base = self.interrogate_base.clone().unwrap_or_else(|| "HEAD".into());
+        let prompt = interrogate::audit_prompt_for(&cwd, &base).unwrap_or_else(|e| {
+            interrogate::build_audit_prompt("", &format!("Could not read diff: {e:#}"))
+        });
+        // Fresh session on the same checkout. Keep an existing worktree if the source pane had one.
+        let wt = self.panes[self.focused].read(cx).worktree.clone().filter(|w| w.path == cwd);
+        let pane = self.panes[self.focused].clone();
+        pane.update(cx, |p, cx| {
+            p.begin_with(kind, project, None, wt, None, window, cx);
+            p.prefill(prompt, window, cx);
+        });
+        cx.notify();
     }
 
     /// Sidebar: resume a conversation in the focused pane (history shown first).
@@ -820,7 +1114,7 @@ impl Workspace {
             self.changes.expanded.insert(path.clone());
         }
         self.changes.selected = Some(path.clone());
-        let cwd = self.focused_cwd();
+        let cwd = self.focused_session_cwd(cx);
         if let Some(cwd) = cwd {
             let load = cx.background_spawn({
                 let path = path.clone();
@@ -845,12 +1139,15 @@ impl Workspace {
     }
 
     fn focused_cwd(&self) -> Option<std::path::PathBuf> {
-        // panes need cx to read; filled by reload_changes via selected project.
         self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.path.clone())
     }
 
+    fn focused_session_cwd(&self, cx: &App) -> Option<std::path::PathBuf> {
+        self.panes.get(self.focused).and_then(|p| p.read(cx).session_cwd()).or_else(|| self.focused_cwd())
+    }
+
     pub fn reload_changes(&mut self, cx: &mut Context<Self>) {
-        let Some(cwd) = self.focused_cwd() else { return };
+        let Some(cwd) = self.focused_session_cwd(cx) else { return };
         let session_paths = self.session_changed_paths(cx);
         let load = cx.background_spawn(async move { git_snapshot(cwd) });
         cx.spawn(async move |this, cx| {
@@ -858,11 +1155,18 @@ impl Workspace {
             this.update(cx, |ws, cx| {
                 ws.changes.snapshot = snap;
                 ws.changes.session_paths = session_paths;
+                ws.refresh_arena_stats(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+        if let Some(pane) = self.panes.get(self.focused) {
+            pane.update(cx, |p, cx| {
+                p.refresh_worktree_stat();
+                cx.notify();
+            });
+        }
     }
 
     fn session_changed_paths(&self, cx: &App) -> std::collections::HashSet<String> {
@@ -942,6 +1246,24 @@ impl Workspace {
 
 fn git_snapshot(cwd: std::path::PathBuf) -> crate::git::GitSnapshot {
     crate::git::snapshot(&cwd)
+}
+
+fn create_session_worktree(repo: &Path, label: &str) -> anyhow::Result<Worktree> {
+    let store = worktree::store_for_repo(repo, &worktree::default_store_root())?;
+    worktree::create(repo, &store, label)
+}
+
+fn pane_status_label(status: crate::session::Status) -> String {
+    match status {
+        crate::session::Status::Empty => "empty",
+        crate::session::Status::Starting => "starting",
+        crate::session::Status::Idle => "idle",
+        crate::session::Status::Working => "working",
+        crate::session::Status::WaitingApproval => "approval",
+        crate::session::Status::Error => "error",
+        crate::session::Status::Exited => "exited",
+    }
+    .into()
 }
 
 impl Workspace {
@@ -1272,5 +1594,7 @@ impl Render for Workspace {
             .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.usage_open && self.sidebar_visible, |d| d.child(usage::card(self, cx)))
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))
+            .children(arena_ui::setup_overlay(self, cx))
+            .children(arena_ui::interrogate_overlay(self, cx))
     }
 }
