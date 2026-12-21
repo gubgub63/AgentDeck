@@ -1,0 +1,8 @@
+[package]
+name = "agentdeck-voice-io"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+description = "One AVAudioEngine for the Master voice call: mic input, file playback, Apple voice processing"
+
+[dependencies]

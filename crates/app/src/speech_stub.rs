@@ -47,6 +47,80 @@ pub struct LiveRecognition;
 
 pub struct SpeechRecognizer;
 
+#[derive(Debug, Clone, Copy)]
+pub enum TaskHint {
+    Dictation,
+}
+
+pub struct CallbackQueue;
+
+impl CallbackQueue {
+    pub fn background() -> Self {
+        Self
+    }
+}
+
+#[derive(Default)]
+pub struct RecognitionRequestOptions;
+
+impl RecognitionRequestOptions {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn with_should_report_partial_results(self, _on: bool) -> Self {
+        self
+    }
+    pub fn with_task_hint(self, _hint: TaskHint) -> Self {
+        self
+    }
+    pub fn with_adds_punctuation(self, _on: bool) -> Self {
+        self
+    }
+}
+
+#[derive(Default)]
+pub struct AudioBufferRecognitionRequest;
+
+impl AudioBufferRecognitionRequest {
+    pub fn new() -> Self {
+        Self
+    }
+    pub fn with_options(self, _options: RecognitionRequestOptions) -> Self {
+        self
+    }
+}
+
+pub struct TranscriptionSegment {
+    pub timestamp: f64,
+    pub duration: f64,
+}
+
+pub struct Transcription {
+    pub formatted_string: String,
+    pub segments: Vec<TranscriptionSegment>,
+}
+
+pub struct DetailedRecognitionResult {
+    pub best_transcription: Transcription,
+}
+
+pub enum RecognitionTaskEvent {
+    DidDetectSpeech,
+    DidHypothesizeTranscription(Transcription),
+    DidFinishRecognition(DetailedRecognitionResult),
+    WasCancelled,
+    DidFinishSuccessfully(bool),
+}
+
+pub struct AudioBufferRecognitionTask;
+
+impl AudioBufferRecognitionTask {
+    pub fn append_interleaved_f32(&self, _rate: f64, _channels: usize, _samples: &[f32]) -> Result<(), SpeechError> {
+        Ok(())
+    }
+    pub fn end_audio(&self) {}
+}
+
 impl SpeechRecognizer {
     pub fn new() -> Self {
         Self
@@ -62,6 +136,21 @@ impl SpeechRecognizer {
 
     pub fn is_available(&self) -> bool {
         false
+    }
+
+    pub fn with_callback_queue(self, _queue: CallbackQueue) -> Self {
+        self
+    }
+
+    pub fn start_audio_buffer_task<F>(
+        &self,
+        _request: &AudioBufferRecognitionRequest,
+        _callback: F,
+    ) -> Result<AudioBufferRecognitionTask, SpeechError>
+    where
+        F: Fn(RecognitionTaskEvent) + Send + Sync + 'static,
+    {
+        Err(SpeechError::RecognizerUnavailable("linux".into()))
     }
 }
 

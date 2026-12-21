@@ -498,7 +498,7 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             })
             .unwrap_or_else(|| "Parle-lui ou écris-lui".into()),
     };
-    let live = matches!(m.status, MasterStatus::Listening | MasterStatus::Speaking) || m.voice_mode;
+    let live = matches!(m.status, MasterStatus::Listening | MasterStatus::Speaking) || m.in_call();
     let bounds = ws.avatar_bounds.clone();
     div()
         .id("sidebar-master")
