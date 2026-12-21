@@ -2,7 +2,9 @@
 //! estimate per-frame prep cost. Nothing here touches GPUI, so the 250-message
 //! benchmark stays deterministic.
 
-use crate::session::{Item, Status, ToolState};
+use crate::session::{Item, Status};
+#[cfg(test)]
+use crate::session::ToolState;
 
 /// One virtualized row of the chat transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +85,7 @@ pub fn is_final_reply(items: &[Item], ix: usize, streaming: bool, status: Status
 
 /// Indices of rows that a viewport of `visible` rows would paint, plus `overdraw`
 /// extra rows on each side. Clamped to `rows.len()`.
+#[cfg(test)]
 pub fn visible_window(row_count: usize, first: usize, visible: usize, overdraw: usize) -> std::ops::Range<usize> {
     if row_count == 0 {
         return 0..0;
@@ -94,6 +97,7 @@ pub fn visible_window(row_count: usize, first: usize, visible: usize, overdraw: 
 
 /// Cheap stand-in for markdown parse work: walk the source and count tokens.
 /// Used by the perf test so we can measure prep cost without a GPUI window.
+#[cfg(test)]
 pub fn markdown_prep_cost(text: &str) -> usize {
     let mut cost = 0usize;
     let mut in_fence = false;
@@ -115,6 +119,7 @@ pub fn markdown_prep_cost(text: &str) -> usize {
 }
 
 /// Per-frame prep of the naive renderer: clone + "parse" every assistant message.
+#[cfg(test)]
 pub fn naive_frame_prep(items: &[Item], streaming: &str) -> usize {
     let mut cost = 0;
     for item in items {
@@ -144,6 +149,7 @@ pub fn naive_frame_prep(items: &[Item], streaming: &str) -> usize {
 
 /// Per-frame prep of the virtualized renderer: only rows inside `window` are touched,
 /// and cached markdown (cost 1 per cached hit) replaces a full parse.
+#[cfg(test)]
 pub fn virtualized_frame_prep(
     items: &[Item],
     rows: &[Row],
@@ -193,6 +199,7 @@ pub fn virtualized_frame_prep(
 
 /// Build a deterministic 250-message transcript: user / assistant pairs with a
 /// short markdown body, plus a tool group every 10 turns.
+#[cfg(test)]
 pub fn fixture_250() -> (Vec<Item>, String) {
     let mut items = Vec::with_capacity(250);
     for i in 0..250 {

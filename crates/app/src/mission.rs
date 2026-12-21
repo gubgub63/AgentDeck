@@ -5,6 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::attention::{AttentionState, SessionAttention};
+use crate::running::RunningEntry;
 use crate::theme;
 use crate::ui;
 use crate::workspace::Workspace;
@@ -29,8 +30,15 @@ fn status_color(state: AttentionState) -> Hsla {
     }
 }
 
-pub fn render(ws: &Workspace, sessions: &[SessionAttention], cx: &mut Context<Workspace>) -> impl IntoElement {
-    let mut grid = div().h_flex().flex_wrap().gap_3().p_4().w_full();
+pub fn render(
+    ws: &Workspace,
+    sessions: &[SessionAttention],
+    running: &[RunningEntry],
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let mut body = div().v_flex().gap_4().p_4().w_full();
+    body = body.child(running_section(running, cx));
+    let mut grid = div().h_flex().flex_wrap().gap_3().w_full();
     if sessions.is_empty() {
         grid = grid.child(
             div()
@@ -43,12 +51,115 @@ pub fn render(ws: &Workspace, sessions: &[SessionAttention], cx: &mut Context<Wo
         grid = grid.child(card(session, cx));
     }
     let _ = ws;
+    body = body.child(
+        div()
+            .v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(theme::text_faint())
+                    .child("Sessions"),
+            )
+            .child(grid),
+    );
     div()
         .id("mission-control")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .child(grid)
+        .child(body)
+}
+
+fn running_section(running: &[RunningEntry], cx: &mut Context<Workspace>) -> impl IntoElement {
+    let now = crate::usage::now_ms();
+    let mut list = div().v_flex().gap_1();
+    if running.is_empty() {
+        list = list.child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .child("No agents running."),
+        );
+    }
+    for (ix, entry) in running.iter().enumerate() {
+        let pane = entry.pane;
+        let elapsed = crate::running::elapsed_label(entry.started_at_ms, now);
+        let kind = if entry.is_session { "Session" } else { "Subagent" };
+        let detail = if entry.subagent_type.is_empty() {
+            entry.label.clone()
+        } else {
+            format!("{} · {}", entry.subagent_type, entry.label)
+        };
+        list = list.child(
+            div()
+                .id(("mc-running", ix))
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .h(px(36.))
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_hover()))
+                .on_click(cx.listener(move |this, _, window, cx| this.jump_to_pane(pane, window, cx)))
+                .child(ui::dot(theme::blue(), 7.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child(kind),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_UI))
+                        .text_color(theme::text())
+                        .child(detail),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .truncate()
+                        .max_w(px(160.))
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_muted())
+                        .child(entry.parent_title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child(if elapsed.is_empty() { "running".into() } else { elapsed }),
+                ),
+        );
+    }
+    div()
+        .v_flex()
+        .gap_2()
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_faint())
+                        .child("Running agents"),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_muted())
+                        .child(running.len().to_string()),
+                ),
+        )
+        .child(list)
 }
 
 fn card(session: &SessionAttention, cx: &mut Context<Workspace>) -> impl IntoElement {

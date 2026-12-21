@@ -1,7 +1,7 @@
 //! Pure mapping from Claude `stream-json` stdout lines to [`AgentEvent`]s,
 //! and builders for the JSON lines we write to stdin.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use agentdeck_core::{
@@ -35,6 +35,10 @@ pub struct Mapper {
     mcp_items: Vec<CompletionItem>,
     /// Model context window, updated from `result.modelUsage.*.contextWindow`.
     context_window: u64,
+    /// Claude background task id → spawning tool_use id (or the task id itself).
+    task_ids: HashMap<String, String>,
+    /// Subagent ids that outlive the parent `tool_result` until `task_notification`.
+    backgrounded: HashSet<String>,
 }
 
 impl Mapper {
@@ -45,6 +49,8 @@ impl Mapper {
             init_items: vec![],
             mcp_items: vec![],
             context_window: DEFAULT_CONTEXT_WINDOW,
+            task_ids: HashMap::new(),
+            backgrounded: HashSet::new(),
         }
     }
 
@@ -78,11 +84,13 @@ impl Mapper {
                         model: v.get("model").and_then(Value::as_str).map(String::from),
                     });
                 }
+                self.map_system_task(v, &mut out);
             }
             Some("stream_event") => {
-                // Subagent output (non-null parent_tool_use_id) is dropped: the parent's
-                // ToolCall/ToolResult already represent it.
-                if !v.get("parent_tool_use_id").is_none_or(Value::is_null) {
+                // Nested subagent stream: keep the parent transcript clean, but mark
+                // the spawning Agent/Task as still running.
+                if let Some(parent) = parent_tool_use_id(v) {
+                    out.push(AgentEvent::SubagentProgress { id: parent });
                     return out;
                 }
                 let ev = &v["event"];
@@ -102,38 +110,71 @@ impl Mapper {
                 }
             }
             Some("assistant") => {
-                if !v.get("parent_tool_use_id").is_none_or(Value::is_null) {
-                    return out;
-                }
-                if let Some(used) = prompt_tokens(&v["message"]["usage"]) {
+                let parent = parent_tool_use_id(v);
+                if parent.is_none()
+                    && let Some(used) = prompt_tokens(&v["message"]["usage"])
+                {
                     out.push(self.context_usage(used));
                 }
                 if let Some(blocks) = v["message"]["content"].as_array() {
-                    let text: String = blocks
-                        .iter()
-                        .filter(|b| b["type"] == "text")
-                        .filter_map(|b| b["text"].as_str())
-                        .collect();
-                    if !text.is_empty() {
-                        out.push(AgentEvent::AssistantMessage { text });
+                    if parent.is_none() {
+                        let text: String = blocks
+                            .iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str())
+                            .collect();
+                        if !text.is_empty() {
+                            out.push(AgentEvent::AssistantMessage { text });
+                        }
+                    } else if let Some(id) = parent.clone() {
+                        out.push(AgentEvent::SubagentProgress { id });
                     }
                     for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
-                        out.push(AgentEvent::ToolCall {
-                            id: b["id"].as_str().unwrap_or_default().to_string(),
-                            name: b["name"].as_str().unwrap_or_default().to_string(),
-                            input: b["input"].clone(),
-                        });
+                        let id = b["id"].as_str().unwrap_or_default().to_string();
+                        let name = b["name"].as_str().unwrap_or_default().to_string();
+                        let input = b["input"].clone();
+                        if parent.is_none() {
+                            out.push(AgentEvent::ToolCall {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                            });
+                        }
+                        if is_subagent_tool(&name) {
+                            let (label, subagent_type) = subagent_meta(&input);
+                            let backgrounded = input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
+                            if backgrounded {
+                                self.backgrounded.insert(id.clone());
+                            }
+                            out.push(AgentEvent::SubagentStarted {
+                                id,
+                                label,
+                                subagent_type,
+                                parent_id: parent.clone(),
+                                backgrounded,
+                            });
+                        }
                     }
                 }
             }
             Some("user") => {
+                if let Some(parent) = parent_tool_use_id(v) {
+                    out.push(AgentEvent::SubagentProgress { id: parent });
+                }
                 if let Some(blocks) = v["message"]["content"].as_array() {
                     for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                        let id = b["tool_use_id"].as_str().unwrap_or_default().to_string();
+                        let is_error = b["is_error"].as_bool().unwrap_or(false);
                         out.push(AgentEvent::ToolResult {
-                            id: b["tool_use_id"].as_str().unwrap_or_default().to_string(),
+                            id: id.clone(),
                             output: flatten_content(&b["content"]),
-                            is_error: b["is_error"].as_bool().unwrap_or(false),
+                            is_error,
                         });
+                        // Background Agent/Task calls return immediately; the subagent
+                        // stays live until `task_notification` / `task_updated`.
+                        if !self.backgrounded.contains(&id) {
+                            out.push(AgentEvent::SubagentFinished { id, failed: is_error });
+                        }
                     }
                 }
             }
@@ -245,6 +286,105 @@ impl Mapper {
             context_window: self.context_window,
         })
     }
+
+    fn map_system_task(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
+        match v.get("subtype").and_then(Value::as_str) {
+            Some("task_started") => self.on_task_started(v, out),
+            Some("task_progress") => {
+                if let Some(id) = self.task_subagent_id(v) {
+                    out.push(AgentEvent::SubagentProgress { id });
+                }
+            }
+            Some("task_updated") => {
+                if v["patch"]["is_backgrounded"].as_bool() == Some(true)
+                    && let Some(id) = self.task_subagent_id(v)
+                {
+                    self.backgrounded.insert(id.clone());
+                    out.push(AgentEvent::SubagentStarted {
+                        id,
+                        label: String::new(),
+                        subagent_type: String::new(),
+                        parent_id: None,
+                        backgrounded: true,
+                    });
+                }
+                if let Some(status) = v["patch"]["status"].as_str()
+                    && task_terminal(status)
+                    && let Some(id) = self.task_subagent_id(v)
+                {
+                    self.backgrounded.remove(&id);
+                    out.push(AgentEvent::SubagentFinished { id, failed: task_failed(status) });
+                }
+            }
+            Some("task_notification") => {
+                if let Some(id) = self.task_subagent_id(v).or_else(|| {
+                    v.get("tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+                }) {
+                    let status = v.get("status").and_then(Value::as_str).unwrap_or("completed");
+                    self.backgrounded.remove(&id);
+                    out.push(AgentEvent::SubagentFinished { id, failed: task_failed(status) });
+                }
+            }
+            Some("background_tasks_changed") => {
+                if let Some(tasks) = v.get("tasks").and_then(Value::as_array) {
+                    for task in tasks {
+                        self.on_task_started(task, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_task_started(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
+        if v.get("ambient").and_then(Value::as_bool) == Some(true)
+            || v.get("skip_transcript").and_then(Value::as_bool) == Some(true)
+        {
+            return;
+        }
+        if !is_local_agent_task(v) {
+            return;
+        }
+        let Some(task_id) = v.get("task_id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let id = v
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(task_id)
+            .to_string();
+        self.task_ids.insert(task_id.to_string(), id.clone());
+        let backgrounded = v
+            .get("is_backgrounded")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| v.get("task_type").and_then(Value::as_str) == Some("local_agent"));
+        if backgrounded {
+            self.backgrounded.insert(id.clone());
+        }
+        let subagent_type = v.get("subagent_type").and_then(Value::as_str).unwrap_or("").to_string();
+        let label = v
+            .get("description")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("prompt").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(short_label)
+            .unwrap_or_else(|| {
+                if subagent_type.is_empty() { "Subagent".into() } else { subagent_type.clone() }
+            });
+        let parent_id = v
+            .get("parent_task_id")
+            .and_then(Value::as_str)
+            .and_then(|pid| self.task_ids.get(pid).cloned());
+        out.push(AgentEvent::SubagentStarted { id, label, subagent_type, parent_id, backgrounded });
+    }
+
+    fn task_subagent_id(&self, v: &Value) -> Option<String> {
+        let task_id = v.get("task_id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        self.task_ids.get(task_id).cloned().or_else(|| {
+            v.get("tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+        })
+    }
 }
 
 /// Tokens of the prompt sent to the model: `input + cache_creation + cache_read`.
@@ -274,6 +414,52 @@ fn flatten_content(c: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Claude Code names the subagent tool `Agent` (current) or `Task` (older / init list).
+fn is_subagent_tool(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Agent") || name.eq_ignore_ascii_case("Task")
+}
+
+fn parent_tool_use_id(v: &Value) -> Option<String> {
+    v.get("parent_tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn is_local_agent_task(v: &Value) -> bool {
+    v.get("task_type").and_then(Value::as_str) == Some("local_agent")
+        || v.get("subagent_type").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
+fn task_terminal(status: &str) -> bool {
+    matches!(status, "completed" | "killed" | "stopped" | "failed" | "error")
+}
+
+fn task_failed(status: &str) -> bool {
+    matches!(status, "killed" | "stopped" | "failed" | "error")
+}
+
+fn short_label(s: &str) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > 80 {
+        format!("{}…", flat.chars().take(80).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+fn subagent_meta(input: &Value) -> (String, String) {
+    let subagent_type = input.get("subagent_type").and_then(Value::as_str).unwrap_or("").to_string();
+    let label = input
+        .get("description")
+        .and_then(Value::as_str)
+        .or_else(|| input.get("prompt").and_then(Value::as_str))
+        .or_else(|| input.get("name").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(short_label)
+        .unwrap_or_else(|| {
+            if subagent_type.is_empty() { "Subagent".into() } else { subagent_type.clone() }
+        });
+    (label, subagent_type)
 }
 
 fn summarize_input(tool: &str, input: &Value) -> String {
@@ -481,7 +667,161 @@ mod tests {
     fn subagent_deltas_ignored() {
         let mut m = Mapper::new(Default::default());
         let l = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}},"parent_tool_use_id":"toolu_1"}"#;
-        assert!(m.map_line(l).is_empty());
+        let evs = m.map_line(l);
+        assert!(evs.iter().all(|e| !matches!(e, AgentEvent::TextDelta { .. })));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentProgress { id } if id == "toolu_1")));
+    }
+
+    fn fold_running(evs: &[AgentEvent]) -> Vec<String> {
+        let mut running = Vec::new();
+        for e in evs {
+            match e {
+                AgentEvent::SubagentStarted { id, .. } => {
+                    if !running.iter().any(|r| r == id) {
+                        running.push(id.clone());
+                    }
+                }
+                AgentEvent::SubagentFinished { id, .. } => running.retain(|r| r != id),
+                _ => {}
+            }
+        }
+        running
+    }
+
+    #[test]
+    fn one_agent_subagent_starts_and_finishes_on_tool_result() {
+        let fixture = r#"
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{"description":"Review auth","subagent_type":"Explore","prompt":"look at auth"}}]}}
+{"type":"assistant","parent_tool_use_id":"toolu_a","message":{"content":[{"type":"tool_use","id":"toolu_g","name":"Grep","input":{"pattern":"login"}}]}}
+{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"done","is_error":false}]}}
+{"type":"result","subtype":"success","is_error":false}
+"#;
+        let (evs, _) = run(fixture);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::ToolCall { name, .. } if name == "Agent")));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AgentEvent::SubagentStarted { id, label, subagent_type, parent_id, .. }
+                if id == "toolu_a" && label == "Review auth" && subagent_type == "Explore" && parent_id.is_none()
+        )));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentProgress { id } if id == "toolu_a")));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentFinished { id, failed } if id == "toolu_a" && !failed)));
+        assert!(fold_running(&evs).is_empty());
+        let started = evs.iter().position(|e| matches!(e, AgentEvent::SubagentStarted { .. })).unwrap();
+        let finished = evs.iter().position(|e| matches!(e, AgentEvent::SubagentFinished { id, .. } if id == "toolu_a")).unwrap();
+        assert!(started < finished);
+        let mid: Vec<_> = evs[..=started].to_vec();
+        assert_eq!(fold_running(&mid), vec!["toolu_a".to_string()]);
+    }
+
+    #[test]
+    fn concurrent_agent_and_task_subagents_track_independently() {
+        let fixture = r#"
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"description":"Scan api","subagent_type":"Explore"}},{"type":"tool_use","id":"toolu_2","name":"Task","input":{"description":"Write tests","subagent_type":"general-purpose"}}]}}
+{"type":"user","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_g","content":"hit","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":"toolu_2","message":{"content":[{"type":"text","text":"working"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"boom","is_error":true}]}}
+{"type":"result","subtype":"success","is_error":false}
+"#;
+        let (evs, _) = run(fixture);
+        let starts: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SubagentStarted { id, label, .. } => Some((id.as_str(), label.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, vec![("toolu_1", "Scan api"), ("toolu_2", "Write tests")]);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentProgress { id } if id == "toolu_1")));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentProgress { id } if id == "toolu_2")));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentFinished { id, failed } if id == "toolu_1" && !failed)));
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentFinished { id, failed } if id == "toolu_2" && *failed)));
+        let after_spawn: Vec<AgentEvent> = evs
+            .iter()
+            .take_while(|e| !matches!(e, AgentEvent::SubagentProgress { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(fold_running(&after_spawn), vec!["toolu_1".to_string(), "toolu_2".to_string()]);
+        assert!(fold_running(&evs).is_empty());
+    }
+
+    #[test]
+    fn nested_agent_tool_use_starts_child_subagent() {
+        let fixture = r#"
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_p","name":"Agent","input":{"description":"Parent agent"}}]}}
+{"type":"assistant","parent_tool_use_id":"toolu_p","message":{"content":[{"type":"tool_use","id":"toolu_c","name":"Task","input":{"description":"Child task","subagent_type":"Explore"}}]}}
+"#;
+        let (evs, _) = run(fixture);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AgentEvent::SubagentStarted { id, parent_id, .. } if id == "toolu_c" && parent_id.as_deref() == Some("toolu_p")
+        )));
+        assert_eq!(fold_running(&evs), vec!["toolu_p".to_string(), "toolu_c".to_string()]);
+    }
+
+    #[test]
+    fn background_agent_stays_running_after_tool_result_and_turn_end() {
+        let fixture = r#"
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_bg","name":"Agent","input":{"description":"Scan api","subagent_type":"Explore","run_in_background":true}}]}}
+{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_bg","description":"Scan api","subagent_type":"Explore","is_backgrounded":true,"task_type":"local_agent"}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"Async agent launched","is_error":false}]}}
+{"type":"result","subtype":"success","is_error":false}
+{"type":"system","subtype":"task_progress","task_id":"a1","last_tool_name":"Grep"}
+{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_bg","status":"completed","summary":"done"}
+"#;
+        let (evs, _) = run(fixture);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AgentEvent::SubagentStarted { id, backgrounded, .. } if id == "toolu_bg" && *backgrounded
+        )));
+        let after_result: Vec<_> = evs
+            .iter()
+            .take_while(|e| !matches!(e, AgentEvent::TurnCompleted { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(fold_running(&after_result), vec!["toolu_bg".to_string()]);
+        let after_turn: Vec<_> = evs
+            .iter()
+            .take_while(|e| !matches!(e, AgentEvent::SubagentProgress { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(fold_running(&after_turn), vec!["toolu_bg".to_string()]);
+        assert!(evs.iter().any(|e| matches!(e, AgentEvent::SubagentProgress { id } if id == "toolu_bg")));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AgentEvent::SubagentFinished { id, failed } if id == "toolu_bg" && !failed
+        )));
+        assert!(fold_running(&evs).is_empty());
+    }
+
+    #[test]
+    fn concurrent_background_agents_finish_independently() {
+        let fixture = r#"
+{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_1","description":"Scan api","subagent_type":"Explore","is_backgrounded":true,"task_type":"local_agent"}
+{"type":"system","subtype":"task_started","task_id":"a2","tool_use_id":"toolu_2","description":"Write tests","subagent_type":"general-purpose","is_backgrounded":true,"task_type":"local_agent"}
+{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"toolu_1","status":"completed"}
+{"type":"system","subtype":"task_updated","task_id":"a2","patch":{"status":"killed"}}
+"#;
+        let (evs, _) = run(fixture);
+        let starts: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SubagentStarted { id, label, .. } => Some((id.as_str(), label.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, vec![("toolu_1", "Scan api"), ("toolu_2", "Write tests")]);
+        let after_first: Vec<_> = evs
+            .iter()
+            .take_while(|e| !matches!(e, AgentEvent::SubagentFinished { id, .. } if id == "toolu_1"))
+            .cloned()
+            .collect();
+        assert_eq!(fold_running(&after_first), vec!["toolu_1".to_string(), "toolu_2".to_string()]);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AgentEvent::SubagentFinished { id, failed } if id == "toolu_2" && *failed
+        )));
+        assert!(fold_running(&evs).is_empty());
     }
 
     #[test]

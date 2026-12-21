@@ -144,6 +144,19 @@ pub enum AgentEvent {
     ModelChanged { model: String, effort: Option<String> },
     /// How full the model's context window is after the latest request.
     ContextUsage(ContextUsage),
+    /// Claude Code spawned a subagent (`Agent` / `Task` tool_use, or `task_started`).
+    SubagentStarted {
+        id: String,
+        label: String,
+        subagent_type: String,
+        parent_id: Option<String>,
+        /// Background agents stay running after the parent `tool_result` / turn end.
+        backgrounded: bool,
+    },
+    /// Nested stream activity for a running subagent (`parent_tool_use_id`).
+    SubagentProgress { id: String },
+    /// Matching `tool_result` or `task_notification` for a subagent.
+    SubagentFinished { id: String, failed: bool },
 }
 
 /// Fallback context window when the agent does not report one.

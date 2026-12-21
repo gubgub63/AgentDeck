@@ -144,7 +144,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(
             action_row("search")
                 .child(div().flex_1().min_w_0().child(Input::new(&ws.search).appearance(false).bordered(false).small())),
-        );
+        )
+        .child(mission_control_row(ws, cx));
 
     let section = div()
         .group("projects-header")
@@ -427,6 +428,32 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .on_drag(DragSidebar, |_, _, _, cx| cx.new(|_| crate::workspace::DragGhost))
                 .child(div().mx_auto().w(px(2.)).h_full().hover(|d| d.bg(theme::white(0.14)))),
         )
+}
+
+/// First-class Mission Control entry under Search: always visible, with live counts.
+fn mission_control_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let nav = ws.mission_nav(cx);
+    let active = ws.mission_control;
+    div()
+        .id("sidebar-mission-control")
+        .h_flex()
+        .items_center()
+        .gap_2p5()
+        .h(px(30.))
+        .px_2()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .cursor_pointer()
+        .when(active, |d| d.bg(theme::bg_selected()).text_color(theme::text()))
+        .when(!active, |d| d.text_color(theme::text_muted()))
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_control(cx)))
+        .child(icon("layout-dashboard").size_4().flex_none())
+        .child(div().flex_1().min_w_0().child("Mission Control"))
+        .when(nav.badge().is_some(), |d| {
+            d.when(nav.running > 0, |d| d.child(ui::badge(nav.running.to_string(), theme::blue())))
+                .when(nav.attention > 0, |d| d.child(ui::badge(nav.attention.to_string(), theme::amber())))
+        })
+        .child(ui::kbd("⌘⇧J"))
 }
 
 /// Compact queue of sessions that need the user. Hidden when nothing needs attention.

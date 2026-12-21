@@ -965,6 +965,7 @@ impl ChatPane {
 
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.send_command(Command::Interrupt);
+        self.transcript.cancel_running_subagents();
         cx.notify();
     }
 

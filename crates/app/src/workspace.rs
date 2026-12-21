@@ -133,6 +133,7 @@ impl Workspace {
         subs.push(cx.observe(&usage, |_, _, cx| cx.notify()));
         for i in 0..4 {
             let pane = cx.new(|cx| ChatPane::new(i, usage.clone(), window, cx));
+            subs.push(cx.observe(&pane, |_, _, cx| cx.notify()));
             subs.push(cx.subscribe_in(&pane, window, move |this, pane, ev: &PaneEvent, window, cx| match ev {
                 PaneEvent::Focus => this.set_focus(i, window, cx),
                 PaneEvent::Start(kind) => {
@@ -645,6 +646,27 @@ impl Workspace {
             });
         }
         out
+    }
+
+    /// Working sessions plus running Claude subagents, for Mission Control and the live strip.
+    pub fn running_entries(&self, cx: &App) -> Vec<crate::running::RunningEntry> {
+        let sessions = self.session_snapshots(cx);
+        let mut subagents = Vec::new();
+        for (i, pane) in self.panes.iter().enumerate() {
+            let p = pane.read(cx);
+            if p.kind.is_none() {
+                continue;
+            }
+            let project_name = p.project.as_ref().map(|pr| pr.name.clone()).unwrap_or_default();
+            subagents.push((i, project_name, p.title(), p.transcript.subagents.clone()));
+        }
+        crate::running::collect_running(&sessions, &subagents)
+    }
+
+    pub fn mission_nav(&self, cx: &App) -> crate::running::MissionNav {
+        let sessions = self.session_snapshots(cx);
+        let running = self.running_entries(cx);
+        crate::running::nav_state(&sessions, &running)
     }
 
     fn project_cues(&self, cx: &App) -> HashMap<String, AvatarCue> {

@@ -17,6 +17,7 @@ mod messages;
 mod mission;
 mod notify;
 mod palette;
+mod running;
 mod session;
 mod settings;
 #[cfg(not(target_os = "macos"))]
