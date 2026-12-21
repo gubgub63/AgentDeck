@@ -105,7 +105,7 @@ fn is_agent_tool(name: &str) -> bool {
     n.contains("agent") || n == "task" || n.contains("subagent")
 }
 
-fn tool_phase(name: &str) -> Phase {
+pub(crate) fn tool_phase(name: &str) -> Phase {
     if is_agent_tool(name) {
         return Phase::Running;
     }
