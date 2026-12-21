@@ -72,6 +72,21 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 )
                 .when(n > 0, |d| d.child(ui::badge(n.to_string(), theme::amber())))
         })
+        .child({
+            let (label, color) = match ws.verify_status {
+                crate::verify::VerifyStatus::Idle => ("Verify", theme::text_muted()),
+                crate::verify::VerifyStatus::Running => ("Verify…", theme::amber()),
+                crate::verify::VerifyStatus::Passed => ("Verify", theme::green()),
+                crate::verify::VerifyStatus::Failed => ("Verify", theme::red()),
+                crate::verify::VerifyStatus::Disabled => ("Verify off", theme::text_faint()),
+                crate::verify::VerifyStatus::Unavailable => ("Verify", theme::text_faint()),
+            };
+            div()
+                .id("verify-badge")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_drawer(cx)))
+                .child(ui::badge(label, color))
+        })
 }
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {

@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -35,6 +36,12 @@ pub struct Settings {
     pub chat_alpha: Option<f32>,
     #[serde(default, deserialize_with = "lenient_bubble")]
     pub user_bubble: UserBubbleColor,
+    /// Skip the local verify gate entirely.
+    #[serde(default)]
+    pub verify_disabled: bool,
+    /// Per-project override of the auto-detected verification command.
+    #[serde(default)]
+    pub verify_commands: HashMap<String, String>,
 }
 
 /// Unknown or malformed values fall back to the default instead of failing the whole file.
@@ -43,7 +50,11 @@ fn lenient_bubble<'de, D: Deserializer<'de>>(d: D) -> Result<UserBubbleColor, D:
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
-static SAVED: RwLock<Settings> = RwLock::new(Settings { chat_alpha: None, user_bubble: UserBubbleColor::RustRed });
+static SAVED: OnceLock<RwLock<Settings>> = OnceLock::new();
+
+fn saved() -> &'static RwLock<Settings> {
+    SAVED.get_or_init(|| RwLock::new(Settings::default()))
+}
 
 pub fn lot_a_alpha(dark: bool) -> f32 {
     if dark { LOT_A_DARK } else { LOT_A_LIGHT }
@@ -67,7 +78,24 @@ pub fn default_path() -> Option<PathBuf> {
 
 fn sanitize(mut settings: Settings) -> Settings {
     settings.chat_alpha = settings.chat_alpha.filter(|a| a.is_finite()).map(clamp_alpha);
+    settings.verify_commands.retain(|_, cmd| !cmd.trim().is_empty());
+    for cmd in settings.verify_commands.values_mut() {
+        *cmd = cmd.trim().to_string();
+    }
     settings
+}
+
+pub fn verify_disabled() -> bool {
+    saved().read().map(|s| s.verify_disabled).unwrap_or(false)
+}
+
+pub fn verify_override(project: &Path) -> Option<String> {
+    let key = project_key(project);
+    saved().read().ok().and_then(|s| s.verify_commands.get(&key).cloned()).filter(|c| !c.is_empty())
+}
+
+pub fn project_key(project: &Path) -> String {
+    project.to_string_lossy().into_owned()
 }
 
 pub fn load_from(path: &Path) -> Settings {
@@ -91,17 +119,17 @@ pub fn load_startup() {
 }
 
 pub fn chat_alpha_override() -> Option<f32> {
-    SAVED.read().ok().and_then(|s| s.chat_alpha)
+    saved().read().ok().and_then(|s| s.chat_alpha)
 }
 
 pub fn user_bubble() -> UserBubbleColor {
-    SAVED.read().map(|s| s.user_bubble).unwrap_or_default()
+    saved().read().map(|s| s.user_bubble).unwrap_or_default()
 }
 
 /// Runtime settings. Build updates as `Settings { field: x, ..current() }` so one
 /// preference never resets the others.
 pub fn current() -> Settings {
-    SAVED.read().map(|s| s.clone()).unwrap_or_default()
+    saved().read().map(|s| s.clone()).unwrap_or_default()
 }
 
 pub fn persist(settings: Settings) {
@@ -117,7 +145,7 @@ fn persist_to(path: Option<&Path>, settings: Settings) {
 }
 
 fn set_runtime(settings: Settings) {
-    if let Ok(mut slot) = SAVED.write() {
+    if let Ok(mut slot) = saved().write() {
         *slot = settings;
     }
 }
@@ -233,7 +261,7 @@ mod tests {
     fn user_bubble_roundtrips_all_presets() {
         let path = temp_settings();
         for c in USER_BUBBLE_ORDER {
-            save_to(&path, &Settings { chat_alpha: Some(0.3), user_bubble: c }).unwrap();
+            save_to(&path, &Settings { chat_alpha: Some(0.3), user_bubble: c, ..Settings::default() }).unwrap();
             let loaded = load_from(&path);
             assert_eq!(loaded.user_bubble, c);
             assert_eq!(loaded.chat_alpha, Some(0.3));
@@ -263,7 +291,7 @@ mod tests {
     fn alpha_change_keeps_bubble() {
         let _guard = test_lock();
         let path = temp_settings();
-        set_runtime(Settings { chat_alpha: Some(0.3), user_bubble: UserBubbleColor::Blue });
+        set_runtime(Settings { chat_alpha: Some(0.3), user_bubble: UserBubbleColor::Blue, ..Settings::default() });
         persist_to(Some(&path), Settings { chat_alpha: Some(0.7), ..current() });
         assert_eq!(user_bubble(), UserBubbleColor::Blue);
         let loaded = load_from(&path);
@@ -279,13 +307,31 @@ mod tests {
     fn bubble_change_keeps_alpha() {
         let _guard = test_lock();
         let path = temp_settings();
-        set_runtime(Settings { chat_alpha: Some(0.42), user_bubble: UserBubbleColor::RustRed });
+        set_runtime(Settings { chat_alpha: Some(0.42), user_bubble: UserBubbleColor::RustRed, ..Settings::default() });
         persist_to(Some(&path), Settings { user_bubble: UserBubbleColor::Violet, ..current() });
         assert_eq!(chat_alpha_override(), Some(0.42));
         let loaded = load_from(&path);
         assert_eq!(loaded.chat_alpha, Some(0.42));
         assert_eq!(loaded.user_bubble, UserBubbleColor::Violet);
         set_runtime(Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn verify_override_roundtrips_and_blank_is_dropped() {
+        let path = temp_settings();
+        let mut commands = HashMap::new();
+        commands.insert("/tmp/proj".into(), "  cargo test --lib  ".into());
+        commands.insert("/tmp/empty".into(), "   ".into());
+        save_to(
+            &path,
+            &Settings { verify_disabled: true, verify_commands: commands, ..Settings::default() },
+        )
+        .unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.verify_disabled);
+        assert_eq!(loaded.verify_commands.get("/tmp/proj").map(String::as_str), Some("cargo test --lib"));
+        assert!(!loaded.verify_commands.contains_key("/tmp/empty"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

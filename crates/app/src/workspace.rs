@@ -20,8 +20,11 @@ use gpui_kit::*;
 use crate::auth::{AuthAction, AuthOutcome};
 use crate::avatar::{AvatarAnimState, AvatarPose, GAZE_MAX_PX};
 use crate::chat_pane::{ChatPane, PaneEvent};
-use crate::changes::{self, ChangesState};
+use crate::changes::{self, ChangesState, CommentTarget};
+use crate::diff_notes::{self, DiffNote};
+use crate::verify::{self, VerifyStatus};
 use crate::data;
+use crate::git;
 use crate::palette::{self, PaletteItem};
 use crate::settings::{self, Settings, UserBubbleColor};
 use crate::tiles::Layout;
@@ -90,6 +93,14 @@ pub struct Workspace {
     pub usage: Entity<UsageModel>,
     pub usage_open: bool,
     pub changes: ChangesState,
+    pub comment_input: Entity<InputState>,
+    pub verify_cmd_input: Entity<InputState>,
+    pub verify_status: VerifyStatus,
+    pub verify_command: String,
+    pub verify_output: String,
+    pub verify_drawer: bool,
+    verify_generation: u64,
+    verify_armed: bool,
     sidebar_before_changes: Option<bool>,
     pub palette_open: bool,
     pub palette_query: Entity<InputState>,
@@ -140,6 +151,8 @@ impl Workspace {
                 PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
                 PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
                 PaneEvent::GitDirty => this.reload_changes(cx),
+                PaneEvent::UserTurn => this.arm_verify(cx),
+                PaneEvent::TurnCompleted => this.on_turn_completed(cx),
                 PaneEvent::Login(kind) => this.run_auth(*kind, AuthAction::Login, Some(pane.downgrade()), window, cx),
                 PaneEvent::Logout(kind) => this.run_auth(*kind, AuthAction::Logout, Some(pane.downgrade()), window, cx),
                 PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),
@@ -162,6 +175,18 @@ impl Workspace {
             }
         }));
         let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions, actions, projects"));
+        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this line"));
+        subs.push(cx.subscribe_in(&comment_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.queue_diff_comment(window, cx);
+            }
+        }));
+        let verify_cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detect"));
+        subs.push(cx.subscribe_in(&verify_cmd_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_verify_override(cx);
+            }
+        }));
         subs.push(cx.subscribe_in(&palette_query, window, |this, _, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Change => {
@@ -206,6 +231,14 @@ impl Workspace {
             usage,
             usage_open: false,
             changes: ChangesState::default(),
+            comment_input,
+            verify_cmd_input,
+            verify_status: if settings::verify_disabled() { VerifyStatus::Disabled } else { VerifyStatus::Idle },
+            verify_command: String::new(),
+            verify_output: String::new(),
+            verify_drawer: false,
+            verify_generation: 0,
+            verify_armed: false,
             sidebar_before_changes: None,
             palette_open: false,
             palette_query,
@@ -844,6 +877,150 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn revert_change(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(cwd) = self.focused_cwd() else { return };
+        if let Err(err) = git::revert_file(&cwd, &path) {
+            self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Revert failed: {err}"), cx));
+        }
+        if self.changes.selected.as_deref() == Some(path.as_str()) {
+            self.changes.diff.clear();
+            self.changes.comment_target = None;
+        }
+        self.reload_changes(cx);
+    }
+
+    pub fn begin_diff_comment(&mut self, path: String, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.changes.comment_target = Some(CommentTarget { path, line });
+        self.comment_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_diff_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.changes.comment_target = None;
+        self.comment_input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn queue_diff_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.changes.comment_target.clone() else { return };
+        let comment = self.comment_input.read(cx).value().trim().to_string();
+        if comment.is_empty() {
+            return;
+        }
+        self.changes.notes.push(DiffNote { path: target.path, line: target.line, comment });
+        self.changes.comment_target = None;
+        self.comment_input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn send_diff_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = diff_notes::format_queue(&self.changes.notes);
+        if text.is_empty() {
+            return;
+        }
+        self.changes.notes.clear();
+        self.panes[self.focused].update(cx, |p, cx| p.prefill_composer(text, window, cx));
+        cx.notify();
+    }
+
+    pub fn arm_verify(&mut self, _cx: &mut Context<Self>) {
+        self.verify_armed = true;
+    }
+
+    pub fn on_turn_completed(&mut self, cx: &mut Context<Self>) {
+        self.reload_changes(cx);
+        self.maybe_auto_verify(cx);
+    }
+
+    pub fn toggle_verify_drawer(&mut self, cx: &mut Context<Self>) {
+        if settings::verify_disabled() {
+            self.verify_status = VerifyStatus::Disabled;
+            self.verify_drawer = !self.verify_drawer;
+            cx.notify();
+            return;
+        }
+        self.verify_drawer = !self.verify_drawer;
+        if self.verify_drawer && !matches!(self.verify_status, VerifyStatus::Running) {
+            self.start_verify(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn start_verify(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if settings::verify_disabled() {
+            self.verify_status = VerifyStatus::Disabled;
+            cx.notify();
+            return;
+        }
+        if matches!(self.verify_status, VerifyStatus::Running) {
+            return;
+        }
+        let Some(cwd) = self.focused_cwd() else {
+            self.verify_status = VerifyStatus::Unavailable;
+            cx.notify();
+            return;
+        };
+        let override_cmd = settings::verify_override(&cwd);
+        let Some(command) = verify::resolve_command(&cwd, override_cmd.as_deref()) else {
+            self.verify_status = VerifyStatus::Unavailable;
+            self.verify_output = "No verification command for this project.".into();
+            cx.notify();
+            return;
+        };
+        if auto {
+            self.verify_armed = false;
+        }
+        self.verify_generation = self.verify_generation.wrapping_add(1);
+        let generation = self.verify_generation;
+        self.verify_status = VerifyStatus::Running;
+        self.verify_command = command.clone();
+        self.verify_output.clear();
+        cx.notify();
+        let load = cx.background_spawn({
+            let cwd = cwd.clone();
+            async move { crate::session::runtime().block_on(verify::run(cwd, command)) }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = load.await;
+            this.update(cx, |ws, cx| {
+                if ws.verify_generation != generation {
+                    return;
+                }
+                ws.verify_command = outcome.command.clone();
+                ws.verify_output = outcome.output.clone();
+                ws.verify_status = if outcome.success() { VerifyStatus::Passed } else { VerifyStatus::Failed };
+                if auto && !outcome.success() {
+                    ws.verify_drawer = true;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn maybe_auto_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(cwd) = self.focused_cwd() else { return };
+        let dirty = git::dirty(&cwd);
+        let running = matches!(self.verify_status, VerifyStatus::Running);
+        if verify::should_auto_run(settings::verify_disabled(), running, dirty, self.verify_armed) {
+            self.start_verify(true, cx);
+        } else {
+            self.verify_armed = false;
+        }
+    }
+
+    pub fn send_verify_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.verify_status, VerifyStatus::Failed) {
+            return;
+        }
+        let text = verify::failure_prefill(&self.verify_command, &self.verify_output);
+        self.panes[self.focused].update(cx, |p, cx| p.prefill_composer(text, window, cx));
+    }
+
     fn focused_cwd(&self) -> Option<std::path::PathBuf> {
         // panes need cx to read; filled by reload_changes via selected project.
         self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.path.clone())
@@ -964,7 +1141,40 @@ impl Workspace {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
         sync_alpha_slider(&self.alpha_slider, window, cx);
+        self.sync_verify_cmd_input(window, cx);
         self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn sync_verify_cmd_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self
+            .focused_cwd()
+            .and_then(|p| settings::verify_override(&p))
+            .unwrap_or_default();
+        self.verify_cmd_input.update(cx, |s, cx| s.set_value(value, window, cx));
+    }
+
+    pub fn toggle_verify_disabled(&mut self, cx: &mut Context<Self>) {
+        let disabled = !settings::verify_disabled();
+        settings::persist(Settings { verify_disabled: disabled, ..settings::current() });
+        self.verify_status = if disabled { VerifyStatus::Disabled } else { VerifyStatus::Idle };
+        if disabled {
+            self.verify_drawer = false;
+        }
+        cx.notify();
+    }
+
+    pub fn save_verify_override(&mut self, cx: &mut Context<Self>) {
+        let Some(cwd) = self.focused_cwd() else { return };
+        let cmd = self.verify_cmd_input.read(cx).value().trim().to_string();
+        let mut settings = settings::current();
+        let key = settings::project_key(&cwd);
+        if cmd.is_empty() {
+            settings.verify_commands.remove(&key);
+        } else {
+            settings.verify_commands.insert(key, cmd);
+        }
+        settings::persist(settings);
         cx.notify();
     }
 
@@ -1086,7 +1296,8 @@ fn render_settings(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                 .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
                                 .child("Rétablir la valeur par défaut"),
                         )
-                        .child(render_user_bubble_card(cx)),
+                        .child(render_user_bubble_card(cx))
+                        .child(render_verify_card(ws, cx)),
                 ),
         )
 }
@@ -1191,6 +1402,158 @@ fn render_user_bubble_card(cx: &mut Context<Workspace>) -> impl IntoElement {
         )
 }
 
+fn render_verify_card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let disabled = settings::verify_disabled();
+    let detected = ws
+        .focused_cwd()
+        .and_then(|p| verify::detect_stack(&p).map(|d| d.command))
+        .unwrap_or_else(|| "none".into());
+    div()
+        .mt_2()
+        .p_4()
+        .rounded(px(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(theme::border())
+        .v_flex()
+        .gap_3()
+        .child(div().text_size(px(theme::TEXT_UI)).text_color(theme::text()).child("Verify gate"))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .child(format!("Auto-detected command: {detected}. Runs locally after a dirty turn.")),
+        )
+        .child(
+            div()
+                .id("verify-disable-toggle")
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_disabled(cx)))
+                .child(ui::badge(if disabled { "Disabled" } else { "Enabled" }, if disabled { theme::text_faint() } else { theme::green() }))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child(if disabled { "Verification is off" } else { "Verification is on" }),
+                ),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text())
+                        .child("Override command for this project"),
+                )
+                .child(gpui_kit::component::input::Input::new(&ws.verify_cmd_input).appearance(true))
+                .child(
+                    div()
+                        .id("save-verify-override")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(theme::text()))
+                        .on_click(cx.listener(|this, _, _, cx| this.save_verify_override(cx)))
+                        .child("Save override"),
+                ),
+        )
+}
+
+pub fn render_verify_drawer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let (label, color) = match ws.verify_status {
+        VerifyStatus::Idle => ("Verify", theme::text_muted()),
+        VerifyStatus::Running => ("Verify…", theme::amber()),
+        VerifyStatus::Passed => ("Verify", theme::green()),
+        VerifyStatus::Failed => ("Verify", theme::red()),
+        VerifyStatus::Disabled => ("Verify off", theme::text_faint()),
+        VerifyStatus::Unavailable => ("Verify", theme::text_faint()),
+    };
+    let output = if ws.verify_output.is_empty() {
+        if ws.verify_command.is_empty() {
+            "No output yet.".to_string()
+        } else {
+            format!("$ {}\n(running)", ws.verify_command)
+        }
+    } else {
+        format!("$ {}\n{}", ws.verify_command, verify::trim_output(&ws.verify_output))
+    };
+    div()
+        .id("verify-drawer")
+        .absolute()
+        .top(px(theme::TOPBAR_H + 8.0))
+        .right(px(16.))
+        .w(px(420.))
+        .max_h(px(360.))
+        .v_flex()
+        .rounded(px(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::bg_raised())
+        .shadow_lg()
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .h(px(36.))
+                .border_b_1()
+                .border_color(theme::border())
+                .child(ui::badge(label, color))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("verify-rerun")
+                        .text_size(px(theme::TEXT_SMALL))
+                        .cursor_pointer()
+                        .text_color(theme::text_muted())
+                        .on_click(cx.listener(|this, _, _, cx| this.start_verify(false, cx)))
+                        .child("Run"),
+                )
+                .child(
+                    ui::icon_button("verify-close", "x", "Close")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.verify_drawer = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .id("verify-output")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .font_family(theme::MONO)
+                .text_size(px(11.5))
+                .text_color(theme::text_muted())
+                .child(output),
+        )
+        .when(matches!(ws.verify_status, VerifyStatus::Failed), |d| {
+            d.child(
+                div()
+                    .id("verify-send-failure")
+                    .h(px(34.))
+                    .px_3()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .h_flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .on_click(cx.listener(|this, _, window, cx| this.send_verify_failure(window, cx)))
+                    .child("Send failure to composer"),
+            )
+        })
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::apply(cx);
@@ -1270,6 +1633,7 @@ impl Render for Workspace {
             })
             .when(self.changes.visible && !self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
+            .when(self.verify_drawer, |d| d.child(render_verify_drawer(self, cx)))
             .when(self.usage_open && self.sidebar_visible, |d| d.child(usage::card(self, cx)))
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))
     }

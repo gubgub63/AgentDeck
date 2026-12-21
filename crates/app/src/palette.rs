@@ -27,6 +27,7 @@ pub fn items(ws: &Workspace, query: &str) -> Vec<PaletteItem> {
         ("new-codex", "New Codex chat", "⌘⇧N"),
         ("switch-model", "Switch model", "⌘/"),
         ("toggle-changes", "Toggle Changes panel", "⌘⇧D"),
+        ("run-verify", "Run verification", ""),
         ("toggle-sidebar", "Toggle Sidebar", "⌘B"),
         ("layout-1", "Switch layout 1", ""),
         ("layout-2", "Switch layout 2", ""),
@@ -153,6 +154,10 @@ pub fn run_action(ws: &mut Workspace, id: &str, window: &mut Window, cx: &mut Co
         }
         "switch-model" => ws.panes[ws.focused].update(cx, |p, cx| p.toggle_model_popover(cx)),
         "toggle-changes" => ws.toggle_changes(cx),
+        "run-verify" => {
+            ws.verify_drawer = true;
+            ws.start_verify(false, cx);
+        }
         "toggle-sidebar" => ws.toggle_sidebar(cx),
         "layout-1" => ws.set_layout(Layout::One, cx),
         "layout-2" => ws.set_layout(Layout::Two, cx),

@@ -524,19 +524,35 @@ impl ChatPane {
             return div().into_any_element();
         };
         match item {
-            Item::User(text) => div()
-                .w_full()
-                .h_flex()
-                .justify_end()
-                .child(
-                    user_bubble(div(), settings::user_bubble(), theme::is_dark())
-                        .max_w(relative(0.80))
-                        .min_w_0()
-                        .text_size(px(theme::TEXT_CHAT))
-                        .line_height(relative(theme::LINE_CHAT))
-                        .child(SharedString::from(text.clone())),
-                )
-                .into_any_element(),
+            Item::User(text) => {
+                let can_rewind = self.has_checkpoint(ix);
+                div()
+                    .w_full()
+                    .v_flex()
+                    .items_end()
+                    .gap_1()
+                    .child(
+                        user_bubble(div(), settings::user_bubble(), theme::is_dark())
+                            .max_w(relative(0.80))
+                            .min_w_0()
+                            .text_size(px(theme::TEXT_CHAT))
+                            .line_height(relative(theme::LINE_CHAT))
+                            .child(SharedString::from(text.clone())),
+                    )
+                    .when(can_rewind, |d| {
+                        d.child(
+                            div()
+                                .id(("rewind-turn", ix))
+                                .text_size(px(theme::TEXT_TINY))
+                                .text_color(theme::text_faint())
+                                .cursor_pointer()
+                                .hover(|d| d.text_color(theme::text_muted()))
+                                .on_click(cx.listener(move |this, _, _, cx| this.rewind_turn(ix, cx)))
+                                .child("Rewind to before turn"),
+                        )
+                    })
+                    .into_any_element()
+            }
             Item::Assistant(_) => div().into_any_element(),
             Item::Tool { .. } => self.render_tool(ix, item, cx).into_any_element(),
             Item::SystemNotice(text) => div()
