@@ -727,7 +727,7 @@ impl ChatPane {
                     cx.notify();
                 }
             }
-            ComposerLine::Agent(text) => {
+            ComposerLine::Agent(mut text) => {
                 let Some(kind) = self.kind else { return };
                 if text.trim().is_empty() {
                     if !self.pending_images.is_empty() {
@@ -735,12 +735,16 @@ impl ChatPane {
                     }
                     return;
                 }
-                if !self.pending_images.is_empty() {
-                    self.send_with_images(text, window, cx);
-                    return;
-                }
-                // AgentDeck commands and TUI-only ones never reach the CLI.
+                // AgentDeck commands and TUI-only ones never reach the CLI, attached images or not.
                 match slash::parse_slash_command(&text, kind) {
+                    SlashRoute::Native(NativeCommand::Plan(Some(prompt))) => {
+                        // Like any message: wait for the current turn, keep the draft.
+                        if self.is_busy() {
+                            return;
+                        }
+                        self.run_native(NativeCommand::Plan(None), kind, window, cx);
+                        text = prompt;
+                    }
                     SlashRoute::Native(cmd) => {
                         self.clear_input(window, cx);
                         self.run_native(cmd, kind, window, cx);
@@ -752,6 +756,10 @@ impl ChatPane {
                         return;
                     }
                     SlashRoute::ForwardToCli | SlashRoute::NotSlash => {}
+                }
+                if !self.pending_images.is_empty() {
+                    self.send_with_images(text, window, cx);
+                    return;
                 }
                 if self.is_busy() {
                     return;
@@ -1076,7 +1084,7 @@ impl ChatPane {
                 }
                 None => self.push_notice(format!("Mode « {arg} » inconnu. Choix : ask, auto-edit, plan, allow-all"), cx),
             },
-            NativeCommand::Plan => {
+            NativeCommand::Plan(_) => {
                 self.set_permission(PermissionLevel::Plan, cx);
                 self.push_notice("Permission : Plan".into(), cx);
             }

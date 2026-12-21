@@ -25,7 +25,8 @@ pub enum NativeCommand {
     Model(Option<String>),
     /// `/permissions [ask|auto-edit|plan|allow-all]`.
     Permissions(Option<String>),
-    Plan,
+    /// `/plan [message]`: Plan mode, then send the message if there is one.
+    Plan(Option<String>),
     /// `/allow-all`: edits and commands without asking.
     AllowAll,
     /// `/auto-edit`: file edits without asking.
@@ -57,7 +58,7 @@ const NATIVES: [(&str, Option<&str>, &str); 15] = [
     ("new", None, "Nouvelle conversation vierge"),
     ("model", Some("[nom]"), "Changer de modèle"),
     ("permissions", Some("[ask|auto-edit|plan|allow-all]"), "Changer le mode de permission"),
-    ("plan", None, "Passer en mode Plan"),
+    ("plan", Some("[message]"), "Passer en mode Plan, puis envoyer le message"),
     ("allow-all", None, "Tout autoriser sans confirmation (éditions et commandes)"),
     ("auto-edit", None, "Autoriser automatiquement les éditions de fichiers"),
     ("settings", None, "Ouvrir les Réglages"),
@@ -348,7 +349,7 @@ pub fn parse_slash_command(text: &str, kind: AgentKind) -> SlashRoute {
         "clear" | "new" => Some(NativeCommand::NewChat),
         "model" => Some(NativeCommand::Model(arg)),
         "permissions" => Some(NativeCommand::Permissions(arg.map(|a| a.to_lowercase()))),
-        "plan" => Some(NativeCommand::Plan),
+        "plan" => Some(NativeCommand::Plan(arg)),
         "allow-all" => Some(NativeCommand::AllowAll),
         "auto-edit" => Some(NativeCommand::AutoEdit),
         "settings" | "theme" => Some(NativeCommand::Settings),
@@ -460,7 +461,8 @@ mod tests {
             ("/model opus", Model(Some("opus".into()))),
             ("/model", Model(None)),
             ("/permissions plan", Permissions(Some("plan".into()))),
-            ("/plan", Plan),
+            ("/plan", Plan(None)),
+            ("/plan  Revoir l'agent\nsans coder ", Plan(Some("Revoir l'agent\nsans coder".into()))),
             ("/settings", Settings),
             ("/theme", Settings),
             ("/diff", Diff),
