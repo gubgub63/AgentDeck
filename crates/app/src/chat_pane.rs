@@ -17,7 +17,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use speech::{LiveRecognition, LiveUpdate};
+use crate::dictation::{LiveRecognition, LiveUpdate};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::bash::{self, BashControl, BashEvent, ComposerLine};
@@ -62,6 +62,10 @@ pub enum PaneEvent {
     OpenSettings,
     /// `/diff`.
     ToggleChanges,
+    /// A user turn was just sent; workspace arms the post-turn verify gate.
+    UserTurn,
+    /// The agent finished a turn.
+    TurnCompleted,
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -135,6 +139,8 @@ pub struct ChatPane {
     dictation_live: Option<LiveRecognition>,
     dictation_gen: u64,
     dictation_pump: Option<Task<()>>,
+    /// Working-tree snapshots taken immediately before each live user turn.
+    pub(crate) checkpoints: HashMap<usize, crate::checkpoint::Checkpoint>,
 }
 
 impl ChatPane {
@@ -217,6 +223,7 @@ impl ChatPane {
             dictation_live: None,
             dictation_gen: 0,
             dictation_pump: None,
+            checkpoints: HashMap::new(),
         }
     }
 
@@ -371,7 +378,12 @@ impl ChatPane {
     }
 
     fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, bash: Vec<BashRun>, cx: &mut Context<Self>) {
+        let before = self.transcript.items.len();
         self.transcript.prepend_history_with_bash(entries, bash);
+        let added = self.transcript.items.len().saturating_sub(before);
+        if added > 0 && !self.checkpoints.is_empty() {
+            self.checkpoints = self.checkpoints.drain().map(|(ix, ckpt)| (ix + added, ckpt)).collect();
+        }
         self.history_ready = true;
         self.persist_bash();
         self.sync_transcript_view(cx);
@@ -436,8 +448,12 @@ impl ChatPane {
                     self.effort = e.clone();
                 }
             }
-            AgentEvent::ToolResult { .. } | AgentEvent::TurnCompleted { .. } => {
+            AgentEvent::ToolResult { .. } => {
                 cx.emit(PaneEvent::GitDirty);
+            }
+            AgentEvent::TurnCompleted { .. } => {
+                cx.emit(PaneEvent::GitDirty);
+                cx.emit(PaneEvent::TurnCompleted);
             }
             _ => {}
         }
@@ -540,14 +556,7 @@ impl ChatPane {
                 }
                 self.clear_input(window, cx);
                 self.send_command(Command::SendMessage(text.clone()));
-                self.transcript.push_user(text);
-                self.last_activity_ms = Some(crate::usage::now_ms());
-                self.sync_timer(cx);
-                self.sync_transcript_view(cx);
-                self.transcript_view.update(cx, |t, _| t.follow_tail());
-                if let Some(p) = &self.project {
-                    cx.emit(PaneEvent::Activity(p.path.display().to_string()));
-                }
+                self.record_user_turn(text, cx);
                 cx.notify();
             }
         }
@@ -562,14 +571,7 @@ impl ChatPane {
         let images = std::mem::take(&mut self.pending_images);
         let label = images_label(&text, &images);
         self.send_command(Command::SendMessageWithImages { text, images });
-        self.transcript.push_user(label);
-        self.last_activity_ms = Some(crate::usage::now_ms());
-        self.sync_timer(cx);
-        self.sync_transcript_view(cx);
-        self.transcript_view.update(cx, |t, _| t.follow_tail());
-        if let Some(p) = &self.project {
-            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
-        }
+        self.record_user_turn(label, cx);
         cx.notify();
     }
 
@@ -625,6 +627,59 @@ impl ChatPane {
             s.set_value("", window, cx);
             s.set_placeholder(FOLLOW_UP, window, cx);
         });
+    }
+
+    fn record_user_turn(&mut self, text: String, cx: &mut Context<Self>) {
+        let ckpt = self.project.as_ref().and_then(|p| crate::checkpoint::capture(&p.path));
+        self.transcript.push_user(text);
+        if let Some(ckpt) = ckpt {
+            let ix = self.transcript.items.len().saturating_sub(1);
+            self.checkpoints.insert(ix, ckpt);
+            const KEEP: usize = 12;
+            if self.checkpoints.len() > KEEP {
+                if let Some(oldest) = self.checkpoints.keys().copied().min() {
+                    self.checkpoints.remove(&oldest);
+                }
+            }
+        }
+        self.last_activity_ms = Some(crate::usage::now_ms());
+        self.sync_timer(cx);
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
+        if let Some(p) = &self.project {
+            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+        }
+        cx.emit(PaneEvent::UserTurn);
+    }
+
+    pub fn has_checkpoint(&self, ix: usize) -> bool {
+        self.checkpoints.contains_key(&ix)
+    }
+
+    /// Restore the working tree to the snapshot taken before this user turn.
+    pub fn rewind_turn(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else { return };
+        let Some(ckpt) = self.checkpoints.get(&ix).cloned() else { return };
+        match crate::checkpoint::restore(&project.path, &ckpt) {
+            Ok(()) => {
+                self.push_notice("Rewound working tree to before this turn.".into(), cx);
+                cx.emit(PaneEvent::GitDirty);
+            }
+            Err(err) => self.push_notice(format!("Rewind failed: {err}"), cx),
+        }
+    }
+
+    /// Put `text` in the visible composer. The user still has to press Send.
+    pub fn prefill_composer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.input.read(cx).value().to_string();
+        let next = crate::verify::append_prefill(&current, &text);
+        let end = next.len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        self.focus_input(window, cx);
+        cx.notify();
     }
 
     /// Centered notice in this pane's transcript.
@@ -753,13 +808,7 @@ impl ChatPane {
             }
             ComposerLine::Agent(text) => {
                 self.send_command(Command::SendMessage(text.clone()));
-                self.transcript.push_user(text);
-                self.last_activity_ms = Some(crate::usage::now_ms());
-                self.sync_timer(cx);
-                self.sync_transcript_view(cx);
-                if let Some(p) = &self.project {
-                    cx.emit(PaneEvent::Activity(p.path.display().to_string()));
-                }
+                self.record_user_turn(text, cx);
                 cx.notify();
             }
         }

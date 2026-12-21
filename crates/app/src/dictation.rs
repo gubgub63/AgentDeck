@@ -1,5 +1,20 @@
-use speech::{AuthorizationStatus, LiveRecognition, LiveUpdate, SpeechError, SpeechRecognizer};
+#[cfg(target_os = "macos")]
+use speech::{AuthorizationStatus, SpeechError, SpeechRecognizer};
 use tokio::sync::mpsc::UnboundedSender;
+
+#[cfg(target_os = "macos")]
+pub use speech::{LiveRecognition, LiveUpdate};
+
+/// Linux / non-macOS stand-in so the crate still typechecks; dictation stays macOS-only.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug)]
+pub struct LiveUpdate {
+    pub transcript: String,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug)]
+pub struct LiveRecognition;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dictation {
@@ -34,6 +49,7 @@ pub fn composed(prefix: &str, spoken: &str) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn blocked_from_auth(status: AuthorizationStatus) -> Option<String> {
     match status {
         AuthorizationStatus::Denied | AuthorizationStatus::Restricted => Some(SPEECH_DENIED.into()),
@@ -41,6 +57,7 @@ pub fn blocked_from_auth(status: AuthorizationStatus) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn blocked_from_error(error: &SpeechError) -> String {
     match error {
         SpeechError::NotAuthorized(_) => SPEECH_DENIED.into(),
@@ -70,31 +87,46 @@ pub fn spoken_update(transcript: &str) -> Result<&str, String> {
 }
 
 pub fn authorize() -> Result<(), String> {
-    let mut status = SpeechRecognizer::authorization_status();
-    if let Some(message) = blocked_from_auth(status) {
-        return Err(message);
+    #[cfg(not(target_os = "macos"))]
+    {
+        return Err(RECOGNIZER_UNAVAILABLE.into());
     }
-    if !status.is_authorized() {
-        status = SpeechRecognizer::request_authorization().map_err(|e| blocked_from_error(&e))?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut status = SpeechRecognizer::authorization_status();
+        if let Some(message) = blocked_from_auth(status) {
+            return Err(message);
+        }
+        if !status.is_authorized() {
+            status = SpeechRecognizer::request_authorization().map_err(|e| blocked_from_error(&e))?;
+        }
+        if let Some(message) = blocked_from_auth(status) {
+            return Err(message);
+        }
+        if !status.is_authorized() {
+            return Err(SPEECH_DENIED.into());
+        }
+        Ok(())
     }
-    if let Some(message) = blocked_from_auth(status) {
-        return Err(message);
-    }
-    if !status.is_authorized() {
-        return Err(SPEECH_DENIED.into());
-    }
-    Ok(())
 }
 
 pub fn start_live(tx: UnboundedSender<LiveUpdate>) -> Result<LiveRecognition, String> {
-    let recognizer = SpeechRecognizer::new();
-    if !recognizer.is_available() {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = tx;
         return Err(RECOGNIZER_UNAVAILABLE.into());
     }
-    LiveRecognition::start_accumulated(&recognizer, move |update| {
-        let _ = tx.send(update);
-    })
-    .map_err(|e| blocked_from_error(&e))
+    #[cfg(target_os = "macos")]
+    {
+        let recognizer = SpeechRecognizer::new();
+        if !recognizer.is_available() {
+            return Err(RECOGNIZER_UNAVAILABLE.into());
+        }
+        LiveRecognition::start_accumulated(&recognizer, move |update| {
+            let _ = tx.send(update);
+        })
+        .map_err(|e| blocked_from_error(&e))
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +163,7 @@ mod tests {
         assert_eq!(after_final, second);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn speech_denial_maps_to_blocked_message() {
         let denied = blocked_from_auth(AuthorizationStatus::Denied).expect("denied");
