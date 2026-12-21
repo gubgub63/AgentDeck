@@ -42,10 +42,18 @@ App state lives under `~/Library/Application Support/AgentDeck/` (`state.json`, 
 - Attention queue (`⌘J`) — jump to the next session that needs you
 - Calm avatar cues for working / needs approval / error / unread
 
+<p align="center">
+  <img src="docs/screenshots/mission-control.png" alt="AgentDeck Mission Control" width="900" />
+</p>
+
 ### Master
 
 - **Master** voice & text panel (`⌘⇧M`)
 - Stacked voice-call bar + composer pill, macOS dictation, and shared live activity status
+
+<p align="center">
+  <img src="docs/screenshots/master.png" alt="AgentDeck Master" width="900" />
+</p>
 
 ### Git Worktrees, Arena & Diff Audit
 
