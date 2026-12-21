@@ -273,7 +273,7 @@ impl Workspace {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("Demande au Master… « Ajoute un export PDF », « fais le point »")
+                .placeholder("Envoyer un message à Master")
         });
         subs.push(cx.subscribe_in(&master_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => this.master_send_input(window, cx),
@@ -2065,6 +2065,16 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn set_default_claude_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        settings::persist(Settings { default_claude_model: id.into(), ..settings::current() });
+        cx.notify();
+    }
+
+    pub fn set_default_codex_model(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        settings::persist(Settings { default_codex_model: id.into(), ..settings::current() });
+        cx.notify();
+    }
+
     pub fn set_user_bubble(&mut self, c: UserBubbleColor, cx: &mut Context<Self>) {
         settings::persist(Settings { user_bubble: c, ..settings::current() });
         for pane in &self.panes {
@@ -2168,11 +2178,105 @@ fn render_settings(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                 .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
                                 .child("Rétablir la valeur par défaut"),
                         )
+                        .child(render_default_models_card(cx))
                         .child(render_master_card(cx))
                         .child(render_notifications_row(cx))
                         .child(render_user_bubble_card(cx))
                         .child(render_verify_card(ws, cx)),
                 ),
+        )
+}
+
+fn render_default_models_card(cx: &mut Context<Workspace>) -> impl IntoElement {
+    let s = settings::current();
+    let claude = settings::claude_model(&s.default_claude_model);
+    let codex = settings::codex_model(&s.default_codex_model);
+    let claude_ids: Vec<&'static str> = settings::CLAUDE_MODELS.iter().map(|m| m.id).collect();
+    let claude_picker = ui::segmented_text(
+        settings::CLAUDE_MODELS
+            .iter()
+            .map(|m| ui::TextSegment { id: m.id, label: m.label, active: m.id == claude.id })
+            .collect(),
+        {
+            let this = cx.entity().downgrade();
+            let ids = claude_ids.clone();
+            move |ix, _, cx| {
+                let id = ids[ix];
+                this.update(cx, |ws, cx| ws.set_default_claude_model(id, cx)).ok();
+            }
+        },
+    );
+    let codex_ids: Vec<&'static str> = settings::CODEX_MODELS.iter().map(|m| m.id).collect();
+    let codex_picker = ui::segmented_text(
+        settings::CODEX_MODELS
+            .iter()
+            .map(|m| ui::TextSegment { id: m.id, label: m.label, active: m.id == codex.id })
+            .collect(),
+        {
+            let this = cx.entity().downgrade();
+            move |ix, _, cx| {
+                let id = codex_ids[ix];
+                this.update(cx, |ws, cx| ws.set_default_codex_model(id, cx)).ok();
+            }
+        },
+    );
+    div()
+        .mt_2()
+        .p_4()
+        .rounded(px(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(theme::border())
+        .v_flex()
+        .gap_4()
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Modèles par défaut"))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child("Utilisés pour chaque nouvelle session Claude ou Codex, et affichés ici sans ambiguïté."),
+                ),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(theme::TEXT_UI)).child("Default Claude Model"))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(theme::text_muted())
+                                .child(claude.label),
+                        ),
+                )
+                .child(claude_picker),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(theme::TEXT_UI)).child("Default Codex Model"))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(theme::text_muted())
+                                .child(codex.label),
+                        ),
+                )
+                .child(codex_picker),
         )
 }
 

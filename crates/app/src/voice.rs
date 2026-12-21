@@ -220,6 +220,33 @@ impl Drop for Utterance {
     }
 }
 
+/// Voice-call bar: hidden when idle, shown for an active or muted call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallBarPhase {
+    Idle,
+    Active,
+    Muted,
+}
+
+/// `0:00`, `0:17`, `12:05` — minutes unpadded, seconds always two digits.
+pub fn format_call_timer(elapsed_secs: u64) -> String {
+    format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60)
+}
+
+pub fn call_bar_phase(voice_mode: bool, muted: bool) -> CallBarPhase {
+    if !voice_mode {
+        CallBarPhase::Idle
+    } else if muted {
+        CallBarPhase::Muted
+    } else {
+        CallBarPhase::Active
+    }
+}
+
+pub fn call_bar_visible(phase: CallBarPhase) -> bool {
+    !matches!(phase, CallBarPhase::Idle)
+}
+
 /// Opens System Settings at Spoken Content, where Premium voices are downloaded.
 pub fn open_voice_downloads() {
     let _ = Command::new("/usr/bin/open")
@@ -301,5 +328,24 @@ garbage line without locale
     fn speakable_strips_markdown_and_code() {
         let text = "## Fini\n- **3 fichiers** modifiés\n```rust\nfn main() {}\n```\nTests `verts`.";
         assert_eq!(speakable(text), "Fini 3 fichiers modifiés Tests verts.");
+    }
+
+    #[test]
+    fn call_timer_formats_minutes_and_seconds() {
+        assert_eq!(format_call_timer(0), "0:00");
+        assert_eq!(format_call_timer(17), "0:17");
+        assert_eq!(format_call_timer(12 * 60 + 5), "12:05");
+        assert_eq!(format_call_timer(60), "1:00");
+    }
+
+    #[test]
+    fn call_bar_phase_idle_active_and_muted() {
+        assert_eq!(call_bar_phase(false, false), CallBarPhase::Idle);
+        assert_eq!(call_bar_phase(false, true), CallBarPhase::Idle);
+        assert_eq!(call_bar_phase(true, false), CallBarPhase::Active);
+        assert_eq!(call_bar_phase(true, true), CallBarPhase::Muted);
+        assert!(!call_bar_visible(CallBarPhase::Idle));
+        assert!(call_bar_visible(CallBarPhase::Active));
+        assert!(call_bar_visible(CallBarPhase::Muted));
     }
 }

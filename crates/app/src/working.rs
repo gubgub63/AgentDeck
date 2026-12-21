@@ -28,39 +28,43 @@ impl WorkingIndicator {
     }
 }
 
+/// Tilted 19px avatar beside a muted live status line. Shared by chat panes and Master.
+pub fn activity_row(kind: avatar::AvatarKind, label: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .h_flex()
+        .gap_2()
+        .items_center()
+        .px_6()
+        .pb_2()
+        .w_full()
+        .max_w(px(theme::CONTENT_MAX_W))
+        .child(
+            div()
+                .flex_none()
+                .size(px(avatar::ACTIVITY_AVATAR_SIZE))
+                .child(avatar::render_at(
+                    kind,
+                    avatar::working_activity_pose(),
+                    AvatarCue::Working,
+                    avatar::ACTIVITY_AVATAR_SIZE,
+                )),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::TEXT_UI))
+                .text_color(theme::text_muted())
+                .child(label.into()),
+        )
+}
+
 impl Render for WorkingIndicator {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let Some(label) = self.label.clone() else {
             return div().into_any_element();
         };
         let kind = avatar::avatar_for_key(&self.avatar_key);
-        div()
-            .h_flex()
-            .gap_2()
-            .items_center()
-            .px_6()
-            .pb_2()
-            .w_full()
-            .max_w(px(theme::CONTENT_MAX_W))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(avatar::ACTIVITY_AVATAR_SIZE))
-                    .child(avatar::render_at(
-                        kind,
-                        avatar::working_activity_pose(),
-                        AvatarCue::Working,
-                        avatar::ACTIVITY_AVATAR_SIZE,
-                    )),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(theme::TEXT_UI))
-                    .text_color(theme::text_muted())
-                    .child(label),
-            )
-            .into_any_element()
+        activity_row(kind, label).into_any_element()
     }
 }

@@ -30,6 +30,20 @@ pub fn live_activity_label(
     Some("Thinking…".into())
 }
 
+/// Master live row: idle / listening -> `None`; thinking, writing or a tool -> a label.
+pub fn master_live_activity_label(thinking: bool, writing: bool, tool: Option<&str>) -> Option<String> {
+    if let Some(name) = tool.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tool_activity_label(name, ""));
+    }
+    if writing {
+        return Some("Writing…".into());
+    }
+    if thinking {
+        return Some("Thinking…".into());
+    }
+    None
+}
+
 /// Same derivation, from a transcript.
 pub fn live_activity_label_for(transcript: &Transcript) -> Option<String> {
     live_activity_label(
@@ -236,5 +250,24 @@ mod tests {
             .as_deref(),
             Some("Running agent…")
         );
+    }
+
+    #[test]
+    fn master_idle_has_no_activity_label() {
+        assert_eq!(master_live_activity_label(false, false, None), None);
+        assert_eq!(master_live_activity_label(false, false, Some("")), None);
+        assert_eq!(master_live_activity_label(false, false, Some("   ")), None);
+    }
+
+    #[test]
+    fn master_thinking_writing_and_tools_have_labels() {
+        assert_eq!(master_live_activity_label(true, false, None).as_deref(), Some("Thinking…"));
+        assert_eq!(master_live_activity_label(false, true, None).as_deref(), Some("Writing…"));
+        assert_eq!(master_live_activity_label(true, true, None).as_deref(), Some("Writing…"));
+        let reading = master_live_activity_label(true, false, Some("Read")).unwrap();
+        assert!(!reading.is_empty());
+        assert_eq!(reading, "Reading…");
+        let working = master_live_activity_label(false, false, Some("Bash")).unwrap();
+        assert!(!working.is_empty());
     }
 }

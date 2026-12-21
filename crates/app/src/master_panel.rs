@@ -99,6 +99,13 @@ pub struct MasterState {
     dictation_prefix: String,
     pub(crate) scroll: ScrollHandle,
     call_gen: u64,
+    /// Instant the current voice call started; drives the call-bar timer.
+    pub call_started: Option<Instant>,
+    /// Mic muted during an active voice call (call stays up).
+    pub call_muted: bool,
+    /// Show the Master transcript while a call is active.
+    pub call_transcript: bool,
+    call_tick_gen: u64,
 }
 
 impl MasterState {
@@ -273,7 +280,7 @@ impl Workspace {
             last.as_ref().map(|(u, m)| (u.as_str(), m.as_str())),
             &request,
         );
-        let model = master::model(&s.master_model);
+        let model = settings::resolve_master_model(&s.master_model, &s.default_claude_model);
         self.master.status = MasterStatus::Thinking;
         self.master.call_gen = self.master.call_gen.wrapping_add(1);
         let call_gen = self.master.call_gen;
@@ -562,12 +569,72 @@ impl Workspace {
         self.master.voice_mode = !self.master.voice_mode;
         if self.master.voice_mode {
             self.master.dictating = false;
+            self.master.call_muted = false;
+            self.master.call_transcript = true;
+            self.master.call_started = Some(Instant::now());
             self.master_start_listening(window, cx);
+            self.master_tick_call(window, cx);
         } else {
+            self.master.call_muted = false;
+            self.master.call_started = None;
+            self.master.call_tick_gen = self.master.call_tick_gen.wrapping_add(1);
             self.master_stop_listening(cx);
             self.master_stop_speaking(cx);
         }
         cx.notify();
+    }
+
+    /// Hang up the Master voice call.
+    pub fn hangup_master_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.master.voice_mode {
+            self.toggle_master_voice_mode(window, cx);
+        }
+    }
+
+    /// Mute or unmute the mic without ending the call.
+    pub fn toggle_master_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.master.voice_mode {
+            return;
+        }
+        self.master.call_muted = !self.master.call_muted;
+        if self.master.call_muted {
+            self.master_stop_listening(cx);
+        } else {
+            self.master_resume_listening(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Show or hide the Master transcript during a call.
+    pub fn toggle_master_call_transcript(&mut self, cx: &mut Context<Self>) {
+        if !self.master.voice_mode {
+            return;
+        }
+        self.master.call_transcript = !self.master.call_transcript;
+        cx.notify();
+    }
+
+    fn master_tick_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.master.call_tick_gen = self.master.call_tick_gen.wrapping_add(1);
+        let tick_gen = self.master.call_tick_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep = this
+                    .update_in(cx, |ws, _, cx| {
+                        if ws.master.call_tick_gen != tick_gen || !ws.master.voice_mode {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Mic button: dictate into the composer.
@@ -586,12 +653,19 @@ impl Workspace {
     }
 
     fn master_resume_listening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.master.voice_mode && self.master.utterance.is_none() && self.master.status != MasterStatus::Thinking {
+        if self.master.voice_mode
+            && !self.master.call_muted
+            && self.master.utterance.is_none()
+            && self.master.status != MasterStatus::Thinking
+        {
             self.master_start_listening(window, cx);
         }
     }
 
     fn master_start_listening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.master.voice_mode && self.master.call_muted {
+            return;
+        }
         self.master.live = None;
         self.master.blocked = None;
         self.master.live_text.clear();
@@ -760,7 +834,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let today = master::today();
     let spent = settings::master_tokens_today(&today);
     let s = settings::current();
-    let model = master::model(&s.master_model);
+    let model = settings::resolve_master_model(&s.master_model, &s.default_claude_model);
 
     let header = div()
         .h_flex()
@@ -852,18 +926,6 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 ),
             );
         }
-        if m.status == MasterStatus::Thinking {
-            col = col.child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(theme::text_muted())
-                    .child(gpui_kit::component::spinner::Spinner::new())
-                    .child(format!("{} prépare la consigne…", model.label)),
-            );
-        }
         div()
             .id("master-feed")
             .size_full()
@@ -874,6 +936,37 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             .child(col)
             .into_any_element()
     };
+
+    let hide_transcript = m.voice_mode && !m.call_transcript;
+    let feed: AnyElement = if hide_transcript {
+        div()
+            .size_full()
+            .v_flex()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(avatar::render_at(
+                AVATAR_KIND,
+                avatar::AvatarPose::default(),
+                m.cue(),
+                56.,
+            ))
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(theme::text_muted())
+                    .child(if m.call_muted { "Appel en cours · micro coupé" } else { "Appel en cours" }),
+            )
+            .into_any_element()
+    } else {
+        feed
+    };
+
+    let activity = crate::activity::master_live_activity_label(
+        m.status == MasterStatus::Thinking,
+        m.status == MasterStatus::Speaking,
+        None,
+    );
 
     div()
         .id("master-page")
@@ -891,6 +984,16 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         }))
         .child(header)
         .child(div().flex_1().min_h_0().flex().child(feed))
+        .when_some(activity, |d, label| {
+            d.child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .h_flex()
+                    .justify_center()
+                    .child(crate::working::activity_row(AVATAR_KIND, label)),
+            )
+        })
         .child(composer(ws, cx))
         .when(m.popover_open, |d| {
             d.child(
@@ -1312,15 +1415,150 @@ fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &
         })
 }
 
+fn call_icon_button(id: &'static str, glyph: &'static str, tip_text: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .tooltip(ui::tip(tip_text))
+        .cursor_pointer()
+        .size(px(28.))
+        .flex_none()
+        .rounded_full()
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .hover(|d| d.bg(theme::bg_hover()))
+        .child(icon(glyph).size_3p5().text_color(theme::text_muted()))
+}
+
+fn dotted_meter(active: bool, muted: bool, tick: u64) -> impl IntoElement {
+    let mut row = div().h_flex().items_center().gap(px(3.)).flex_1().min_w_0().overflow_hidden();
+    for i in 0..18 {
+        let lit = if muted {
+            false
+        } else if active {
+            (tick + i as u64) % 3 != 0
+        } else {
+            i % 4 == 0
+        };
+        row = row.child(
+            div()
+                .size(px(3.))
+                .rounded_full()
+                .bg(if lit { theme::amber().opacity(0.85) } else { theme::white(0.18) }),
+        );
+    }
+    row
+}
+
+fn voice_call_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let m = &ws.master;
+    let phase = voice::call_bar_phase(m.voice_mode, m.call_muted);
+    let elapsed = m.call_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let timer = voice::format_call_timer(elapsed);
+    let meter_active = matches!(phase, voice::CallBarPhase::Active)
+        && matches!(m.status, MasterStatus::Listening | MasterStatus::Speaking);
+    let tick = elapsed;
+
+    div()
+        .id("master-call-bar")
+        .w_full()
+        .h(px(40.))
+        .px(px(10.))
+        .rounded(px(20.))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border())
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .size(px(22.))
+                .rounded_full()
+                .overflow_hidden()
+                .child(avatar::render_at(
+                    AVATAR_KIND,
+                    avatar::AvatarPose::default(),
+                    m.cue(),
+                    22.,
+                )),
+        )
+        .child(dotted_meter(meter_active, m.call_muted, tick))
+        .child(
+            div()
+                .flex_none()
+                .h(px(22.))
+                .px_2()
+                .rounded_full()
+                .bg(theme::amber().opacity(0.18))
+                .h_flex()
+                .items_center()
+                .font_family(theme::MONO)
+                .text_size(px(theme::TEXT_TINY))
+                .text_color(theme::amber())
+                .child(timer),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    call_icon_button("master-call-settings", "settings", "Réglages du Master")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.master.popover_open = !this.master.popover_open;
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    call_icon_button(
+                        "master-call-transcript",
+                        "file-text",
+                        if m.call_transcript { "Masquer la transcription" } else { "Afficher la transcription" },
+                    )
+                    .when(!m.call_transcript, |d| d.bg(theme::bg_selected()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_master_call_transcript(cx))),
+                )
+                .child(
+                    call_icon_button(
+                        "master-call-mute",
+                        "mic",
+                        if m.call_muted { "Réactiver le micro" } else { "Couper le micro" },
+                    )
+                    .when(m.call_muted, |d| d.bg(theme::red().opacity(0.2)))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_master_mute(window, cx))),
+                )
+                .child(
+                    div()
+                        .id("master-call-hangup")
+                        .tooltip(ui::tip("Raccrocher"))
+                        .cursor_pointer()
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme::red())
+                        .h_flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|d| d.opacity(0.88))
+                        .on_click(cx.listener(|this, _, window, cx| this.hangup_master_call(window, cx)))
+                        .child(icon("x").size_3p5().text_color(theme::on_primary())),
+                ),
+        )
+}
+
 fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let m = &ws.master;
     let has_text = !ws.master_input.read(cx).value().trim().is_empty();
-    let listening = m.is_listening();
-    let dictating = listening && m.dictating;
-    let project = ws.selected.and_then(|i| ws.projects.get(i)).map(|e| e.project.name.clone());
+    let dictating = m.is_listening() && m.dictating;
+    let phase = voice::call_bar_phase(m.voice_mode, m.call_muted);
+    let show_call = voice::call_bar_visible(phase);
 
-    let mic = div()
-        .id("master-mic")
+    let plus = div()
+        .id("master-plus")
         .tooltip(ui::tip(if dictating { "Arrêter la dictée" } else { "Dicter" }))
         .cursor_pointer()
         .size(px(28.))
@@ -1332,97 +1570,85 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .when(dictating, |d| d.bg(theme::red()))
         .when(!dictating, |d| d.hover(|d| d.bg(theme::bg_hover())))
         .on_click(cx.listener(|this, _, window, cx| this.toggle_master_dictation(window, cx)))
-        .child(icon("mic").size_4().text_color(if dictating { theme::on_primary() } else { theme::text_muted() }));
+        .child(icon("plus").size_4().text_color(if dictating { theme::on_primary() } else { theme::text_muted() }));
 
-    let voice_btn = div()
-        .id("master-voice-mode")
-        .tooltip(ui::tip(if m.voice_mode { "Quitter le mode vocal" } else { "Mode vocal : parle, il répond à voix haute" }))
-        .cursor_pointer()
-        .size(px(32.))
-        .flex_none()
-        .rounded_full()
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .when(m.voice_mode, |d| d.bg(theme::red()))
-        .when(!m.voice_mode, |d| d.bg(theme::primary()))
-        .hover(|d| d.opacity(0.88))
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_master_voice_mode(window, cx)))
-        .child(icon(if m.voice_mode { "square" } else { "audio-lines" }).size_4().text_color(theme::on_primary()));
-
-    let send = div()
-        .id("master-send")
-        .size(px(28.))
-        .flex_none()
-        .rounded_full()
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .when(has_text, |d| {
-            d.cursor_pointer()
-                .bg(theme::primary())
-                .hover(|d| d.opacity(0.85))
-                .tooltip(ui::tip("Envoyer"))
-                .on_click(cx.listener(|this, _, window, cx| this.master_send_input(window, cx)))
-                .child(icon("arrow-up").size_3p5().text_color(theme::on_primary()))
-        })
-        .when(!has_text, |d| d.bg(theme::white(0.08)).child(icon("arrow-up").size_3p5().text_color(theme::text_faint())));
-
-    let hint: Option<(Hsla, String)> = if let Some(b) = &m.blocked {
-        Some((theme::red(), b.clone()))
-    } else if m.voice_mode {
-        Some((
-            theme::text_muted(),
-            match m.status {
-                MasterStatus::Listening => "Mode vocal : parle, j'envoie dès que tu marques une pause.".into(),
-                MasterStatus::Speaking => "Je parle… clique sur ■ ou dis « stop » au prochain tour.".into(),
-                MasterStatus::Thinking => "Je réfléchis…".into(),
-                MasterStatus::Ready => "Mode vocal actif.".into(),
-            },
-        ))
+    let action = if has_text {
+        div()
+            .id("master-send")
+            .tooltip(ui::tip("Envoyer"))
+            .cursor_pointer()
+            .size(px(32.))
+            .flex_none()
+            .rounded_full()
+            .bg(theme::primary())
+            .h_flex()
+            .items_center()
+            .justify_center()
+            .hover(|d| d.opacity(0.88))
+            .on_click(cx.listener(|this, _, window, cx| this.master_send_input(window, cx)))
+            .child(icon("arrow-up").size_4().text_color(theme::on_primary()))
+            .into_any_element()
     } else {
-        None
+        div()
+            .id("master-voice-mode")
+            .tooltip(ui::tip(if m.voice_mode {
+                "Appel vocal en cours"
+            } else {
+                "Démarrer un appel vocal"
+            }))
+            .cursor_pointer()
+            .size(px(32.))
+            .flex_none()
+            .rounded_full()
+            .bg(theme::amber())
+            .h_flex()
+            .items_center()
+            .justify_center()
+            .hover(|d| d.opacity(0.88))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !this.master.voice_mode {
+                    this.toggle_master_voice_mode(window, cx);
+                }
+            }))
+            .child(icon("mic").size_4().text_color(theme::on_primary()))
+            .into_any_element()
     };
 
-    let field = div()
+    let pill = div()
         .w_full()
-        .v_flex()
-        .gap_1()
-        .px(px(12.))
-        .pt(px(8.))
-        .pb(px(6.))
-        .rounded(px(theme::RADIUS_COMPOSER))
+        .h(px(48.))
+        .px(px(8.))
+        .rounded_full()
         .bg(theme::composer_fill())
         .border_1()
-        .border_color(if m.voice_mode { theme::red().opacity(0.55) } else { theme::border_strong() })
-        .child(div().w_full().min_h(px(22.)).child(Textarea::new(&ws.master_input).appearance(false).bordered(false)))
-        .when_some(hint, |d, (color, text)| {
-            d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(color).child(text))
-        })
+        .border_color(theme::border())
+        .h_flex()
+        .items_center()
+        .gap_1()
+        .child(plus)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
                 .h_flex()
                 .items_center()
-                .justify_between()
-                .gap_2()
-                .h(px(32.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .h_flex()
-                        .items_center()
-                        .gap_1()
-                        .text_size(px(11.5))
-                        .text_color(theme::text_faint())
-                        .child(icon("folder").size_3().flex_none())
-                        .child(div().min_w_0().truncate().child(project.unwrap_or_else(|| "Aucun projet sélectionné".into()))),
-                )
-                .child(div().flex_none().h_flex().items_center().gap_1p5().child(mic).child(send).child(voice_btn)),
-        );
+                .child(Textarea::new(&ws.master_input).appearance(false).bordered(false)),
+        )
+        .child(action);
+
+    let stack = div()
+        .w_full()
+        .v_flex()
+        .gap(px(6.))
+        .when(show_call, |d| d.child(voice_call_bar(ws, cx)))
+        .child(pill)
+        .when_some(m.blocked.clone(), |d, message| {
+            d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
+        });
 
     div().w_full().flex_none().h_flex().justify_center().px_4().pb_3().pt_1().child(
-        div().w_full().max_w(px(theme::CONTENT_MAX_W)).child(field),
+        div().w_full().max_w(px(theme::CONTENT_MAX_W)).child(stack),
     )
 }
 
@@ -1538,7 +1764,14 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .v_flex()
                 .gap_2()
-                .child(section("Modèle du Master", Some(format!("{}. Utilisé seulement pour les demandes ouvertes.", master::model(&s.master_model).note))))
+                .child(section(
+                    "Modèle du Master",
+                    Some(format!(
+                        "{} · {}. Utilisé seulement pour les demandes ouvertes.",
+                        settings::resolve_master_model(&s.master_model, &s.default_claude_model).label,
+                        settings::resolve_master_model(&s.master_model, &s.default_claude_model).note
+                    )),
+                ))
                 .child(models),
         )
         .child(

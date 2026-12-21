@@ -38,6 +38,87 @@ fn default_master_model() -> String {
     crate::master::DEFAULT_MODEL.into()
 }
 
+fn default_claude_model() -> String {
+    DEFAULT_CLAUDE_MODEL.into()
+}
+
+fn default_codex_model() -> String {
+    DEFAULT_CODEX_MODEL.into()
+}
+
+/// Built-in Claude models AgentDeck offers before a session reports its catalog.
+pub const CLAUDE_MODELS: [SessionModel; 3] = [
+    SessionModel { id: "opus", label: "Opus" },
+    SessionModel { id: "sonnet", label: "Sonnet" },
+    SessionModel { id: "haiku", label: "Haiku" },
+];
+
+/// Built-in Codex models AgentDeck offers before a session reports its catalog.
+pub const CODEX_MODELS: [SessionModel; 1] = [SessionModel { id: "gpt-5.3-codex", label: "gpt-5.3-codex" }];
+
+pub const DEFAULT_CLAUDE_MODEL: &str = "opus";
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-5.3-codex";
+
+/// One selectable default model in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionModel {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+pub fn claude_model(id: &str) -> SessionModel {
+    CLAUDE_MODELS.iter().copied().find(|m| m.id == id).unwrap_or(CLAUDE_MODELS[0])
+}
+
+pub fn codex_model(id: &str) -> SessionModel {
+    CODEX_MODELS.iter().copied().find(|m| m.id == id).unwrap_or(CODEX_MODELS[0])
+}
+
+pub fn known_claude_model(id: &str) -> bool {
+    CLAUDE_MODELS.iter().any(|m| m.id == id)
+}
+
+pub fn known_codex_model(id: &str) -> bool {
+    CODEX_MODELS.iter().any(|m| m.id == id)
+}
+
+/// Saved default for `kind`, always a known catalog id (never `"unknown"`).
+pub fn default_model_for(kind: agentdeck_core::AgentKind) -> String {
+    let s = current();
+    match kind {
+        agentdeck_core::AgentKind::Claude => claude_model(&s.default_claude_model).id.to_string(),
+        agentdeck_core::AgentKind::Codex => codex_model(&s.default_codex_model).id.to_string(),
+    }
+}
+
+/// Model for a session start. Explicit wins; resume keeps the conversation's own
+/// model (`None`); a fresh session uses the saved default for that backend.
+pub fn resolve_session_model(
+    kind: agentdeck_core::AgentKind,
+    explicit: Option<&str>,
+    resume: bool,
+) -> Option<String> {
+    if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    if resume {
+        return None;
+    }
+    Some(default_model_for(kind))
+}
+
+/// Master call model: saved Master picker when valid, else the saved Claude
+/// default when that id is a Master model, else Haiku. Always a known id.
+pub fn resolve_master_model(master_model: &str, default_claude: &str) -> crate::master::MasterModel {
+    if crate::master::MODELS.iter().any(|m| m.id == master_model) {
+        return crate::master::model(master_model);
+    }
+    if crate::master::MODELS.iter().any(|m| m.id == default_claude) {
+        return crate::master::model(default_claude);
+    }
+    crate::master::model(crate::master::DEFAULT_MODEL)
+}
+
 fn default_master_speed() -> f32 {
     1.0
 }
@@ -78,6 +159,12 @@ pub struct Settings {
     /// `(day, tokens)` spent by the Master that day.
     #[serde(default)]
     pub master_usage: (String, u64),
+    /// Default Claude model for new sessions (`opus` / `sonnet` / `haiku`).
+    #[serde(default = "default_claude_model")]
+    pub default_claude_model: String,
+    /// Default Codex model for new sessions.
+    #[serde(default = "default_codex_model")]
+    pub default_codex_model: String,
 }
 
 impl Default for Settings {
@@ -94,6 +181,8 @@ impl Default for Settings {
             master_announce: true,
             master_daily_cap: crate::master::DEFAULT_CAP,
             master_usage: (String::new(), 0),
+            default_claude_model: default_claude_model(),
+            default_codex_model: default_codex_model(),
         }
     }
 }
@@ -138,6 +227,12 @@ fn sanitize(mut settings: Settings) -> Settings {
     }
     if !crate::master::MODELS.iter().any(|m| m.id == settings.master_model) {
         settings.master_model = default_master_model();
+    }
+    if !known_claude_model(&settings.default_claude_model) {
+        settings.default_claude_model = default_claude_model();
+    }
+    if !known_codex_model(&settings.default_codex_model) {
+        settings.default_codex_model = default_codex_model();
     }
     if !settings.master_speed.is_finite() || !(0.5..=2.5).contains(&settings.master_speed) {
         settings.master_speed = 1.0;
@@ -450,6 +545,74 @@ mod tests {
         let loaded = load_from(&path);
         assert!(loaded.notifications);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn default_models_roundtrip_custom_claude_and_codex() {
+        let path = temp_settings();
+        save_to(
+            &path,
+            &Settings {
+                default_claude_model: "sonnet".into(),
+                default_codex_model: "gpt-5.3-codex".into(),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.default_claude_model, "sonnet");
+        assert_eq!(loaded.default_codex_model, "gpt-5.3-codex");
+        assert_eq!(claude_model(&loaded.default_claude_model).label, "Sonnet");
+        assert_ne!(claude_model(&loaded.default_claude_model).label, "unknown");
+        assert_ne!(codex_model(&loaded.default_codex_model).label, "unknown");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_default_model_fields_fall_back_without_error() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"chat_alpha":0.4,"master_model":"haiku"}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.default_claude_model, "opus");
+        assert_eq!(loaded.default_codex_model, "gpt-5.3-codex");
+        assert_eq!(loaded.chat_alpha, Some(0.4));
+        std::fs::write(&path, br#"{"default_claude_model":"gpt","default_codex_model":"unknown"}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.default_claude_model, "opus");
+        assert_eq!(loaded.default_codex_model, "gpt-5.3-codex");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn new_session_and_master_resolve_saved_defaults() {
+        let _guard = test_lock();
+        set_runtime(Settings {
+            default_claude_model: "haiku".into(),
+            default_codex_model: "gpt-5.3-codex".into(),
+            master_model: "sonnet".into(),
+            ..Settings::default()
+        });
+        assert_eq!(
+            resolve_session_model(agentdeck_core::AgentKind::Claude, None, false).as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(
+            resolve_session_model(agentdeck_core::AgentKind::Codex, None, false).as_deref(),
+            Some("gpt-5.3-codex")
+        );
+        assert_eq!(resolve_session_model(agentdeck_core::AgentKind::Claude, None, true), None);
+        assert_eq!(
+            resolve_session_model(agentdeck_core::AgentKind::Claude, Some("opus"), false).as_deref(),
+            Some("opus")
+        );
+        assert_eq!(default_model_for(agentdeck_core::AgentKind::Claude), "haiku");
+        let master = resolve_master_model("sonnet", "haiku");
+        assert_eq!(master.id, "sonnet");
+        assert_eq!(master.label, "Sonnet");
+        let fallback = resolve_master_model("nope", "opus");
+        assert_eq!(fallback.id, "opus");
+        assert_ne!(fallback.label, "unknown");
+        set_runtime(Settings::default());
     }
 
     #[test]
