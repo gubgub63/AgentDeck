@@ -998,7 +998,7 @@ fn render_user_bubble_card(cx: &mut Context<Workspace>) -> impl IntoElement {
                     div()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_muted())
-                        .child("Teinte subtile et bordure fine autour de tes messages d'entrée dans le fil."),
+                        .child("Couleur de fond de tes messages envoyés dans le fil."),
                 ),
         )
         .child(div().h_flex().flex_wrap().gap_3().children(swatches))
@@ -1026,7 +1026,6 @@ fn render_user_bubble_card(cx: &mut Context<Workspace>) -> impl IntoElement {
                             .min_w_0()
                             .text_size(px(theme::TEXT_CHAT))
                             .line_height(relative(theme::LINE_CHAT))
-                            .text_color(theme::text())
                             .child("Peux-tu relire le diff et ajouter un test ?"),
                     ),
                 )

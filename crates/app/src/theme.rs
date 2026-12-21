@@ -289,31 +289,29 @@ pub fn blue() -> Hsla {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BubbleStyle {
-    pub fill: Hsla,
-    pub border: Hsla,
-    pub swatch: Hsla,
+    pub fill: Hsla,   // opaque (α = 1.0)
+    pub text: Hsla,   // texte contrasté sur fill
+    pub swatch: Hsla, // couleur de pastille dans Réglages
 }
 
-/// Accent of a bubble preset, `(dark, light)`. `None` for « Sans bulle ».
-fn bubble_accent(c: UserBubbleColor) -> Option<(u32, u32)> {
+/// Solid preset colours `(dark fill, dark text, light fill, light text)`. `None` for « Sans bulle ».
+fn bubble_colors(c: UserBubbleColor) -> Option<(u32, u32, u32, u32)> {
     match c {
         UserBubbleColor::None => None,
-        UserBubbleColor::Neutral => Some((0x827F78, 0x78756E)),
-        UserBubbleColor::RustRed => Some((0xD9442A, 0xCC361E)),
-        UserBubbleColor::Blue => Some((0x4A8FE7, 0x2D76E0)),
-        UserBubbleColor::Amber => Some((0xD98A2B, 0xC47010)),
-        UserBubbleColor::Green => Some((0x34A867, 0x1C9150)),
-        UserBubbleColor::Violet => Some((0x946CE8, 0x7C4EDC)),
+        UserBubbleColor::Neutral => Some((0x3A3834, 0xECEAE4, 0xE3E1DC, 0x181715)),
+        UserBubbleColor::RustRed => Some((0xB83822, 0xFFFFFF, 0xB5331C, 0xFFFFFF)),
+        UserBubbleColor::Blue => Some((0x2563EB, 0xFFFFFF, 0x1D5BD6, 0xFFFFFF)),
+        UserBubbleColor::Amber => Some((0xAE5E08, 0xFFFFFF, 0xA65A08, 0xFFFFFF)),
+        UserBubbleColor::Green => Some((0x1E7E4A, 0xFFFFFF, 0x197543, 0xFFFFFF)),
+        UserBubbleColor::Violet => Some((0x6D42C9, 0xFFFFFF, 0x6338BF, 0xFFFFFF)),
     }
 }
 
-/// Translucent tint + hairline border so the native blur stays visible underneath.
-/// `None` keeps the bubble-less rendering.
+/// Opaque fill with contrasted text, no border. `None` keeps the bubble-less rendering.
 pub fn user_bubble_style(c: UserBubbleColor, dark: bool) -> Option<BubbleStyle> {
-    let (d, l) = bubble_accent(c)?;
-    let swatch = hex(if dark { d } else { l });
-    let (fill_a, border_a) = if dark { (0.14, 0.36) } else { (0.10, 0.30) };
-    Some(BubbleStyle { fill: swatch.opacity(fill_a), border: swatch.opacity(border_a), swatch })
+    let (df, dt, lf, lt) = bubble_colors(c)?;
+    let (fill, text) = if dark { (hex(df), hex(dt)) } else { (hex(lf), hex(lt)) };
+    Some(BubbleStyle { fill, text, swatch: fill })
 }
 
 pub fn user_bubble_label(c: UserBubbleColor) -> &'static str {
@@ -412,8 +410,7 @@ pub fn apply(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bg_surface, bubble_accent, composer_fill, dark_palette, hex, is_dark, light_palette, user_bubble_label,
-        user_bubble_style,
+        bg_surface, composer_fill, hex, is_dark, user_bubble_label, user_bubble_style,
     };
     use crate::settings::{UserBubbleColor, USER_BUBBLE_ORDER};
     use gpui_kit::Hsla;
@@ -442,23 +439,29 @@ mod tests {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
     }
 
+    const COLORED: [UserBubbleColor; 5] = [
+        UserBubbleColor::RustRed,
+        UserBubbleColor::Blue,
+        UserBubbleColor::Amber,
+        UserBubbleColor::Green,
+        UserBubbleColor::Violet,
+    ];
+
     #[test]
-    fn bubble_alphas_dark_and_light() {
+    fn bubble_fills_are_opaque_dark_and_light() {
         for c in USER_BUBBLE_ORDER.into_iter().filter(|c| *c != UserBubbleColor::None) {
-            let (d, l) = bubble_accent(c).unwrap();
-            for (dark, accent, fill_a, border_a) in [(true, d, 0.14, 0.36), (false, l, 0.10, 0.30)] {
+            for dark in [true, false] {
                 let s = user_bubble_style(c, dark).unwrap();
-                let want = channels(hex(accent));
-                assert!((s.fill.a - fill_a).abs() < 0.001, "{c:?} dark={dark} fill a={}", s.fill.a);
-                assert!((s.border.a - border_a).abs() < 0.001, "{c:?} dark={dark} border a={}", s.border.a);
-                assert_eq!(s.swatch.a, 1.0);
-                assert!(close(channels(s.fill), want), "{c:?} dark={dark} fill hue");
-                assert!(close(channels(s.border), want), "{c:?} dark={dark} border hue");
-                assert!(close(channels(s.swatch), want), "{c:?} dark={dark} swatch");
+                assert_eq!(s.fill.a, 1.0, "{c:?} dark={dark} fill a={}", s.fill.a);
+                assert_eq!(s.swatch, s.fill, "{c:?} dark={dark} swatch");
+                if COLORED.contains(&c) {
+                    assert!(close(channels(s.text), [1.0, 1.0, 1.0]), "{c:?} dark={dark} text not white");
+                    assert_eq!(s.text.a, 1.0);
+                }
             }
         }
-        assert_eq!(channels(user_bubble_style(UserBubbleColor::RustRed, true).unwrap().swatch), channels(hex(0xD9442A)));
-        assert!(close(channels(user_bubble_style(UserBubbleColor::Blue, false).unwrap().swatch), channels(hex(0x2D76E0))));
+        assert!(close(channels(user_bubble_style(UserBubbleColor::RustRed, true).unwrap().fill), channels(hex(0xB83822))));
+        assert!(close(channels(user_bubble_style(UserBubbleColor::Blue, false).unwrap().fill), channels(hex(0x1D5BD6))));
     }
 
     #[test]
@@ -485,11 +488,6 @@ mod tests {
         );
     }
 
-    fn over(top: Hsla, base: [f32; 3]) -> [f32; 3] {
-        let t = channels(top);
-        [0, 1, 2].map(|i| t[i] * top.a + base[i] * (1. - top.a))
-    }
-
     fn luminance(c: [f32; 3]) -> f32 {
         let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
         0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
@@ -501,14 +499,14 @@ mod tests {
     }
 
     #[test]
-    fn rust_red_text_contrast_aaa() {
-        for p in [dark_palette(), light_palette()] {
-            // `bg_chat` laid down opaque, then the translucent RustRed fill on top.
-            let base = channels(p.bg_chat);
-            let fill = user_bubble_style(UserBubbleColor::RustRed, p.dark).unwrap().fill;
-            let bg = over(fill, base);
-            let ratio = contrast(channels(p.text_primary), bg);
-            assert!(ratio >= 7.0, "dark={} contrast {ratio:.2}", p.dark);
+    fn all_bubbles_meet_wcag_aa_contrast() {
+        for c in USER_BUBBLE_ORDER.into_iter().filter(|c| *c != UserBubbleColor::None) {
+            for dark in [true, false] {
+                let s = user_bubble_style(c, dark).unwrap();
+                let ratio = contrast(channels(s.text), channels(s.fill));
+                let min = if c == UserBubbleColor::Neutral { 7.0 } else { 4.5 };
+                assert!(ratio >= min, "{c:?} dark={dark} contrast {ratio:.2} < {min}");
+            }
         }
     }
 }

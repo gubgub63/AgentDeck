@@ -18,16 +18,18 @@ use crate::ui::{self, icon};
 use crate::theme;
 
 /// Bubble around a sent message. The only place the preset style is applied
-/// (transcript and the settings preview). « Sans bulle » leaves `el` untouched.
+/// (transcript and the settings preview). « Sans bulle » leaves `el` untouched
+/// apart from the default text colour.
 pub(crate) fn user_bubble(el: Div, c: UserBubbleColor, dark: bool) -> Div {
-    el.when_some(theme::user_bubble_style(c, dark), |d, s| {
-        d.px(px(14.))
+    match theme::user_bubble_style(c, dark) {
+        Some(s) => el
+            .px(px(14.))
             .py(px(10.))
             .rounded(px(theme::RADIUS_USER_BUBBLE))
             .bg(s.fill)
-            .border_1()
-            .border_color(s.border)
-    })
+            .text_color(s.text),
+        None => el.text_color(theme::text()),
+    }
 }
 
 fn tool_group_summary(items: &[Item]) -> String {
@@ -532,7 +534,6 @@ impl ChatPane {
                         .min_w_0()
                         .text_size(px(theme::TEXT_CHAT))
                         .line_height(relative(theme::LINE_CHAT))
-                        .text_color(theme::text())
                         .child(SharedString::from(text.clone())),
                 )
                 .into_any_element(),
