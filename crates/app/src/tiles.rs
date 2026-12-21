@@ -5,24 +5,117 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::theme;
-use crate::ui::{self, Segment};
+use crate::ui;
 use crate::workspace::Workspace;
 
+/// Maximum chat panes on screen.
+pub const MAX_PANES: usize = 4;
+
+/// Direction of a split: `Row` puts panes side by side, `Column` stacks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Row,
+    Column,
+}
+
+/// Split tree of the visible panes; a leaf is a pane index.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Layout {
-    One,
-    Two,
-    Three,
-    Four,
+    Leaf(usize),
+    Split(Dir, Vec<Layout>),
 }
 
 impl Layout {
-    pub fn count(self) -> usize {
+    pub fn one() -> Self {
+        Layout::Leaf(0)
+    }
+
+    /// Panes `ixs` side by side.
+    pub fn row(ixs: impl IntoIterator<Item = usize>) -> Self {
+        Layout::Split(Dir::Row, ixs.into_iter().map(Layout::Leaf).collect()).normalized()
+    }
+
+    /// 2×2 grid.
+    pub fn four() -> Self {
+        Layout::Split(Dir::Column, vec![Layout::row([0, 1]), Layout::row([2, 3])])
+    }
+
+    /// Visible pane indices, in reading order.
+    pub fn leaves(&self) -> Vec<usize> {
         match self {
-            Layout::One => 1,
-            Layout::Two => 2,
-            Layout::Three => 3,
-            Layout::Four => 4,
+            Layout::Leaf(ix) => vec![*ix],
+            Layout::Split(_, kids) => kids.iter().flat_map(Layout::leaves).collect(),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.leaves().len()
+    }
+
+    pub fn contains(&self, ix: usize) -> bool {
+        self.leaves().contains(&ix)
+    }
+
+    /// Put pane `new` next to pane `target` (after it), in direction `dir`.
+    pub fn split(&mut self, target: usize, new: usize, dir: Dir) -> bool {
+        let done = self.split_in(target, new, dir);
+        *self = std::mem::replace(self, Layout::Leaf(0)).normalized();
+        done
+    }
+
+    fn split_in(&mut self, target: usize, new: usize, dir: Dir) -> bool {
+        match self {
+            Layout::Leaf(ix) if *ix == target => {
+                *self = Layout::Split(dir, vec![Layout::Leaf(target), Layout::Leaf(new)]);
+                true
+            }
+            Layout::Leaf(_) => false,
+            Layout::Split(d, kids) => {
+                // Same direction: add a sibling instead of nesting.
+                if *d == dir
+                    && let Some(pos) = kids.iter().position(|k| *k == Layout::Leaf(target))
+                {
+                    kids.insert(pos + 1, Layout::Leaf(new));
+                    return true;
+                }
+                kids.iter_mut().any(|k| k.split_in(target, new, dir))
+            }
+        }
+    }
+
+    /// Take pane `ix` out of the tree. Never removes the last pane.
+    pub fn remove(&mut self, ix: usize) -> bool {
+        if self.count() <= 1 || !self.contains(ix) {
+            return false;
+        }
+        fn go(node: &mut Layout, ix: usize) {
+            if let Layout::Split(_, kids) = node {
+                kids.retain(|k| *k != Layout::Leaf(ix));
+                for k in kids.iter_mut() {
+                    go(k, ix);
+                }
+            }
+        }
+        go(self, ix);
+        *self = std::mem::replace(self, Layout::Leaf(0)).normalized();
+        true
+    }
+
+    /// Drop empty splits, unwrap single-child splits, merge same-direction nesting.
+    fn normalized(self) -> Self {
+        match self {
+            Layout::Leaf(_) => self,
+            Layout::Split(dir, kids) => {
+                let mut out = Vec::new();
+                for k in kids.into_iter().map(Layout::normalized) {
+                    match k {
+                        Layout::Split(d, inner) if d == dir => out.extend(inner),
+                        Layout::Split(_, ref inner) if inner.is_empty() => {}
+                        k => out.push(k),
+                    }
+                }
+                if out.len() == 1 { out.pop().unwrap() } else { Layout::Split(dir, out) }
+            }
         }
     }
 }
@@ -31,18 +124,20 @@ impl Layout {
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
 
 fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let layouts = [Layout::One, Layout::Two, Layout::Four];
-    let segments = vec![
-        Segment { id: "layout-1", icon: "square", tooltip: "Single pane", active: ws.layout == Layout::One },
-        Segment { id: "layout-2", icon: "columns-2", tooltip: "Two panes", active: ws.layout == Layout::Two },
-        Segment { id: "layout-4", icon: "grid-2x2", tooltip: "Four panes", active: ws.layout == Layout::Four },
-    ];
-    let this = cx.entity().downgrade();
-    let switcher = ui::segmented(segments, move |ix, _, cx| {
-        this.update(cx, |ws, cx| ws.set_layout(layouts[ix], cx)).ok();
-    });
+    // Split buttons: each click adds a conversation next to (or below) the focused one.
+    let can_split = ws.layout.count() < MAX_PANES;
+    let split = |id: &'static str, icon: &'static str, tip: &'static str, dir: Dir, cx: &mut Context<Workspace>| {
+        ui::icon_button(id, icon, tip)
+            .when(!can_split, |b| b.opacity(0.4))
+            .on_click(cx.listener(move |this, _, window, cx| this.add_split(dir, window, cx)))
+    };
+    let switcher = div()
+        .h_flex()
+        .gap_0p5()
+        .child(split("split-right", "columns-2", "Split côte à côte", Dir::Row, cx))
+        .child(split("split-down", "rows-2", "Split haut / bas", Dir::Column, cx));
     // With one pane its title chip lives in the bar; with several, each pane has its own.
-    let single = ws.layout == Layout::One;
+    let single = ws.layout.count() == 1;
     let header = single.then(|| ws.panes[0].update(cx, |p, cx| p.header(cx)));
 
     div()
@@ -113,32 +208,7 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     // Panes are separated by hairlines, not boxed cards.
-    let cell = |ix: usize, left: bool, top: bool| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .when(left, |d| d.border_l_1().border_color(theme::border()))
-            .when(top, |d| d.border_t_1().border_color(theme::border()))
-            .child(ws.panes[ix].clone())
-    };
-    let row = |a: usize, b: usize, top: bool| {
-        div().flex_1().min_h_0().w_full().flex().flex_row().child(cell(a, false, top)).child(cell(b, true, top))
-    };
-    let grid = match ws.layout {
-        Layout::One => div().size_full().flex().child(cell(0, false, false)),
-        Layout::Two => div().size_full().flex().flex_row().child(cell(0, false, false)).child(cell(1, true, false)),
-        Layout::Three => div()
-            .size_full()
-            .flex()
-            .flex_row()
-            .child(cell(0, false, false))
-            .child(cell(1, true, false))
-            .child(cell(2, true, false)),
-        Layout::Four => div().size_full().v_flex().child(row(0, 1, false)).child(row(2, 3, true)),
-    };
+    let grid = render_node(ws, &ws.layout, false, false);
 
     let sessions = ws.session_snapshots(cx);
     let running = ws.running_entries(cx);
@@ -230,4 +300,53 @@ fn running_strip(running: &[crate::running::RunningEntry], cx: &mut Context<Work
         );
     }
     Some(row)
+}
+
+/// One node of the split tree. `left` / `top`: draw the hairline before it.
+fn render_node(ws: &Workspace, node: &Layout, left: bool, top: bool) -> Div {
+    let base = div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .size_full()
+        .flex()
+        .when(left, |d| d.border_l_1().border_color(theme::border()))
+        .when(top, |d| d.border_t_1().border_color(theme::border()));
+    match node {
+        Layout::Leaf(ix) => base.child(ws.panes[*ix].clone()),
+        Layout::Split(dir, kids) => {
+            let base = if *dir == Dir::Row { base.flex_row() } else { base.flex_col() };
+            base.children(kids.iter().enumerate().map(|(i, k)| {
+                render_node(ws, k, i > 0 && *dir == Dir::Row, i > 0 && *dir == Dir::Column)
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dir, Layout};
+
+    #[test]
+    fn same_split_twice_gives_three_panes_in_a_row() {
+        let mut l = Layout::one();
+        assert!(l.split(0, 1, Dir::Row));
+        assert!(l.split(1, 2, Dir::Row));
+        assert_eq!(l, Layout::row([0, 1, 2]));
+    }
+
+    #[test]
+    fn mixed_splits_nest_and_remove_collapses() {
+        let mut l = Layout::one();
+        l.split(0, 1, Dir::Row);
+        l.split(1, 2, Dir::Column);
+        assert_eq!(l.leaves(), vec![0, 1, 2]);
+        assert!(matches!(&l, Layout::Split(Dir::Row, kids) if matches!(&kids[1], Layout::Split(Dir::Column, _))));
+        assert!(l.remove(2));
+        assert_eq!(l, Layout::row([0, 1]));
+        assert!(l.remove(0));
+        assert_eq!(l, Layout::Leaf(1));
+        assert!(!l.remove(1));
+        assert_eq!(Layout::four().leaves(), vec![0, 1, 2, 3]);
+    }
 }

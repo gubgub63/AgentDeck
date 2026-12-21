@@ -85,7 +85,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let running: Vec<String> = ws
         .panes
         .iter()
-        .take(ws.layout.count())
+        .enumerate()
+        .filter(|(i, _)| ws.layout.contains(*i))
+        .map(|(_, p)| p)
         .filter_map(|p| {
             let p = p.read(cx);
             (p.transcript.status == Status::Working || p.transcript.status == Status::Starting)
@@ -96,7 +98,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let waiting: Vec<String> = ws
         .panes
         .iter()
-        .take(ws.layout.count())
+        .enumerate()
+        .filter(|(i, _)| ws.layout.contains(*i))
+        .map(|(_, p)| p)
         .filter_map(|p| {
             let p = p.read(cx);
             (p.transcript.status == Status::WaitingApproval).then(|| p.session_id()).flatten()
@@ -105,8 +109,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let pane_of: Vec<(String, usize)> = ws
         .panes
         .iter()
-        .take(ws.layout.count())
         .enumerate()
+        .filter(|(i, _)| ws.layout.contains(*i))
         .filter_map(|(i, p)| p.read(cx).session_id().map(|id| (id, i + 1)))
         .collect();
 
@@ -114,7 +118,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let errored: Vec<String> = ws
         .panes
         .iter()
-        .take(ws.layout.count())
+        .enumerate()
+        .filter(|(i, _)| ws.layout.contains(*i))
+        .map(|(_, p)| p)
         .filter_map(|p| {
             let p = p.read(cx);
             (p.transcript.status == Status::Error).then(|| p.session_id()).flatten()

@@ -16,6 +16,7 @@ mod diff_notes;
 mod env;
 mod git;
 mod history;
+mod images;
 mod logos;
 mod master;
 mod master_panel;

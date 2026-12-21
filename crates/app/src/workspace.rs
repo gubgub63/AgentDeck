@@ -219,6 +219,7 @@ impl Workspace {
                 PaneEvent::ApplyWorktree => this.apply_pane_worktree(pane.clone(), cx),
                 PaneEvent::CleanupWorktree => this.cleanup_pane_worktree(pane.clone(), window, cx),
                 PaneEvent::OpenArena => this.open_arena_setup(window, cx),
+                PaneEvent::Close(conv) => this.close_pane(i, conv.clone(), window, cx),
             }));
             panes.push(pane);
         }
@@ -308,7 +309,7 @@ impl Workspace {
             projects: Vec::new(),
             selected: None,
             panes,
-            layout: Layout::One,
+            layout: Layout::one(),
             focused: 0,
             sidebar_visible: true,
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
@@ -836,7 +837,7 @@ impl Workspace {
         };
         self.arena_setup_open = false;
         self.arena_setup_error = None;
-        let layout = if count == 3 { crate::tiles::Layout::Three } else { crate::tiles::Layout::Two };
+        let layout = Layout::row(0..count);
         self.set_layout(layout, cx);
         for i in 0..count {
             let pane = self.panes[i].clone();
@@ -929,7 +930,7 @@ impl Workspace {
                 self.arena_run = None;
                 self.arena_live = None;
                 self.arena_setup_open = false;
-                self.set_layout(crate::tiles::Layout::One, cx);
+                self.set_layout(Layout::one(), cx);
                 self.focused = 0;
                 self.apply_focus(cx);
                 if let Some(conv) = winner_record {
@@ -1321,7 +1322,7 @@ impl Workspace {
     }
 
     fn pane_is_focused(&self, ix: usize) -> bool {
-        ix == self.focused && ix < self.layout.count() && self.window_active && !self.mission_control
+        ix == self.focused && self.layout.contains(ix) && self.window_active && !self.mission_control
     }
 
     fn clear_unread_if_focused(&mut self, ix: usize) {
@@ -1418,13 +1419,9 @@ impl Workspace {
         }
         self.mission_control = false;
         self.master_open = false;
-        let need = attention::layout_count_for_pane(ix);
-        if self.layout.count() < need {
-            self.layout = match need {
-                4 => Layout::Four,
-                2 => Layout::Two,
-                _ => Layout::One,
-            };
+        if !self.layout.contains(ix) {
+            let target = if self.layout.contains(self.focused) { self.focused } else { self.layout.leaves()[0] };
+            self.layout.split(target, ix, crate::tiles::Dir::Row);
         }
         if let Some(path) = self.panes[ix].read(cx).project.as_ref().map(|p| p.path.clone())
             && let Some(pi) = self.projects.iter().position(|e| e.project.path == path)
@@ -1629,10 +1626,63 @@ impl Workspace {
     pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
         self.master_open = false;
         self.layout = layout;
-        if self.focused >= layout.count() {
+        if !self.layout.contains(self.focused) {
             self.focused = 0;
         }
         self.apply_focus(cx);
+        cx.notify();
+    }
+
+    /// Top-bar split: add a pane next to the focused one (`Row`) or below it (`Column`)
+    /// and start a new conversation there, same project and agent. Up to `MAX_PANES`.
+    pub fn add_split(&mut self, dir: crate::tiles::Dir, window: &mut Window, cx: &mut Context<Self>) {
+        let free: Vec<usize> = (0..self.panes.len().min(crate::tiles::MAX_PANES))
+            .filter(|ix| !self.layout.contains(*ix))
+            .collect();
+        // Prefer a pane with no session, so a hidden running chat is not reused.
+        let Some(new) = free.iter().copied().find(|ix| self.panes[*ix].read(cx).kind.is_none()).or(free.first().copied())
+        else {
+            return;
+        };
+        let target = if self.layout.contains(self.focused) { self.focused } else { self.layout.leaves()[0] };
+        let (kind, project) = {
+            let p = self.panes[target].read(cx);
+            (p.kind, p.project.clone())
+        };
+        self.master_open = false;
+        self.layout.split(target, new, dir);
+        let pane = self.panes[new].clone();
+        if pane.read(cx).kind.is_none()
+            && let (Some(kind), Some(project)) = (kind, project)
+        {
+            pane.update(cx, |p, cx| p.begin(kind, project, None, window, cx));
+        }
+        self.set_focus(new, window, cx);
+    }
+
+    /// "End session" on a pane: its chat leaves the sidebar (same as the trash button)
+    /// and, when several panes are shown, its split closes too.
+    pub fn close_pane(
+        &mut self,
+        ix: usize,
+        conv: Option<ConversationSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(conv) = conv
+            && let Some(pi) = self.project_index_for_conversation(&conv)
+        {
+            self.delete_conversation(pi, conv, window, cx);
+        }
+        if !self.layout.remove(ix) {
+            return;
+        }
+        if self.focused == ix {
+            let next = self.layout.leaves()[0];
+            self.set_focus(next, window, cx);
+        } else {
+            self.apply_focus(cx);
+        }
         cx.notify();
     }
 
@@ -1954,7 +2004,7 @@ impl Workspace {
             return;
         }
         let sidebar = if self.sidebar_visible { self.sidebar_width } else { 0.0 };
-        let chat_min = if self.layout == Layout::One { theme::CHAT_MIN_W } else { theme::CHAT_MIN_W_TWO };
+        let chat_min = if self.layout.count() == 1 { theme::CHAT_MIN_W } else { theme::CHAT_MIN_W_TWO };
         if window_w - sidebar - self.changes.width < chat_min && self.sidebar_visible {
             self.sidebar_visible = false;
         }
@@ -1995,7 +2045,7 @@ impl Workspace {
     }
 
     pub fn set_focus(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.layout.count() {
+        if !self.layout.contains(ix) {
             return;
         }
         self.focused = ix;

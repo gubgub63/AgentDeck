@@ -110,17 +110,6 @@ pub fn aggregate(states: impl IntoIterator<Item = AttentionState>) -> AttentionS
     states.into_iter().max_by_key(|s| s.rank()).unwrap_or(AttentionState::Idle)
 }
 
-/// Layout pane count needed to show `pane` (0-based). 1, 2 or 4.
-pub fn layout_count_for_pane(pane: usize) -> usize {
-    if pane >= 2 {
-        4
-    } else if pane >= 1 {
-        2
-    } else {
-        1
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,13 +208,5 @@ mod tests {
             aggregate([AttentionState::Error, AttentionState::NeedsApproval, AttentionState::Working]),
             AttentionState::NeedsApproval
         );
-    }
-
-    #[test]
-    fn layout_count_covers_the_target_pane() {
-        assert_eq!(layout_count_for_pane(0), 1);
-        assert_eq!(layout_count_for_pane(1), 2);
-        assert_eq!(layout_count_for_pane(2), 4);
-        assert_eq!(layout_count_for_pane(3), 4);
     }
 }

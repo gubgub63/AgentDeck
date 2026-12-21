@@ -170,9 +170,9 @@ pub fn run_action(ws: &mut Workspace, id: &str, window: &mut Window, cx: &mut Co
         "toggle-sidebar" => ws.toggle_sidebar(cx),
         "mission-control" => ws.toggle_mission_control(cx),
         "jump-attention" => ws.jump_attention(window, cx),
-        "layout-1" => ws.set_layout(Layout::One, cx),
-        "layout-2" => ws.set_layout(Layout::Two, cx),
-        "layout-4" => ws.set_layout(Layout::Four, cx),
+        "layout-1" => ws.set_layout(Layout::one(), cx),
+        "layout-2" => ws.set_layout(Layout::row([0, 1]), cx),
+        "layout-4" => ws.set_layout(Layout::four(), cx),
         "theme" => {
             theme::cycle_choice();
             theme::apply(cx);

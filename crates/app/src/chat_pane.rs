@@ -75,6 +75,9 @@ pub enum PaneEvent {
     ApprovalNeeded { tool: String },
     /// The session entered `Error`.
     SessionFailed,
+    /// "End session": the session is closed; the workspace removes its chat from the
+    /// sidebar (like the trash button) and the pane from the split.
+    Close(Option<ConversationSummary>),
     /// Start this pane in an isolated ephemeral worktree.
     StartIsolated(AgentKind),
     /// Apply the pane worktree onto the working branch.
@@ -1647,7 +1650,12 @@ impl ChatPane {
                 .dropdown_menu(move |menu, _, _| {
                     let this = this.clone();
                     menu.item(PopupMenuItem::new("End session").on_click(move |_, _, cx| {
-                        this.update(cx, |p, cx| p.close_session(cx)).ok();
+                        this.update(cx, |p, cx| {
+                            let conv = p.conversation_record();
+                            p.close_session(cx);
+                            cx.emit(PaneEvent::Close(conv));
+                        })
+                        .ok();
                     }))
                 })
         });
@@ -2346,9 +2354,8 @@ pub(crate) fn default_models(kind: AgentKind) -> Vec<ModelInfo> {
             ModelInfo { id: "sonnet".into(), display_name: "Sonnet".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
             ModelInfo { id: "haiku".into(), display_name: "Haiku".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
         ],
-        AgentKind::Codex => vec![
-            ModelInfo { id: "gpt-5.3-codex".into(), display_name: "gpt-5.3-codex".into(), is_default: true, efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()] },
-        ],
+        // Codex reports its live catalog (`model/list`) right after start.
+        AgentKind::Codex => Vec::new(),
     }
 }
 
@@ -2504,11 +2511,9 @@ const MAX_FILE_ROWS: usize = 100;
 
 /// Transcript line of a message sent with images.
 fn images_label(text: &str, images: &[ImageAttachment]) -> String {
-    let names: Vec<String> = images
-        .iter()
-        .map(|i| i.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| i.path.display().to_string()))
-        .collect();
-    let head = format!("[{} image{}: {}]", images.len(), if images.len() == 1 { "" } else { "s" }, names.join(", "));
+    // One full path per line: the transcript shows these as thumbnails.
+    let paths: Vec<String> = images.iter().map(|i| i.path.display().to_string()).collect();
+    let head = paths.join("\n");
     if text.trim().is_empty() { head } else { format!("{head}\n{text}") }
 }
 

@@ -54,10 +54,11 @@ pub const CLAUDE_MODELS: [SessionModel; 3] = [
 ];
 
 /// Built-in Codex models AgentDeck offers before a session reports its catalog.
-pub const CODEX_MODELS: [SessionModel; 1] = [SessionModel { id: "gpt-5.3-codex", label: "gpt-5.3-codex" }];
+/// Codex has no built-in model list: "default" lets Codex pick, its live catalog fills the switcher.
+pub const CODEX_MODELS: [SessionModel; 1] = [SessionModel { id: "default", label: "Défaut Codex" }];
 
 pub const DEFAULT_CLAUDE_MODEL: &str = "opus";
-pub const DEFAULT_CODEX_MODEL: &str = "gpt-5.3-codex";
+pub const DEFAULT_CODEX_MODEL: &str = "default";
 
 /// One selectable default model in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +105,7 @@ pub fn resolve_session_model(
     if resume {
         return None;
     }
-    Some(default_model_for(kind))
+    Some(default_model_for(kind)).filter(|id| id != "default")
 }
 
 /// Master call model: saved Master picker when valid, else the saved Claude
@@ -554,14 +555,14 @@ mod tests {
             &path,
             &Settings {
                 default_claude_model: "sonnet".into(),
-                default_codex_model: "gpt-5.3-codex".into(),
+                default_codex_model: "default".into(),
                 ..Settings::default()
             },
         )
         .unwrap();
         let loaded = load_from(&path);
         assert_eq!(loaded.default_claude_model, "sonnet");
-        assert_eq!(loaded.default_codex_model, "gpt-5.3-codex");
+        assert_eq!(loaded.default_codex_model, "default");
         assert_eq!(claude_model(&loaded.default_claude_model).label, "Sonnet");
         assert_ne!(claude_model(&loaded.default_claude_model).label, "unknown");
         assert_ne!(codex_model(&loaded.default_codex_model).label, "unknown");
@@ -574,12 +575,12 @@ mod tests {
         std::fs::write(&path, br#"{"chat_alpha":0.4,"master_model":"haiku"}"#).unwrap();
         let loaded = load_from(&path);
         assert_eq!(loaded.default_claude_model, "opus");
-        assert_eq!(loaded.default_codex_model, "gpt-5.3-codex");
+        assert_eq!(loaded.default_codex_model, "default");
         assert_eq!(loaded.chat_alpha, Some(0.4));
         std::fs::write(&path, br#"{"default_claude_model":"gpt","default_codex_model":"unknown"}"#).unwrap();
         let loaded = load_from(&path);
         assert_eq!(loaded.default_claude_model, "opus");
-        assert_eq!(loaded.default_codex_model, "gpt-5.3-codex");
+        assert_eq!(loaded.default_codex_model, "default");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -588,7 +589,7 @@ mod tests {
         let _guard = test_lock();
         set_runtime(Settings {
             default_claude_model: "haiku".into(),
-            default_codex_model: "gpt-5.3-codex".into(),
+            default_codex_model: "default".into(),
             master_model: "sonnet".into(),
             ..Settings::default()
         });
@@ -598,7 +599,7 @@ mod tests {
         );
         assert_eq!(
             resolve_session_model(agentdeck_core::AgentKind::Codex, None, false).as_deref(),
-            Some("gpt-5.3-codex")
+            None
         );
         assert_eq!(resolve_session_model(agentdeck_core::AgentKind::Claude, None, true), None);
         assert_eq!(

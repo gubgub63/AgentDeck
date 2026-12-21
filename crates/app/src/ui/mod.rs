@@ -2,7 +2,7 @@
 
 mod controls;
 
-pub use controls::{badge, icon_button, kbd, pill_button, progress_bar, segmented, segmented_text, Segment, TextSegment};
+pub use controls::{badge, icon_button, kbd, pill_button, progress_bar, segmented_text, TextSegment};
 
 use agentdeck_core::AgentKind;
 use gpui_kit::component::tooltip::Tooltip;

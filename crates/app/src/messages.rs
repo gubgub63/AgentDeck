@@ -488,6 +488,21 @@ impl ChatPane {
         let is_last = ix + 1 == items.len();
 
         let turn_start = items[..ix].iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |p| p + 1);
+        // Images the model pointed at: paths in its reply and image files it read this turn.
+        let cwd = self.session_cwd();
+        let mut image_paths = crate::images::paths_in(text, cwd.as_deref());
+        for item in &items[turn_start..ix] {
+            if let Item::Tool { name, summary, .. } = item
+                && name == "Read"
+            {
+                for p in crate::images::paths_in(summary, cwd.as_deref()) {
+                    if !image_paths.contains(&p) {
+                        image_paths.push(p);
+                    }
+                }
+            }
+        }
+        let thumbs = crate::images::thumbnails(self.index * 100_000 + ix, &image_paths);
         let mut files: Vec<(String, Option<(u32, u32)>)> = Vec::new();
         for item in &items[turn_start..ix] {
             let Item::Tool { name, summary, delta, .. } = item else { continue };
@@ -583,6 +598,7 @@ impl ChatPane {
             .v_flex()
             .gap_1p5()
             .child(markdown_block(state))
+            .children(thumbs)
             .child(actions)
             .children(card.map(|c| div().pt_2().child(c)))
             .into_any_element()
@@ -610,6 +626,9 @@ impl ChatPane {
     }
 
     fn render_user_message(&self, ix: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        let cwd = self.session_cwd();
+        let image_paths = crate::images::paths_in(text, cwd.as_deref());
+        let shown_text = crate::images::without_path_lines(text, cwd.as_deref());
         let can_rewind = self.has_checkpoint(ix);
         let editing = self.user_edit.as_ref().is_some_and(|e| e.ix == ix);
         let copied = self.copied_user == Some(ix);
@@ -701,16 +720,19 @@ impl ChatPane {
                 )
                 .into_any_element()
         } else {
-            user_bubble(div(), settings::user_bubble(), theme::is_dark())
-                .max_w(relative(0.80))
-                .min_w_0()
-                .text_size(px(theme::TEXT_CHAT))
-                .line_height(relative(theme::LINE_CHAT))
-                .child(gpui_kit::base::SelectableText::new(
-                    ("user-text", self.index * 100_000 + ix),
-                    text.to_string(),
-                ))
-                .into_any_element()
+            let thumbs = crate::images::thumbnails(self.index * 100_000 + ix, &image_paths);
+            let bubble = (!shown_text.trim().is_empty()).then(|| {
+                user_bubble(div(), settings::user_bubble(), theme::is_dark())
+                    .max_w(relative(0.80))
+                    .min_w_0()
+                    .text_size(px(theme::TEXT_CHAT))
+                    .line_height(relative(theme::LINE_CHAT))
+                    .child(gpui_kit::base::SelectableText::new(
+                        ("user-text", self.index * 100_000 + ix),
+                        shown_text.clone(),
+                    ))
+            });
+            div().v_flex().items_end().gap_1().children(thumbs).children(bubble).into_any_element()
         };
 
         let copy_icon = if copied { "check" } else { "copy" };

@@ -25,47 +25,6 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, tooltip: &'static str) 
         .child(icon(name).size_4())
 }
 
-/// One option of a [`segmented`] control.
-pub struct Segment {
-    pub id: &'static str,
-    pub icon: &'static str,
-    pub tooltip: &'static str,
-    pub active: bool,
-}
-
-/// Compact icon-only segmented control. Returns the container and the segment elements are
-/// individually clickable: pass `on_click` to attach behaviour per segment index.
-pub fn segmented<F>(segments: Vec<Segment>, on_click: F) -> Div
-where
-    F: Fn(usize, &mut Window, &mut App) + Clone + 'static,
-{
-    let mut row = div()
-        .h_flex()
-        .items_center()
-        .gap(px(2.));
-    for (ix, seg) in segments.into_iter().enumerate() {
-        let handler = on_click.clone();
-        let active = seg.active;
-        row = row.child(
-            div()
-                .id(seg.id)
-                .size(px(26.))
-                .rounded(px(7.))
-                .h_flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(if active { theme::text() } else { theme::text_muted() })
-                .when(active, |d| d.bg(theme::bg_selected()))
-                .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover()).text_color(theme::text())))
-                .tooltip(tip(seg.tooltip))
-                .on_click(move |_, window, cx| handler(ix, window, cx))
-                .child(icon(seg.icon).size_4()),
-        );
-    }
-    row
-}
-
 /// Compact pill used by the model / permission switchers.
 pub fn pill_button(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     div()
