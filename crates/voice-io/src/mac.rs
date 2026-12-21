@@ -34,7 +34,7 @@ pub fn authorize_mic() -> Result<(), String> {
     if unsafe { ab_mic_authorize() } == 1 {
         Ok(())
     } else {
-        Err("Microphone access failed. Enable the microphone in System Settings > Privacy & Security.".into())
+        Err("Accès au micro refusé. Active AgentDeck dans Réglages Système > Confidentialité et sécurité > Microphone.".into())
     }
 }
 
@@ -78,6 +78,7 @@ extern "C" fn event_trampoline(ctx: *mut c_void, kind: i32, id: u64) {
 pub struct Engine {
     token: *mut c_void,
     ctx: *mut Callbacks,
+    /// Voice processing when the engine started; `InputChanged` reports what follows.
     vp_active: bool,
 }
 
