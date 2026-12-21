@@ -2069,7 +2069,6 @@ impl ChatPane {
                 }))
                 .child(ui::agent_logo(k, 14.))
                 .child(format!("{model_name} · {effort}"))
-                .child(icon("chevron-down").size_3())
         });
         let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
             let label = c.token_label();
@@ -2127,8 +2126,7 @@ impl ChatPane {
                 cx.stop_propagation();
             }))
             .child(icon(perm.icon).size_3p5())
-            .child(perm.label)
-            .child(icon("chevron-down").size_3());
+            .child(perm.label);
 
         let button = if bash_line {
             div()
@@ -2160,12 +2158,12 @@ impl ChatPane {
         } else {
             div()
                 .id(("send", self.index))
-                .bg(theme::white(0.08))
+                .bg(theme::white(0.05))
                 .child(icon("arrow-up").size_3p5().text_color(theme::text_faint()))
         }
         .size(px(24.))
         .flex_none()
-        .rounded_full()
+        .rounded(px(theme::RADIUS_CONTROL))
         .h_flex()
         .items_center()
         .justify_center();
@@ -2177,14 +2175,15 @@ impl ChatPane {
             .cursor_pointer()
             .size(px(24.))
             .flex_none()
-            .rounded_full()
+            .rounded(px(theme::RADIUS_CONTROL))
             .h_flex()
             .items_center()
             .justify_center()
+            .text_color(if listening { theme::on_primary() } else { theme::text_faint() })
             .when(listening, |d| d.bg(theme::red()))
-            .when(!listening, |d| d.hover(|d| d.bg(theme::bg_hover())))
+            .when(!listening, |d| d.hover(|d| d.bg(theme::bg_hover()).text_color(theme::text())))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)))
-            .child(icon("mic").size_3p5().text_color(if listening { theme::on_primary() } else { theme::text_muted() }));
+            .child(icon("mic").size_3p5());
 
         let blocked = match &self.dictation {
             Dictation::Blocked { message } => Some(message.clone()),
@@ -2200,10 +2199,11 @@ impl ChatPane {
         let field = div()
             .w_full()
             .v_flex()
-            .gap_1()
-            .px(px(12.))
-            .pt(px(8.))
-            .pb(px(6.))
+            .gap_0p5()
+            .pl(px(12.))
+            .pr(px(6.))
+            .pt(px(7.))
+            .pb(px(5.))
             .rounded(px(theme::RADIUS_COMPOSER))
             .bg(theme::composer_fill())
             .border_1()
@@ -2226,7 +2226,7 @@ impl ChatPane {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .h(px(26.))
+                    .h(px(24.))
                     .child(
                         div()
                             .min_w_0()
@@ -2244,7 +2244,7 @@ impl ChatPane {
                             .flex_none()
                             .h_flex()
                             .items_center()
-                            .gap_1()
+                            .gap_0p5()
                             .children(context_pill)
                             .children(model_pill)
                             .child(perm_pill)
@@ -2259,20 +2259,6 @@ impl ChatPane {
                             .child(mic)
                             .child(button),
                     ),
-            )
-            .child(
-                div()
-                    .id(("composer-arena", self.index))
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .pt_0p5()
-                    .cursor_pointer()
-                    .text_size(px(theme::TEXT_TINY))
-                    .text_color(theme::text_faint())
-                    .hover(|d| d.text_color(theme::text_muted()))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::OpenArena)))
-                    .child("Arena"),
             );
 
         let menu = self.menu(window, cx).map(|(token, state)| {
