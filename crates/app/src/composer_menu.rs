@@ -15,7 +15,7 @@ pub(crate) struct PermissionChoice {
     pub hint: &'static str,
 }
 
-const CHOICES: [PermissionChoice; 3] = [
+const CHOICES: [PermissionChoice; 4] = [
     PermissionChoice {
         level: PermissionLevel::Ask,
         icon: "shield",
@@ -33,6 +33,12 @@ const CHOICES: [PermissionChoice; 3] = [
         icon: "map",
         label: "Plan",
         hint: "Plan without changing files",
+    },
+    PermissionChoice {
+        level: PermissionLevel::AllowAll,
+        icon: "zap",
+        label: "Allow all",
+        hint: "Edits and commands without asking",
     },
 ];
 
@@ -82,7 +88,8 @@ pub(crate) fn next_permission(level: PermissionLevel) -> PermissionLevel {
     match level {
         PermissionLevel::Ask => PermissionLevel::AcceptEdits,
         PermissionLevel::AcceptEdits => PermissionLevel::Plan,
-        PermissionLevel::Plan => PermissionLevel::Ask,
+        PermissionLevel::Plan => PermissionLevel::AllowAll,
+        PermissionLevel::AllowAll => PermissionLevel::Ask,
     }
 }
 
@@ -96,6 +103,7 @@ mod tests {
             PermissionLevel::Ask,
             PermissionLevel::AcceptEdits,
             PermissionLevel::Plan,
+            PermissionLevel::AllowAll,
         ] {
             let (chosen, overlay) = choose_permission(level);
             assert_eq!(chosen, level);
@@ -159,6 +167,17 @@ mod tests {
             next_permission(PermissionLevel::AcceptEdits),
             PermissionLevel::Plan
         );
-        assert_eq!(next_permission(PermissionLevel::Plan), PermissionLevel::Ask);
+        assert_eq!(
+            next_permission(PermissionLevel::Plan),
+            PermissionLevel::AllowAll
+        );
+        assert_eq!(
+            next_permission(PermissionLevel::AllowAll),
+            PermissionLevel::Ask
+        );
+        assert_eq!(permission_choices().len(), 4);
+        let allow_all = permission_choice(PermissionLevel::AllowAll);
+        assert_eq!(allow_all.label, "Allow all");
+        assert_eq!(allow_all.icon, "zap");
     }
 }

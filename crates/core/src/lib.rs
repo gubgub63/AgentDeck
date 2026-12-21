@@ -37,6 +37,8 @@ pub enum PermissionLevel {
     AcceptEdits,
     /// Plan only, no changes.
     Plan,
+    /// Everything is allowed without asking (edits and commands).
+    AllowAll,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

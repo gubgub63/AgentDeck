@@ -6,6 +6,8 @@
 //!   skills, MCP prompts) are forwarded to the CLI.
 //! - Interactive TUI-only commands (`/vim`, `/config`...) are hidden and answered locally.
 
+use std::path::Path;
+
 use agentdeck_core::{AgentKind, CompletionItem, CompletionKind};
 
 use crate::completion::prefix_of;
@@ -21,9 +23,13 @@ pub enum NativeCommand {
     NewChat,
     /// `/model [name]`.
     Model(Option<String>),
-    /// `/permissions [ask|auto-edit|plan]`.
+    /// `/permissions [ask|auto-edit|plan|allow-all]`.
     Permissions(Option<String>),
     Plan,
+    /// `/allow-all`: edits and commands without asking.
+    AllowAll,
+    /// `/auto-edit`: file edits without asking.
+    AutoEdit,
     /// `/settings` and `/theme`.
     Settings,
     Diff,
@@ -42,7 +48,7 @@ pub enum SlashRoute {
 }
 
 /// Natives: (name, argument hint, description).
-const NATIVES: [(&str, Option<&str>, &str); 13] = [
+const NATIVES: [(&str, Option<&str>, &str); 15] = [
     ("login", None, "Se connecter au compte de l'agent (navigateur)"),
     ("logout", None, "Se déconnecter du compte de l'agent"),
     ("usage", None, "Afficher les quotas d'abonnement (5h, 7d)"),
@@ -50,8 +56,10 @@ const NATIVES: [(&str, Option<&str>, &str); 13] = [
     ("clear", None, "Nouvelle conversation vierge"),
     ("new", None, "Nouvelle conversation vierge"),
     ("model", Some("[nom]"), "Changer de modèle"),
-    ("permissions", Some("[ask|auto-edit|plan]"), "Changer le mode de permission"),
+    ("permissions", Some("[ask|auto-edit|plan|allow-all]"), "Changer le mode de permission"),
     ("plan", None, "Passer en mode Plan"),
+    ("allow-all", None, "Tout autoriser sans confirmation (éditions et commandes)"),
+    ("auto-edit", None, "Autoriser automatiquement les éditions de fichiers"),
     ("settings", None, "Ouvrir les Réglages"),
     ("theme", None, "Ouvrir les Réglages"),
     ("diff", None, "Afficher ou masquer le panneau Changes"),
@@ -167,14 +175,28 @@ fn item(name: &str, hint: Option<&str>, desc: &str) -> CompletionItem {
     }
 }
 
-/// Autocomplete list: AgentDeck natives and supported headless commands first, then the
-/// backend items (skills, custom commands, MCP...), deduplicated by name with the native
-/// definition winning, TUI-only commands removed. Works before the CLI answered (`None`).
-pub fn merge_completions(kind: AgentKind, backend: Option<&[CompletionItem]>) -> Vec<CompletionItem> {
+fn same_entry(a: &CompletionItem, b: &CompletionItem) -> bool {
+    prefix_of(a) == prefix_of(b) && a.name.eq_ignore_ascii_case(&b.name)
+}
+
+/// Autocomplete list: AgentDeck natives, supported headless commands, local custom
+/// commands / skills (from disk), then the backend items (skills, custom commands, MCP...),
+/// deduplicated by name (case-insensitive) with the earlier family winning. TUI-only
+/// commands are removed from the CLI items only. Works before the CLI answered (`None`).
+pub fn merge_completions(
+    kind: AgentKind,
+    backend: Option<&[CompletionItem]>,
+    local: &[CompletionItem],
+) -> Vec<CompletionItem> {
     let mut out: Vec<CompletionItem> = NATIVES.iter().map(|(n, h, d)| item(n, *h, d)).collect();
     for (n, h, d) in cli_commands(kind) {
         if !out.iter().any(|i| i.name == *n) {
             out.push(item(n, *h, d));
+        }
+    }
+    for it in local {
+        if !out.iter().any(|o| same_entry(o, it)) {
+            out.push(it.clone());
         }
     }
     for it in backend.unwrap_or_default() {
@@ -183,10 +205,124 @@ pub fn merge_completions(kind: AgentKind, backend: Option<&[CompletionItem]>) ->
         if slash && it.kind == CompletionKind::Command && is_tui_only(&name) {
             continue;
         }
-        if slash && out.iter().any(|o| prefix_of(o) == '/' && o.name.eq_ignore_ascii_case(&it.name)) {
+        if out.iter().any(|o| same_entry(o, it)) {
             continue;
         }
         out.push(it.clone());
+    }
+    out
+}
+
+/// Description of a command / skill file: `description:` of its YAML frontmatter, else its
+/// first non-empty line.
+fn file_description(text: &str) -> String {
+    let mut body = text;
+    if let Some(rest) = text.strip_prefix("---")
+        && let Some(end) = rest.find("\n---")
+    {
+        let front = &rest[..end];
+        for line in front.lines() {
+            if let Some(v) = line.trim().strip_prefix("description:") {
+                let v = v.trim().trim_matches(|c: char| c == '"' || c == '\'');
+                if !v.is_empty() {
+                    return v.to_string();
+                }
+            }
+        }
+        body = rest[end + 4..].split_once('\n').map_or("", |(_, b)| b);
+    }
+    body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_string()
+}
+
+fn local_item(kind: CompletionKind, name: String, description: String, trigger: char) -> CompletionItem {
+    CompletionItem {
+        kind,
+        insert: format!("{trigger}{name} "),
+        name,
+        description,
+        argument_hint: None,
+        status: None,
+    }
+}
+
+/// `*.md` files under `dir` (recursive when `recursive`): (name with `/` → `:`, description).
+fn scan_markdown(dir: &Path, recursive: bool, out: &mut Vec<(String, String)>) {
+    fn walk(root: &Path, dir: &Path, recursive: bool, depth: usize, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                if recursive && depth < 8 {
+                    walk(root, &path, recursive, depth + 1, out);
+                }
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(rel) = path.with_extension("").strip_prefix(root).map(Path::to_path_buf) else { continue };
+            let name = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(":");
+            if name.is_empty() {
+                continue;
+            }
+            let desc = std::fs::read_to_string(&path).map(|t| file_description(&t)).unwrap_or_default();
+            out.push((name, desc));
+        }
+    }
+    walk(dir, dir, recursive, 0, out);
+}
+
+/// `<dir>/<name>/SKILL.md` entries: (name, description).
+fn scan_skills(dir: &Path, out: &mut Vec<(String, String)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let skill = path.join("SKILL.md");
+        let Ok(text) = std::fs::read_to_string(&skill) else { continue };
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        out.push((name, file_description(&text)));
+    }
+}
+
+/// Custom commands and skills found on disk for `kind`. Read only: never creates anything.
+/// Claude: `~/.claude/commands/**/*.md`, `<project>/.claude/commands/**/*.md`,
+/// `~/.claude/skills/*/SKILL.md`, `<project>/.claude/skills/*/SKILL.md`.
+/// Codex: `~/.codex/prompts/*.md`, `~/.codex/skills/*/SKILL.md`, `<project>/.codex/skills/*/SKILL.md`.
+pub fn discover_local_commands(kind: AgentKind, home: Option<&Path>, project: Option<&Path>) -> Vec<CompletionItem> {
+    let roots: Vec<&Path> = [project, home].into_iter().flatten().collect();
+    let mut commands = Vec::new();
+    let mut skills = Vec::new();
+    let skill_trigger = match kind {
+        AgentKind::Claude => {
+            for r in &roots {
+                scan_markdown(&r.join(".claude").join("commands"), true, &mut commands);
+            }
+            for r in &roots {
+                scan_skills(&r.join(".claude").join("skills"), &mut skills);
+            }
+            '/'
+        }
+        AgentKind::Codex => {
+            if let Some(h) = home {
+                scan_markdown(&h.join(".codex").join("prompts"), false, &mut commands);
+            }
+            for r in &roots {
+                scan_skills(&r.join(".codex").join("skills"), &mut skills);
+            }
+            '$'
+        }
+    };
+    let mut out: Vec<CompletionItem> = Vec::new();
+    let all = commands
+        .into_iter()
+        .map(|(n, d)| local_item(CompletionKind::Command, n, d, '/'))
+        .chain(skills.into_iter().map(|(n, d)| local_item(CompletionKind::Skill, n, d, skill_trigger)));
+    for it in all {
+        if !out.iter().any(|o| same_entry(o, &it)) {
+            out.push(it);
+        }
     }
     out
 }
@@ -213,6 +349,8 @@ pub fn parse_slash_command(text: &str, kind: AgentKind) -> SlashRoute {
         "model" => Some(NativeCommand::Model(arg)),
         "permissions" => Some(NativeCommand::Permissions(arg.map(|a| a.to_lowercase()))),
         "plan" => Some(NativeCommand::Plan),
+        "allow-all" => Some(NativeCommand::AllowAll),
+        "auto-edit" => Some(NativeCommand::AutoEdit),
         "settings" | "theme" => Some(NativeCommand::Settings),
         "diff" => Some(NativeCommand::Diff),
         "help" => Some(NativeCommand::Help),
@@ -242,14 +380,15 @@ pub fn permission_arg(arg: &str) -> Option<agentdeck_core::PermissionLevel> {
         "ask" | "default" => Some(Ask),
         "auto-edit" | "autoedit" | "auto" | "accept-edits" | "acceptedits" => Some(AcceptEdits),
         "plan" => Some(Plan),
+        "allow-all" | "allowall" | "bypass" | "full" => Some(AllowAll),
         _ => None,
     }
 }
 
 /// `/help` text: natives, then the CLI commands of `kind`.
-pub fn help_text(kind: AgentKind, backend: Option<&[CompletionItem]>) -> String {
+pub fn help_text(kind: AgentKind, backend: Option<&[CompletionItem]>, local: &[CompletionItem]) -> String {
     let natives: Vec<String> = NATIVES.iter().map(|(n, ..)| format!("/{n}")).collect();
-    let cli: Vec<String> = merge_completions(kind, backend)
+    let cli: Vec<String> = merge_completions(kind, backend, local)
         .into_iter()
         .filter(|i| prefix_of(i) == '/' && i.kind != CompletionKind::McpServer && !NATIVES.iter().any(|(n, ..)| *n == i.name))
         .map(|i| format!("/{}", i.name))
@@ -274,7 +413,7 @@ mod tests {
     #[test]
     fn builtin_completions_include_login_and_usage_for_claude_and_codex() {
         for kind in KINDS {
-            let n = names(&merge_completions(kind, None));
+            let n = names(&merge_completions(kind, None, &[]));
             for want in ["login", "usage", "status", "clear", "model", "permissions", "help"] {
                 assert!(n.iter().any(|x| x == want), "{kind}: /{want} missing in {n:?}");
             }
@@ -292,7 +431,7 @@ mod tests {
             backend(CompletionKind::Skill, "my-custom-skill", "Mine", "/my-custom-skill "),
             backend(CompletionKind::McpPrompt, "mcp__github__create_issue", "Issue", "/mcp__github__create_issue "),
         ];
-        let merged = merge_completions(AgentKind::Claude, Some(&from_init));
+        let merged = merge_completions(AgentKind::Claude, Some(&from_init), &[]);
         let n = names(&merged);
         for gone in ["vim", "terminal-setup", "ide"] {
             assert!(!n.iter().any(|x| x == gone), "/{gone} should be filtered: {n:?}");
@@ -362,6 +501,76 @@ mod tests {
         }
         assert_eq!(parse_slash_command("/review", AgentKind::Codex), SlashRoute::ForwardToCli);
         assert_eq!(parse_slash_command("/init", AgentKind::Claude), SlashRoute::ForwardToCli);
+    }
+
+    #[test]
+    fn allow_all_and_auto_edit_are_native_and_completable() {
+        use crate::completion;
+        use agentdeck_core::PermissionLevel;
+        for kind in KINDS {
+            let merged = merge_completions(kind, None, &[]);
+            for want in ["allow-all", "auto-edit"] {
+                let hits: Vec<_> = merged.iter().filter(|i| i.name == want).collect();
+                assert_eq!(hits.len(), 1, "{kind}: /{want} in {:?}", names(&merged));
+                assert_eq!(hits[0].insert, format!("/{want} "));
+            }
+            let token = completion::token_at("/allow-all", 10).expect("token");
+            let filtered = completion::filter(&merged, &token);
+            assert_eq!(filtered.first().map(|i| i.name.as_str()), Some("allow-all"));
+            let token = completion::token_at("/auto-ed", 8).expect("token");
+            assert!(completion::filter(&merged, &token).iter().any(|i| i.name == "auto-edit"));
+            assert_eq!(parse_slash_command("/allow-all", kind), SlashRoute::Native(NativeCommand::AllowAll));
+            assert_eq!(parse_slash_command("/auto-edit", kind), SlashRoute::Native(NativeCommand::AutoEdit));
+        }
+        for arg in ["allow-all", "allowall", "bypass", "full"] {
+            assert_eq!(permission_arg(arg), Some(PermissionLevel::AllowAll), "{arg}");
+        }
+        let perms = merge_completions(AgentKind::Claude, None, &[]).into_iter().find(|i| i.name == "permissions").unwrap();
+        assert_eq!(perms.argument_hint.as_deref(), Some("[ask|auto-edit|plan|allow-all]"));
+    }
+
+    #[test]
+    fn discover_local_commands_reads_project_and_home_commands_and_skills() {
+        use std::fs;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("agentdeck-slash-{}-{nanos}", std::process::id()));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(home.join(".claude/commands")).unwrap();
+        fs::create_dir_all(proj.join(".claude/commands/sub")).unwrap();
+        fs::create_dir_all(proj.join(".claude/skills/my-skill")).unwrap();
+        fs::write(home.join(".claude/commands/custom-cmd.md"), "---\ndescription: \"Ma commande perso\"\n---\nDo the thing $ARGUMENTS\n").unwrap();
+        fs::write(proj.join(".claude/commands/sub/foo.md"), "\n\nFoo du projet\nsuite\n").unwrap();
+        fs::write(
+            proj.join(".claude/skills/my-skill/SKILL.md"),
+            "---\nname: my-skill\ndescription: Mon skill local\n---\n# Body\n",
+        )
+        .unwrap();
+
+        let items = discover_local_commands(AgentKind::Claude, Some(&home), Some(&proj));
+        let find = |n: &str| items.iter().find(|i| i.name == n).unwrap_or_else(|| panic!("{n} missing in {:?}", names(&items)));
+        let custom = find("custom-cmd");
+        assert_eq!(custom.kind, CompletionKind::Command);
+        assert_eq!(custom.description, "Ma commande perso");
+        assert_eq!(custom.insert, "/custom-cmd ");
+        let foo = find("sub:foo");
+        assert_eq!(foo.kind, CompletionKind::Command);
+        assert_eq!(foo.description, "Foo du projet");
+        assert_eq!(foo.insert, "/sub:foo ");
+        let skill = find("my-skill");
+        assert_eq!(skill.kind, CompletionKind::Skill);
+        assert_eq!(skill.description, "Mon skill local");
+        assert_eq!(skill.insert, "/my-skill ");
+        assert_eq!(items.len(), 3);
+
+        // Local customs are merged after the natives and are never TUI-filtered.
+        let merged = merge_completions(AgentKind::Claude, None, &items);
+        for n in ["custom-cmd", "sub:foo", "my-skill"] {
+            assert!(merged.iter().any(|i| i.name == n), "{n} missing after merge");
+        }
+        // Codex reads its own folders only.
+        assert!(discover_local_commands(AgentKind::Codex, Some(&home), Some(&proj)).is_empty());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

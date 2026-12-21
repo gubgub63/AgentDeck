@@ -25,6 +25,23 @@ pub const FOOTER_BAR_H: f32 = 3.0;
 pub const FOOTER_BORDER_T: f32 = 1.0;
 pub const USAGE_CARD_BOTTOM: f32 = 120.0;
 
+// ---- popup state transitions ------------------------------------------------------------
+
+/// Clicking a footer row flips the card.
+pub fn usage_after_toggle(open: bool) -> bool {
+    !open
+}
+
+/// A left click anywhere outside the card closes it.
+pub fn usage_after_outside_click(_open: bool) -> bool {
+    false
+}
+
+/// `Escape` closes the card.
+pub fn usage_after_escape(_open: bool) -> bool {
+    false
+}
+
 #[cfg(test)]
 pub fn footer_height() -> f32 {
     let rows = KINDS.len() as f32;
@@ -193,7 +210,13 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .v_flex()
                 .gap(px(FOOTER_ROW_GAP))
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_usage(cx)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_usage(cx);
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(
                     div()
                         .h_flex()
@@ -405,7 +428,7 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .id("usage-card")
         .absolute()
         .left(px(8.))
-        .right(px(8.))
+        .w(px((ws.sidebar_width - 16.).max(200.)))
         .bottom(px(USAGE_CARD_BOTTOM))
         .v_flex()
         .gap_3()
@@ -445,6 +468,17 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
 mod tests {
     use super::*;
     use agentdeck_core::UsageSnapshot;
+
+    #[core::prelude::v1::test]
+    fn usage_popup_toggle_outside_click_and_escape() {
+        let open = usage_after_toggle(false);
+        assert!(open);
+        assert!(!usage_after_toggle(open));
+        assert!(!usage_after_outside_click(true));
+        assert!(!usage_after_outside_click(false));
+        assert!(!usage_after_escape(true));
+        assert!(!usage_after_escape(false));
+    }
 
     #[core::prelude::v1::test]
     fn format_usage_summary_for_slash_usage() {

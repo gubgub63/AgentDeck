@@ -409,17 +409,6 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .child(icon("settings").size_4().flex_none())
                 .child("Réglages"),
         )
-        .when(ws.usage_open, |d| {
-            d.child(
-                // Click-away layer under the card.
-                div()
-                    .id("usage-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_usage(cx))),
-            )
-            .child(crate::usage::card(ws, cx))
-        })
         .child(
             // Resize handle on the right edge.
             div()

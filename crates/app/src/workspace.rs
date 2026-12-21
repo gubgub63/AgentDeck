@@ -735,13 +735,20 @@ impl Workspace {
     }
 
     pub fn toggle_usage(&mut self, cx: &mut Context<Self>) {
-        self.usage_open = !self.usage_open;
+        self.usage_open = usage::usage_after_toggle(self.usage_open);
         cx.notify();
     }
 
     pub fn close_usage(&mut self, cx: &mut Context<Self>) {
         if self.usage_open {
-            self.usage_open = false;
+            self.usage_open = usage::usage_after_outside_click(self.usage_open);
+            cx.notify();
+        }
+    }
+
+    fn escape_usage(&mut self, cx: &mut Context<Self>) {
+        if self.usage_open {
+            self.usage_open = usage::usage_after_escape(self.usage_open);
             cx.notify();
         }
     }
@@ -1195,6 +1202,7 @@ impl Render for Workspace {
                 for pane in &this.panes {
                     pane.update(cx, |p, cx| p.close_overlay_from_pointer(cx));
                 }
+                this.close_usage(cx);
             }))
             .key_context("Workspace")
             .on_action(cx.listener(|this, _: &FocusPane1, w, cx| this.set_focus(0, w, cx)))
@@ -1222,6 +1230,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.usage_open {
+                    this.escape_usage(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.settings_open {
                     this.close_settings(window, cx);
                     cx.stop_propagation();
@@ -1255,6 +1268,7 @@ impl Render for Workspace {
             })
             .when(self.changes.visible && !self.changes.overlay, |d| d.child(changes::render(self, cx)))
             .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
+            .when(self.usage_open && self.sidebar_visible, |d| d.child(usage::card(self, cx)))
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))
     }
 }

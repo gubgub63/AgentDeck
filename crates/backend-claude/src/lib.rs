@@ -7,9 +7,11 @@ mod usage;
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use agentdeck_core::{
-    AgentBackend, AgentEvent, AgentKind, Command, PermissionLevel, SessionConfig, SessionHandle,
+    AgentBackend, AgentEvent, AgentKind, ApprovalDecision, Command, PermissionLevel, SessionConfig,
+    SessionHandle,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as Proc;
@@ -37,6 +39,19 @@ fn permission_mode(p: PermissionLevel) -> &'static str {
         PermissionLevel::Ask => "default",
         PermissionLevel::AcceptEdits => "acceptEdits",
         PermissionLevel::Plan => "plan",
+        PermissionLevel::AllowAll => "bypassPermissions",
+    }
+}
+
+/// Whether a `can_use_tool` request for `tool` is already covered by the current mode,
+/// so it can be answered without asking the user.
+pub fn should_auto_approve(level: PermissionLevel, tool: &str) -> bool {
+    match level {
+        PermissionLevel::AllowAll => true,
+        PermissionLevel::AcceptEdits => {
+            matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+        }
+        PermissionLevel::Ask | PermissionLevel::Plan => false,
     }
 }
 
@@ -94,10 +109,14 @@ impl AgentBackend for ClaudeBackend {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let pending: PendingMap = Default::default();
+        let current_perm = Arc::new(Mutex::new(config.permission));
+        // Weak: the stdout reader must not keep stdin open once the UI drops the handle.
+        let cmd_auto = cmd_tx.downgrade();
 
         // stdin writer
         let ev_w = ev_tx.clone();
         let pending_w = pending.clone();
+        let perm_w = current_perm.clone();
         tokio::spawn(async move {
             // Autocomplete data: free control requests, answered before any user message.
             for (id, sub) in [
@@ -142,13 +161,16 @@ impl AgentBackend for ClaudeBackend {
                         }
                         line
                     }
-                    Command::SetPermission { permission } => parse::control_request_with(
-                        &format!("agentdeck-perm-{}", uuid::Uuid::new_v4()),
-                        serde_json::json!({
-                            "subtype":"set_permission_mode",
-                            "mode": permission_mode(permission)
-                        }),
-                    ),
+                    Command::SetPermission { permission } => {
+                        *perm_w.lock().unwrap() = permission;
+                        parse::control_request_with(
+                            &format!("agentdeck-perm-{}", uuid::Uuid::new_v4()),
+                            serde_json::json!({
+                                "subtype":"set_permission_mode",
+                                "mode": permission_mode(permission)
+                            }),
+                        )
+                    }
                     Command::Shutdown => break,
                 };
                 if stdin.write_all(line.as_bytes()).await.is_err()
@@ -192,6 +214,18 @@ impl AgentBackend for ClaudeBackend {
                 match lines.next_line().await {
                     Ok(Some(l)) => {
                         for ev in mapper.map_line(&l) {
+                            if let AgentEvent::ApprovalRequested(req) = &ev
+                                && should_auto_approve(*current_perm.lock().unwrap(), &req.tool)
+                                && let Some(tx) = cmd_auto.upgrade()
+                                && tx
+                                    .send(Command::Approve {
+                                        request_id: req.request_id.clone(),
+                                        decision: ApprovalDecision::Allow,
+                                    })
+                                    .is_ok()
+                            {
+                                continue;
+                            }
                             let _ = ev_tx.send(ev);
                         }
                     }
@@ -312,6 +346,22 @@ mod tests {
         assert!(!a.contains("--append-system-prompt"));
         assert!(!a.contains("--system-prompt"));
         assert!(!a.contains("--system-prompt-file"));
+    }
+
+    #[test]
+    fn dynamic_permission_auto_approves_edits_and_allow_all() {
+        use PermissionLevel::*;
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+            assert!(!should_auto_approve(Ask, tool));
+            assert!(!should_auto_approve(Plan, tool));
+        }
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(should_auto_approve(AcceptEdits, tool));
+        }
+        assert!(!should_auto_approve(AcceptEdits, "Bash"));
+        assert!(should_auto_approve(AllowAll, "Bash"));
+        assert!(should_auto_approve(AllowAll, "Edit"));
+        assert_eq!(permission_mode(AllowAll), "bypassPermissions");
     }
 
     #[test]

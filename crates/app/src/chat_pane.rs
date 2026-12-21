@@ -101,6 +101,8 @@ pub struct ChatPane {
     coalesce: Option<Task<()>>,
     /// Latest slash commands / skills / agents / MCP of the session (`None` until received).
     completions: Option<Vec<CompletionItem>>,
+    /// Custom commands and skills found on disk (home and project), read at `begin`.
+    local_completions: Vec<CompletionItem>,
     /// Highlighted row of the autocomplete popup.
     menu_sel: usize,
     /// Token whose popup was closed with Esc (stays closed until the token changes).
@@ -181,6 +183,7 @@ impl ChatPane {
             pending_delta: String::new(),
             coalesce: None,
             completions: None,
+            local_completions: Vec::new(),
             menu_sel: 0,
             menu_dismissed: None,
             menu_scroll: ScrollHandle::new(),
@@ -276,6 +279,8 @@ impl ChatPane {
         self.conv_id = conversation.as_ref().map(|c| c.id.clone());
         self.last_activity_ms = conversation.as_ref().map(|c| c.updated_at_ms);
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.local_completions = slash::discover_local_commands(kind, home.as_deref(), Some(&project.path));
         self.models = default_models(kind);
         self.overlay = ComposerOverlay::Closed;
         self.expanded_groups.clear();
@@ -576,16 +581,21 @@ impl ChatPane {
                     self.set_permission(level, cx);
                     self.push_notice(format!("Permission : {}", composer_menu::permission_choice(level).label), cx);
                 }
-                None => self.push_notice(format!("Mode « {arg} » inconnu. Choix : ask, auto-edit, plan"), cx),
+                None => self.push_notice(format!("Mode « {arg} » inconnu. Choix : ask, auto-edit, plan, allow-all"), cx),
             },
             NativeCommand::Plan => {
                 self.set_permission(PermissionLevel::Plan, cx);
                 self.push_notice("Permission : Plan".into(), cx);
             }
+            NativeCommand::AllowAll | NativeCommand::AutoEdit => {
+                let level = if cmd == NativeCommand::AllowAll { PermissionLevel::AllowAll } else { PermissionLevel::AcceptEdits };
+                self.set_permission(level, cx);
+                self.push_notice(format!("Permission : {}", composer_menu::permission_choice(level).label), cx);
+            }
             NativeCommand::Settings => cx.emit(PaneEvent::OpenSettings),
             NativeCommand::Diff => cx.emit(PaneEvent::ToggleChanges),
             NativeCommand::Help => {
-                let text = slash::help_text(kind, self.completions.as_deref());
+                let text = slash::help_text(kind, self.completions.as_deref(), &self.local_completions);
                 self.push_notice(text, cx);
             }
         }
@@ -994,7 +1004,7 @@ impl ChatPane {
             return None;
         }
         // Natives and headless commands are listed at once, before the CLI answered.
-        let all = slash::merge_completions(kind, self.completions.as_deref());
+        let all = slash::merge_completions(kind, self.completions.as_deref(), &self.local_completions);
         let items = completion::filter(&all, &token);
         let selected = self.menu_sel.min(items.len().saturating_sub(1));
         Some((token, Popup::Items { items, selected }))
@@ -1068,6 +1078,24 @@ impl ChatPane {
 
     pub fn set_permission(&mut self, level: PermissionLevel, cx: &mut Context<Self>) {
         let (level, overlay) = choose_permission(level);
+        // Pending approvals the new level already covers are answered first, so the backend
+        // never sees them twice.
+        let covered: Vec<String> = self
+            .transcript
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Approval { request_id, tool, state: ApprovalState::Pending, .. }
+                    if approval_covered(level, tool) =>
+                {
+                    Some(request_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for id in covered {
+            self.approve(id, ApprovalDecision::Allow, cx);
+        }
         self.permission = level;
         self.overlay = overlay;
         self.send_command(Command::SetPermission { permission: self.permission });
@@ -1727,7 +1755,15 @@ fn permission_tint(level: PermissionLevel) -> Hsla {
         PermissionLevel::Ask => theme::text_muted(),
         PermissionLevel::AcceptEdits => theme::green(),
         PermissionLevel::Plan => theme::blue(),
+        PermissionLevel::AllowAll => theme::amber(),
     }
+}
+
+/// Whether a pending approval for `tool` (Claude tool name or Codex `fileChange` /
+/// `commandExecution`...) no longer needs the user at `level`.
+fn approval_covered(level: PermissionLevel, tool: &str) -> bool {
+    agentdeck_claude::should_auto_approve(level, tool)
+        || (level == PermissionLevel::AcceptEdits && tool == "fileChange")
 }
 
 fn default_models(kind: AgentKind) -> Vec<ModelInfo> {
