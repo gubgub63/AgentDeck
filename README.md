@@ -15,6 +15,10 @@
   <img alt="PRs Welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen" />
 </p>
 
+<p align="center">
+  <img alt="AgentDeck workspace" src="docs/screenshots/workspace.png" width="900" />
+</p>
+
 ## Design Principles
 
 - **Pure CLI wrapper** — AgentDeck adds no hidden system prompts; what you send is what the CLI receives.
