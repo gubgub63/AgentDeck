@@ -17,7 +17,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+#[cfg(target_os = "macos")]
 use speech::{LiveRecognition, LiveUpdate};
+#[cfg(not(target_os = "macos"))]
+use crate::speech_stub::{LiveRecognition, LiveUpdate};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::bash::{self, BashControl, BashEvent, ComposerLine};
@@ -62,6 +65,14 @@ pub enum PaneEvent {
     OpenSettings,
     /// `/diff`.
     ToggleChanges,
+    /// A user turn started (send or backend `TurnStarted`).
+    TurnBegan,
+    /// The turn ended. `is_error` mirrors `TurnCompleted`.
+    TurnFinished { is_error: bool },
+    /// The agent is waiting for Allow / Deny.
+    ApprovalNeeded { tool: String },
+    /// The session entered `Error`.
+    SessionFailed,
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -251,6 +262,25 @@ impl ChatPane {
             updated_at_ms: self.last_activity_ms.unwrap_or_else(crate::usage::now_ms),
             source: PathBuf::new(),
         })
+    }
+
+    /// Last visible line of this session, for Mission Control and notifications.
+    pub fn last_snippet(&self) -> String {
+        if !self.transcript.streaming.trim().is_empty() {
+            return session::one_line(&self.transcript.streaming, 90);
+        }
+        self.transcript
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Item::Assistant(t) | Item::User(t) | Item::Error(t) => Some(session::one_line(t, 90)),
+                Item::Approval { tool, description, state: ApprovalState::Pending, .. } => {
+                    Some(session::one_line(&format!("{tool}: {description}"), 90))
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// The approval the user can answer with the keyboard (the latest pending one).
@@ -444,6 +474,13 @@ impl ChatPane {
         if matches!(event, AgentEvent::AssistantMessage { .. } | AgentEvent::TurnCompleted { .. }) {
             self.last_activity_ms = Some(crate::usage::now_ms());
         }
+        match &event {
+            AgentEvent::TurnStarted => cx.emit(PaneEvent::TurnBegan),
+            AgentEvent::TurnCompleted { is_error, .. } => cx.emit(PaneEvent::TurnFinished { is_error: *is_error }),
+            AgentEvent::ApprovalRequested(req) => cx.emit(PaneEvent::ApprovalNeeded { tool: req.tool.clone() }),
+            AgentEvent::Error { .. } => cx.emit(PaneEvent::SessionFailed),
+            _ => {}
+        }
         let stick = self.near_bottom(cx);
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
         if let AgentEvent::ModelChanged { model, effort } = &event {
@@ -545,6 +582,7 @@ impl ChatPane {
                 self.sync_timer(cx);
                 self.sync_transcript_view(cx);
                 self.transcript_view.update(cx, |t, _| t.follow_tail());
+                cx.emit(PaneEvent::TurnBegan);
                 if let Some(p) = &self.project {
                     cx.emit(PaneEvent::Activity(p.path.display().to_string()));
                 }
@@ -567,6 +605,7 @@ impl ChatPane {
         self.sync_timer(cx);
         self.sync_transcript_view(cx);
         self.transcript_view.update(cx, |t, _| t.follow_tail());
+        cx.emit(PaneEvent::TurnBegan);
         if let Some(p) = &self.project {
             cx.emit(PaneEvent::Activity(p.path.display().to_string()));
         }

@@ -1,4 +1,7 @@
+#[cfg(target_os = "macos")]
 use speech::{AuthorizationStatus, LiveRecognition, LiveUpdate, SpeechError, SpeechRecognizer};
+#[cfg(not(target_os = "macos"))]
+use crate::speech_stub::{AuthorizationStatus, LiveRecognition, LiveUpdate, SpeechError, SpeechRecognizer};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,5 +1,6 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
 
+mod attention;
 mod auth;
 mod avatar;
 mod bash;
@@ -13,9 +14,13 @@ mod env;
 mod git;
 mod logos;
 mod messages;
+mod mission;
+mod notify;
 mod palette;
 mod session;
 mod settings;
+#[cfg(not(target_os = "macos"))]
+mod speech_stub;
 mod sidebar;
 mod slash;
 mod theme;
@@ -30,8 +35,8 @@ mod workspace;
 use gpui_kit::*;
 
 use workspace::{
-    CycleEffort, FocusPane1, FocusPane2, FocusPane3, FocusPane4, NewClaude, NewCodex, OpenModelSwitcher, OpenSettings,
-    Quit, ToggleChanges, TogglePalette, ToggleSidebar, Workspace,
+    CycleEffort, FocusPane1, FocusPane2, FocusPane3, FocusPane4, JumpAttention, NewClaude, NewCodex, OpenModelSwitcher,
+    OpenSettings, Quit, ToggleChanges, ToggleMissionControl, TogglePalette, ToggleSidebar, Workspace,
 };
 
 fn main() {
@@ -54,6 +59,8 @@ fn main() {
             KeyBinding::new("cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-shift-d", ToggleChanges, None),
             KeyBinding::new("cmd-k", TogglePalette, None),
+            KeyBinding::new("cmd-j", JumpAttention, None),
+            KeyBinding::new("cmd-shift-j", ToggleMissionControl, None),
             KeyBinding::new("cmd-n", NewClaude, None),
             KeyBinding::new("cmd-shift-n", NewCodex, None),
             KeyBinding::new("cmd-/", OpenModelSwitcher, None),
