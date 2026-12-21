@@ -14,6 +14,7 @@ mod dictation;
 mod diff_notes;
 mod env;
 mod git;
+mod history;
 mod logos;
 mod messages;
 mod mission;

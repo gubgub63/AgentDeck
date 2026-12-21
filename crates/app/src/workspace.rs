@@ -30,6 +30,7 @@ use crate::diff_notes::{self, DiffNote};
 use crate::verify::{self, VerifyStatus};
 use crate::data;
 use crate::git;
+use crate::history::{self, ConversationBoard};
 use crate::palette::{self, PaletteItem};
 use crate::notify::{self, NotifyGate, NotifyKind, Notifier};
 use crate::pstack::arena::{self as arena_ui, ArenaLive};
@@ -94,6 +95,8 @@ pub struct Workspace {
     pub sidebar_width: f32,
     /// Project row under the pointer; used to reveal the quiet `+` / `…` actions.
     pub hovered_project: Option<usize>,
+    /// Conversation id under the pointer; used to reveal the quiet trash action.
+    pub hovered_conversation: Option<String>,
     /// Project whose `+` or `…` menu is open, so the actions stay visible.
     pub sidebar_menu_project: Option<usize>,
     /// Sidebar filter field (projects and conversation titles).
@@ -203,7 +206,6 @@ impl Workspace {
                 }
                 PaneEvent::ApplyWorktree => this.apply_pane_worktree(pane.clone(), cx),
                 PaneEvent::CleanupWorktree => this.cleanup_pane_worktree(pane.clone(), window, cx),
-                PaneEvent::Interrogate => this.begin_interrogate(pane.clone(), window, cx),
                 PaneEvent::OpenArena => this.open_arena_setup(window, cx),
             }));
             panes.push(pane);
@@ -284,6 +286,7 @@ impl Workspace {
             sidebar_visible: true,
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
             hovered_project: None,
+            hovered_conversation: None,
             sidebar_menu_project: None,
             search,
             usage,
@@ -499,6 +502,13 @@ impl Workspace {
     pub fn set_hovered_project(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
         if self.hovered_project != ix {
             self.hovered_project = ix;
+            cx.notify();
+        }
+    }
+
+    pub fn set_hovered_conversation(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.hovered_conversation != id {
+            self.hovered_conversation = id;
             cx.notify();
         }
     }
@@ -852,15 +862,57 @@ impl Workspace {
     pub fn keep_arena_winner(&mut self, winner: Winner, window: &mut Window, cx: &mut Context<Self>) {
         let Some(run) = self.arena_run.clone() else { return };
         let count = run.candidate_count();
+        let pane_ids: Vec<Option<String>> =
+            (0..count).map(|i| self.panes.get(i).and_then(|p| p.read(cx).session_id())).collect();
+        let candidate_records: Vec<Option<ConversationSummary>> =
+            (0..count).map(|i| self.panes.get(i).and_then(|p| p.read(cx).conversation_record())).collect();
+        for i in 0..count {
+            if let Some(pane) = self.panes.get(i).cloned() {
+                self.remember_pane_conversation(&pane, cx);
+            }
+        }
         match run.keep_winner(winner) {
             Ok(ApplyResult::Applied { branch, .. }) => {
+                let winner_ix = winner.index();
+                let winner_record = candidate_records.get(winner_ix).cloned().flatten().or_else(|| {
+                    history::winner_id(&pane_ids, winner_ix).and_then(|id| self.conversation_by_id(&id))
+                });
+                let candidate_ids = history::candidate_ids(&pane_ids);
                 for pane in self.panes.iter().take(count) {
                     pane.update(cx, |p, cx| p.close_session(cx));
+                }
+                if let Some(winner_id) = winner_record.as_ref().map(|c| c.id.clone()).or_else(|| history::winner_id(&pane_ids, winner_ix))
+                {
+                    self.apply_keep_winner(&candidate_ids, &winner_id);
+                } else {
+                    let losers: Vec<String> = candidate_ids
+                        .iter()
+                        .enumerate()
+                        .filter(|(ix, _)| *ix != winner_ix)
+                        .map(|(_, id)| id.clone())
+                        .collect();
+                    self.drop_conversations(&losers);
                 }
                 self.arena_run = None;
                 self.arena_live = None;
                 self.arena_setup_open = false;
                 self.set_layout(crate::tiles::Layout::One, cx);
+                self.focused = 0;
+                self.apply_focus(cx);
+                if let Some(conv) = winner_record {
+                    if let Some(pi) = self.project_index_for_conversation(&conv) {
+                        if let Some(entry) = self.projects.get_mut(pi)
+                            && !entry.conversations.iter().any(|c| c.id == conv.id)
+                        {
+                            entry.conversations.insert(0, conv.clone());
+                        }
+                        if let Some(store) = self.store.as_mut() {
+                            data::store_upsert_conversation(store, conv.clone());
+                        }
+                        self.open_conversation(pi, conv, window, cx);
+                    }
+                }
+                self.reload_all(cx);
                 self.panes[0].update(cx, |p, cx| {
                     p.push_notice(format!("Kept Arena {} and applied it onto {branch}.", winner.label()), cx);
                 });
@@ -885,7 +937,6 @@ impl Workspace {
                 }
             }
         }
-        let _ = window;
         self.reload_changes(cx);
         cx.notify();
     }
@@ -970,6 +1021,87 @@ impl Workspace {
         let pane = self.panes[self.focused].clone();
         let kind = conv.agent;
         self.start_in_pane(pane, project_ix, kind, Some(conv), window, cx);
+    }
+
+    /// Sidebar trash: drop one AgentDeck conversation and keep focus coherent.
+    pub fn delete_conversation(
+        &mut self,
+        project_ix: usize,
+        conv: ConversationSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delete_id = conv.id.clone();
+        if delete_id.is_empty() {
+            return;
+        }
+        let pane_ids: Vec<Option<String>> = self.panes.iter().map(|p| p.read(cx).session_id()).collect();
+        let conversations = self.projects.get(project_ix).map(|e| e.conversations.clone()).unwrap_or_default();
+        let mut board = ConversationBoard {
+            conversations,
+            pane_ids: pane_ids.clone(),
+            focused_pane: self.focused,
+            arena_setup_open: self.arena_setup_open,
+            arena_compare: self.arena_live.as_ref().is_some_and(|live| live.compare),
+        };
+        let result = board.delete_conversation(&delete_id, self.store.as_mut());
+        for (i, pane) in self.panes.iter().enumerate() {
+            if pane_ids.get(i).and_then(|id| id.as_deref()) == Some(delete_id.as_str()) {
+                pane.update(cx, |p, cx| p.close_session(cx));
+            }
+        }
+        if let Some(entry) = self.projects.get_mut(project_ix) {
+            entry.conversations = board.conversations.clone();
+        }
+        if self.hovered_conversation.as_deref() == Some(delete_id.as_str()) {
+            self.hovered_conversation = None;
+        }
+        if result.deleted_active {
+            if let Some(next_id) = result.focused_id.clone()
+                && let Some(next) = board.conversations.iter().find(|c| c.id == next_id).cloned()
+            {
+                self.open_conversation(project_ix, next, window, cx);
+            }
+        }
+        self.reload_all(cx);
+        cx.notify();
+    }
+
+    fn apply_keep_winner(&mut self, candidate_ids: &[String], winner_id: &str) {
+        let conversations: Vec<ConversationSummary> =
+            self.projects.iter().flat_map(|e| e.conversations.iter().cloned()).collect();
+        let mut board = ConversationBoard {
+            conversations,
+            pane_ids: candidate_ids.iter().map(|id| Some(id.clone())).collect(),
+            focused_pane: self.focused.min(candidate_ids.len().saturating_sub(1)),
+            arena_setup_open: self.arena_setup_open,
+            arena_compare: self.arena_live.as_ref().is_some_and(|live| live.compare),
+        };
+        board.keep_arena_winner(candidate_ids, winner_id, self.store.as_mut());
+        for entry in &mut self.projects {
+            entry.conversations.retain(|c| board.conversations.iter().any(|kept| kept.id == c.id));
+        }
+    }
+
+    fn drop_conversations(&mut self, ids: &[String]) {
+        for entry in &mut self.projects {
+            entry.conversations.retain(|c| !ids.iter().any(|id| id == &c.id));
+        }
+        if let Some(store) = self.store.as_mut() {
+            for id in ids {
+                data::store_remove_conversation(store, id);
+            }
+        }
+    }
+
+    fn conversation_by_id(&self, id: &str) -> Option<ConversationSummary> {
+        self.projects.iter().find_map(|e| e.conversations.iter().find(|c| c.id == id).cloned())
+    }
+
+    fn project_index_for_conversation(&self, conv: &ConversationSummary) -> Option<usize> {
+        self.selected.filter(|&i| self.projects.get(i).is_some_and(|e| e.project.path == conv.cwd)).or_else(|| {
+            self.projects.iter().position(|e| e.project.path == conv.cwd || conv.cwd.starts_with(&e.project.path))
+        })
     }
 
     // ---- avatars -----------------------------------------------------------------------

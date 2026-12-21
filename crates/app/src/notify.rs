@@ -29,8 +29,10 @@ pub trait Notifier: Send + Sync {
 }
 
 /// Drops the notification. Used on Linux and in tests that only check the gate.
+#[cfg(not(target_os = "macos"))]
 pub struct NoopNotifier;
 
+#[cfg(not(target_os = "macos"))]
 impl Notifier for NoopNotifier {
     fn notify(&self, _note: &Notification) {}
 }

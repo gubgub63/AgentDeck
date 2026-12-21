@@ -27,6 +27,8 @@ const CHAT_INDENT: f32 = 22.0;
 const NOTE_ROW_H: f32 = 28.0;
 pub const SETTINGS_ROW_H: f32 = 30.0;
 pub const SETTINGS_MB: f32 = 8.0;
+/// Sidebar Search stays a single compact action row.
+pub const SEARCH_ROW_H: f32 = 30.0;
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
 const ACTION_SLOT_W: f32 = 72.0;
 
@@ -143,7 +145,18 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(new_chat_row(ws, cx))
         .child(
             action_row("search")
-                .child(div().flex_1().min_w_0().child(Input::new(&ws.search).appearance(false).bordered(false).small())),
+                .id("sidebar-search")
+                .h(px(SEARCH_ROW_H))
+                .flex_none()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(SEARCH_ROW_H))
+                        .overflow_hidden()
+                        .child(Input::new(&ws.search).appearance(false).bordered(false).small()),
+                ),
         )
         .child(mission_control_row(ws, cx))
         .child(worktree_row(ws, cx))
@@ -334,6 +347,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 let awaiting = waiting.contains(&conv.id);
                 let failed = errored.contains(&conv.id);
                 let pane_badge = pane_of.iter().find(|(id, _)| id == &conv.id).map(|(_, n)| *n);
+                let show_delete = ws.hovered_conversation.as_deref() == Some(conv.id.as_str());
                 block = block.child(conversation_row(
                     pi,
                     ci,
@@ -345,6 +359,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         failed,
                         pane_badge,
                         show_pane_badge: ws.layout.count() > 1,
+                        show_delete,
                     },
                     cx,
                 ));
@@ -601,6 +616,7 @@ struct ChatRowState {
     failed: bool,
     pane_badge: Option<usize>,
     show_pane_badge: bool,
+    show_delete: bool,
 }
 
 /// Compact conversation line under its project: title, then one discreet status and
@@ -613,9 +629,13 @@ fn conversation_row(
     cx: &mut Context<Workspace>,
 ) -> impl IntoElement {
     let c = conv.clone();
+    let hover_id = conv.id.clone();
+    let leave_id = conv.id.clone();
     let current = state.current;
+    let show_delete = state.show_delete;
     div()
         .id(("conv", pi * 10_000 + ci))
+        .relative()
         .h_flex()
         .items_center()
         .gap_2()
@@ -627,6 +647,13 @@ fn conversation_row(
         .when(current, |d| d.bg(theme::bg_selected()))
         .hover(|d| d.bg(if current { theme::bg_selected() } else { theme::bg_hover() }))
         .tooltip(ui::tip(theme::agent_name(conv.agent)))
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            if *hovered {
+                this.set_hovered_conversation(Some(hover_id.clone()), cx);
+            } else if this.hovered_conversation.as_deref() == Some(leave_id.as_str()) {
+                this.set_hovered_conversation(None, cx);
+            }
+        }))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_conversation(pi, c.clone(), window, cx)
         }))
@@ -635,6 +662,7 @@ fn conversation_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .when(show_delete, |d| d.pr(px(28.)))
                 .text_size(px(theme::TEXT_UI))
                 .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .text_color(if current { theme::text() } else { theme::text_muted() })
@@ -646,6 +674,7 @@ fn conversation_row(
                 .items_center()
                 .gap_1p5()
                 .flex_none()
+                .when(show_delete, |d| d.pr(px(26.)))
                 .child(if state.awaiting {
                     div()
                         .px_2()
@@ -686,6 +715,34 @@ fn conversation_row(
                         .child(relative_time(conv.updated_at_ms)),
                 ),
         )
+        .when(show_delete, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .right(px(4.))
+                    .top_0()
+                    .bottom_0()
+                    .h_flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(conversation_trash(pi, ci, conv.clone(), cx)),
+            )
+        })
+}
+
+/// Per-conversation trash button, matching the project trash icon ergonomics.
+fn conversation_trash(pi: usize, ci: usize, conv: ConversationSummary, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let this = cx.entity().downgrade();
+    Button::new(("conv-delete", pi * 10_000 + ci))
+        .ghost()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .text_color(theme::text_muted())
+        .icon(icon("trash"))
+        .tooltip("Delete conversation")
+        .on_click(move |_, window, cx| {
+            this.update(cx, |ws, cx| ws.delete_conversation(pi, conv.clone(), window, cx)).ok();
+            cx.stop_propagation();
+        })
 }
 
 /// "New chat" row with an agent choice, targeting the focused pane and the selected project.
@@ -784,6 +841,7 @@ mod tests {
     fn sidebar_row_metrics_and_usage_card_clearance() {
         assert_eq!(PROJECT_ROW_H, 56.0);
         assert_eq!(CHAT_ROW_H, 30.0);
+        assert_eq!(SEARCH_ROW_H, 30.0);
         assert!(CHAT_ROW_H < PROJECT_ROW_H);
         assert_eq!(avatar::AVATAR_SIZE, 38.0);
         assert!(usage::USAGE_CARD_BOTTOM > usage::footer_height() + SETTINGS_ROW_H + SETTINGS_MB);

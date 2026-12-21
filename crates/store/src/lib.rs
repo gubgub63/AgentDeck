@@ -195,6 +195,23 @@ impl Store {
         out
     }
 
+    /// Drop one AgentDeck conversation by id. Saves. Never touches CLI history files.
+    pub fn remove_conversation(&mut self, id: &str) -> anyhow::Result<()> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let before = self.conversations.len();
+        self.conversations.retain(|c| c.id != id);
+        if self.conversations.len() != before {
+            self.save()?;
+        }
+        if !self.path.as_os_str().is_empty() {
+            let sidecar = bash_sidecar_path(&self.path, id);
+            let _ = std::fs::remove_file(sidecar);
+        }
+        Ok(())
+    }
+
     /// Record or refresh a conversation started in AgentDeck. Saves.
     pub fn upsert_conversation(&mut self, mut conv: ConversationSummary) -> anyhow::Result<()> {
         if conv.id.is_empty() {
@@ -519,6 +536,47 @@ mod tests {
         assert_eq!(store.projects().len(), 1);
         assert_eq!(store.projects()[0].name, "kept");
         assert!(store.conversations_for(&proj).is_empty());
+    }
+
+    #[test]
+    fn remove_conversation_persists_and_leaves_cli_history() {
+        let t = TempDir::new("remove-conv");
+        let proj = t.0.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let claude = t.write("claude/keep.jsonl", "cli\n");
+        let state = t.0.join("state.json");
+        let mut store = Store::open_at(&state).unwrap();
+        store.add_project(&proj).unwrap();
+        store
+            .upsert_conversation(ConversationSummary {
+                agent: AgentKind::Claude,
+                id: "keep-me".into(),
+                cwd: proj.clone(),
+                title: "Keep".into(),
+                updated_at_ms: 2,
+                source: PathBuf::new(),
+            })
+            .unwrap();
+        store
+            .upsert_conversation(ConversationSummary {
+                agent: AgentKind::Claude,
+                id: "drop-me".into(),
+                cwd: proj.clone(),
+                title: "Drop".into(),
+                updated_at_ms: 1,
+                source: PathBuf::new(),
+            })
+            .unwrap();
+        save_bash_sidecar(&state, "drop-me", br#"[{"id":"b1"}]"#).unwrap();
+        store.remove_conversation("drop-me").unwrap();
+        let listed = store.conversations_for(&proj);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "keep-me");
+        let reopened = Store::open_at(&state).unwrap();
+        assert_eq!(reopened.conversations_for(&proj).len(), 1);
+        assert_eq!(reopened.conversations_for(&proj)[0].id, "keep-me");
+        assert!(!state_dir(&state).join("bash/drop-me.json").exists());
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), "cli\n");
     }
 
     #[test]

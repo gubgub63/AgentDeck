@@ -35,6 +35,10 @@ pub fn store_upsert_conversation(store: &mut Store, conv: ConversationSummary) {
     let _ = guard(|| store.upsert_conversation(conv));
 }
 
+pub fn store_remove_conversation(store: &mut Store, id: &str) {
+    let _ = guard(|| store.remove_conversation(id));
+}
+
 /// Fallback project when the store cannot persist it (kept in memory only).
 pub fn ephemeral_project(path: &Path) -> Project {
     let name = path
