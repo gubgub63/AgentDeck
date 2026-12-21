@@ -557,11 +557,13 @@ impl Workspace {
 
     /// Sidebar row hover: eyes follow the pointer, then return to rest.
     pub fn avatar_hover(&mut self, id: &str, hovered: bool, cx: &mut Context<Self>) {
-        if hovered {
-            return;
-        }
         if let Some(st) = self.avatar_anim.get_mut(id) {
-            st.clear_hover();
+            if hovered {
+                // Turn to face the user right away, before the first mouse move.
+                st.set_hover_target(0.0, 0.0);
+            } else {
+                st.clear_hover();
+            }
             self.wake_avatars_if_idle(cx);
         }
     }

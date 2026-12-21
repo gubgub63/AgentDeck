@@ -2,6 +2,8 @@
 //!
 //! Pure logic first (testable), then the popup element used by the chat pane.
 
+use std::path::Path;
+
 use agentdeck_core::{CompletionItem, CompletionKind};
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,7 +16,13 @@ use crate::ui::icon;
 pub const MAX_ROWS: usize = 8;
 const ROW_H: f32 = 32.0;
 
-/// The `/foo` or `$foo` token ending at the cursor.
+/// Most project files offered to `@` mentions.
+pub const MAX_PROJECT_FILES: usize = 2000;
+
+/// Directories and files never offered to `@` mentions.
+const IGNORED_NAMES: &[&str] = &[".git", "target", "node_modules", "graphify-out", ".DS_Store", ".next", "dist", "build"];
+
+/// The `/foo`, `$foo` or `@path` token ending at the cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     /// Byte range of the whole token (trigger included) in the composer text.
@@ -25,8 +33,9 @@ pub struct Token {
     pub query: String,
 }
 
-/// Token at `cursor`: starts with `/` or `$` at the start of the text or after whitespace,
-/// contains no whitespace up to the cursor, and is not a path (`/usr/bin`).
+/// Token at `cursor`: starts with `/`, `$` or `@` at the start of the text or after
+/// whitespace and contains no whitespace up to the cursor. A `/` token is not a path
+/// (`/usr/bin`); an `@` token may be one (`@crates/app/src`).
 pub fn token_at(text: &str, cursor: usize) -> Option<Token> {
     let cursor = cursor.min(text.len());
     if !text.is_char_boundary(cursor) {
@@ -35,9 +44,9 @@ pub fn token_at(text: &str, cursor: usize) -> Option<Token> {
     let head = &text[..cursor];
     let start = head.rfind(char::is_whitespace).map(|i| i + head[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0);
     let tok = &head[start..];
-    let trigger = tok.chars().next().filter(|c| matches!(c, '/' | '$'))?;
+    let trigger = tok.chars().next().filter(|c| matches!(c, '/' | '$' | '@'))?;
     let query = &tok[1..];
-    if query.contains('/') {
+    if trigger == '/' && query.contains('/') {
         return None;
     }
     Some(Token { start, end: cursor, trigger, query: query.to_string() })
@@ -50,6 +59,7 @@ fn kind_rank(k: CompletionKind) -> u8 {
         CompletionKind::Agent => 2,
         CompletionKind::McpPrompt => 3,
         CompletionKind::McpServer => 4,
+        CompletionKind::File => 5,
     }
 }
 
@@ -60,6 +70,7 @@ pub fn kind_label(k: CompletionKind) -> &'static str {
         CompletionKind::Agent => "Agent",
         CompletionKind::McpPrompt => "MCP prompt",
         CompletionKind::McpServer => "MCP",
+        CompletionKind::File => "File",
     }
 }
 
@@ -70,12 +81,13 @@ fn kind_icon(k: CompletionKind) -> &'static str {
         CompletionKind::Agent => "bot",
         CompletionKind::McpPrompt => "plug",
         CompletionKind::McpServer => "server",
+        CompletionKind::File => "file",
     }
 }
 
 /// The character shown before the name: the one of `insert` when it has one, else `/`.
 pub fn prefix_of(item: &CompletionItem) -> char {
-    item.insert.chars().next().filter(|c| matches!(c, '/' | '$')).unwrap_or('/')
+    item.insert.chars().next().filter(|c| matches!(c, '/' | '$' | '@')).unwrap_or('/')
 }
 
 /// Lower is better; `None` filters the item out.
@@ -83,7 +95,20 @@ fn score(item: &CompletionItem, q: &str) -> Option<u8> {
     if q.is_empty() {
         return Some(0);
     }
-    let name = item.name.to_lowercase();
+    let by_name = score_name(&item.name.to_lowercase(), q);
+    // Files also match on their last segment, so `@chat_pane` finds `crates/app/src/chat_pane.rs`.
+    let by_file = (item.kind == CompletionKind::File)
+        .then(|| item.name.rsplit('/').next().map(|f| score_name(&f.to_lowercase(), q)))
+        .flatten()
+        .flatten();
+    let best = match (by_name, by_file) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    best.or_else(|| item.description.to_lowercase().contains(q).then_some(5))
+}
+
+fn score_name(name: &str, q: &str) -> Option<u8> {
     if name == q {
         return Some(0);
     }
@@ -97,10 +122,7 @@ fn score(item: &CompletionItem, q: &str) -> Option<u8> {
         return Some(3);
     }
     let mut it = name.chars();
-    if q.chars().all(|c| it.any(|n| n == c)) {
-        return Some(4);
-    }
-    item.description.to_lowercase().contains(q).then_some(5)
+    q.chars().all(|c| it.any(|n| n == c)).then_some(4)
 }
 
 /// Items matching the token, best first (stable within a score: kind, then given order).
@@ -109,6 +131,8 @@ pub fn filter(items: &[CompletionItem], token: &Token) -> Vec<CompletionItem> {
     let mut out: Vec<(u8, u8, usize, &CompletionItem)> = items
         .iter()
         .enumerate()
+        // `@` only mentions files; files never show for `/` or `$`.
+        .filter(|(_, it)| (token.trigger == '@') == (it.kind == CompletionKind::File))
         // `$` is the Codex skills convention: only show what is invoked with it.
         .filter(|(_, it)| token.trigger != '$' || prefix_of(it) == '$' || it.kind == CompletionKind::Skill)
         .filter_map(|(i, it)| score(it, &q).map(|s| (s, kind_rank(it.kind), i, it)))
@@ -119,6 +143,42 @@ pub fn filter(items: &[CompletionItem], token: &Token) -> Vec<CompletionItem> {
         out.sort_by_key(|(s, k, i, _)| (*s, *k, *i));
     }
     out.into_iter().map(|(.., it)| it.clone()).collect()
+}
+
+/// Project files under `root` as `/`-separated relative paths, sorted. Breadth first so a
+/// capped scan keeps the shallow files; skips symlinks and [`IGNORED_NAMES`].
+pub fn scan_project_files(root: &Path, limit: usize) -> Vec<String> {
+    let limit = limit.min(MAX_PROJECT_FILES);
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::from([String::new()]);
+    'walk: while let Some(rel_dir) = queue.pop_front() {
+        let dir = if rel_dir.is_empty() { root.to_path_buf() } else { root.join(&rel_dir) };
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<(String, std::fs::FileType)> = read
+            .filter_map(Result::ok)
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.file_type().ok()?)))
+            .filter(|(name, _)| !IGNORED_NAMES.contains(&name.as_str()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, ty) in entries {
+            let rel = if rel_dir.is_empty() { name } else { format!("{rel_dir}/{name}") };
+            if ty.is_dir() {
+                queue.push_back(rel);
+            } else if ty.is_file() {
+                if out.len() >= limit {
+                    break 'walk;
+                }
+                out.push(rel);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Autocomplete item mentioning a project file.
+pub fn file_item(rel: String) -> CompletionItem {
+    CompletionItem { kind: CompletionKind::File, insert: format!("@{rel} "), name: rel, description: String::new(), argument_hint: None, status: None }
 }
 
 /// Dot color of an MCP server status.
@@ -277,5 +337,71 @@ mod tests {
         let t = token_at("/comp", 5).unwrap();
         let names: Vec<_> = filter(&items, &t).into_iter().map(|i| i.name).collect();
         assert_eq!(names, ["compact", "my-compact", "clear"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn at_trigger_allows_slashes_and_filters_project_files() {
+        let t = token_at("see @crates/app/chat", 20).unwrap();
+        assert_eq!(t.trigger, '@');
+        assert_eq!(t.start, 4);
+        assert_eq!(t.query, "crates/app/chat");
+        assert!(token_at("mail me@host", 12).is_none());
+        // `/` keeps rejecting paths
+        assert!(token_at("/usr/bin", 8).is_none());
+
+        let items = vec![
+            item(CompletionKind::Command, "chat", "", "/chat "),
+            item(CompletionKind::Skill, "chat-skill", "", "$chat-skill "),
+            file_item("crates/app/src/chat_pane.rs".into()),
+            file_item("crates/app/src/completion.rs".into()),
+            file_item("docs/chat.txt".into()),
+        ];
+        assert_eq!(prefix_of(&items[2]), '@');
+        assert_eq!(items[2].insert, "@crates/app/src/chat_pane.rs ");
+
+        let names = |t: &Token| filter(&items, t).into_iter().map(|i| i.name).collect::<Vec<_>>();
+        let found = names(&t);
+        assert_eq!(found, ["crates/app/src/chat_pane.rs"]);
+        // basename match ranks the file first
+        let found = names(&token_at("@chat_pane", 10).unwrap());
+        assert_eq!(found[0], "crates/app/src/chat_pane.rs");
+        assert!(filter(&items, &token_at("@chat", 5).unwrap()).iter().all(|i| i.kind == CompletionKind::File));
+        // `/` and `$` never list files
+        assert!(filter(&items, &token_at("/chat", 5).unwrap()).iter().all(|i| i.kind != CompletionKind::File));
+        assert!(filter(&items, &token_at("$chat", 5).unwrap()).iter().all(|i| i.kind != CompletionKind::File));
+        assert_eq!(names(&token_at("/chat", 5).unwrap())[0], "chat");
+    }
+
+    #[core::prelude::v1::test]
+    fn scan_project_files_ignores_noise_dirs_and_respects_cap() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("agentdeck-scan-{}-{nanos}", std::process::id()));
+        let touch = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        for rel in [
+            "README.txt",
+            "src/main.rs",
+            "src/lib/a.rs",
+            ".git/HEAD",
+            "target/debug/app",
+            "graphify-out/graph.json",
+            "node_modules/x/index.js",
+            "web/dist/bundle.js",
+            ".DS_Store",
+        ] {
+            touch(rel);
+        }
+        let all = scan_project_files(&root, MAX_PROJECT_FILES);
+        assert_eq!(all, ["README.txt", "src/lib/a.rs", "src/main.rs"]);
+        let capped = scan_project_files(&root, 2);
+        assert_eq!(capped.len(), 2);
+        // breadth first: the shallow files survive the cap
+        assert_eq!(capped, ["README.txt", "src/main.rs"]);
+        assert!(scan_project_files(&root, usize::MAX).len() <= MAX_PROJECT_FILES);
+        assert!(scan_project_files(&root.join("missing"), 10).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

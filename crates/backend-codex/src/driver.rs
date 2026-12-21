@@ -235,6 +235,21 @@ impl Driver {
         self.thread_id.is_some()
     }
 
+    async fn start_turn(&mut self, thread: String, input: Value) {
+        let mut params = json!({
+            "threadId": thread,
+            "input": input,
+            "approvalPolicy": approval_policy_for(self.config.permission),
+        });
+        if let Some(m) = &self.model {
+            params["model"] = json!(m);
+        }
+        if let Some(e) = &self.effort {
+            params["effort"] = json!(e);
+        }
+        self.send_request(Pending::TurnStart, "turn/start", params).await;
+    }
+
     async fn handle_command(&mut self, cmd: Command) {
         if !self.ready() && !matches!(cmd, Command::Approve { .. } | Command::SetModel { .. } | Command::SetPermission { .. }) {
             self.queue.push_back(cmd);
@@ -250,18 +265,15 @@ impl Driver {
                     self.send_request(Pending::TurnStart, method, params).await;
                     return;
                 }
-                let mut params = json!({
-                    "threadId": thread,
-                    "input": extras::turn_input(&text, &self.skills),
-                    "approvalPolicy": approval_policy_for(self.config.permission),
-                });
-                if let Some(m) = &self.model {
-                    params["model"] = json!(m);
-                }
-                if let Some(e) = &self.effort {
-                    params["effort"] = json!(e);
-                }
-                self.send_request(Pending::TurnStart, "turn/start", params).await;
+                let input = extras::turn_input(&text, &self.skills);
+                self.start_turn(thread, input).await;
+            }
+            Command::SendMessageWithImages { text, images } => {
+                let Some(thread) = self.thread_id.clone() else {
+                    return;
+                };
+                let input = extras::turn_input_with_images(&text, &self.skills, &images);
+                self.start_turn(thread, input).await;
             }
             Command::SetModel { model, effort } => {
                 self.model = Some(model.clone());

@@ -1,5 +1,9 @@
 //! Flat AgentDeck mini-avatars: six vector silhouettes with asymmetric ovoid eyes,
 //! a deterministic key → avatar mapping and a pure, GPUI-free animation state machine.
+//!
+//! Pseudo-3D: the flat silhouette is projected from a slightly domed shell and the eyes
+//! from a virtual frontal cap, both rotated by `(yaw, pitch)`. At rest the head looks
+//! three-quarter up-right; on hover it turns to face the user.
 
 use std::f32::consts::PI;
 
@@ -22,10 +26,26 @@ pub const IDLE_DURATION_MS: u64 = 700;
 pub const IDLE_GAZE_X_PX: f32 = 1.6;
 pub const IDLE_GAZE_Y_PX: f32 = 0.8;
 pub const IDLE_MAX_TILT_DEG: f32 = 2.2;
+/// Resting head turn: ~24° to the right.
+pub const REST_YAW: f32 = 0.42;
+/// Resting head pitch: ~13° up (negative looks up).
+pub const REST_PITCH: f32 = -0.22;
+pub const TURN_SMOOTH_MS: f32 = 150.0;
+pub const IDLE_YAW_RAD: f32 = 0.10;
+pub const IDLE_PITCH_RAD: f32 = 0.06;
+const HOVER_YAW_MAX: f32 = 0.30;
+const HOVER_PITCH_MAX: f32 = 0.20;
+/// Depth of the domed shell the silhouette is projected from, fraction of the size.
+const BODY_DOME: f32 = 0.18;
+/// Perspective distance, fraction of the size.
+const PERSPECTIVE_D: f32 = 3.2;
+/// Radius of the virtual frontal cap carrying the eyes, fraction of the size.
+const EYE_CAP_R: f32 = 0.48;
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const GAZE_SNAP_PX: f32 = 0.02;
+const TURN_SNAP_RAD: f32 = 0.001;
 const EYE_STEPS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -229,6 +249,31 @@ pub fn shape_polygons(kind: AvatarKind, size: f32, tilt_extra: f32) -> Vec<Vec<P
     }
 }
 
+/// Projects a silhouette vertex: lifted onto a light dome
+/// (`z = 0.18·size·√(1 − r²)`), rotated by yaw (around the vertical axis, positive turns
+/// right) then pitch (positive looks down), then drawn with perspective `d / (d − z')`.
+pub fn project_body_pt(p: Pt, size: f32, yaw: f32, pitch: f32) -> Pt {
+    let half = size / 2.0;
+    let (x, y) = (p.0 - half, p.1 - half);
+    let r2 = (x / half).powi(2) + (y / half).powi(2);
+    let z = BODY_DOME * size * (1.0 - r2).max(0.0).sqrt();
+    let (sy, cy) = yaw.sin_cos();
+    let (x1, z1) = (x * cy + z * sy, -x * sy + z * cy);
+    let (sp, cp) = pitch.sin_cos();
+    let (y2, z2) = (y * cp + z1 * sp, -y * sp + z1 * cp);
+    let d = PERSPECTIVE_D * size;
+    let f = d / (d - z2);
+    (half + x1 * f, half + y2 * f)
+}
+
+/// Silhouette polygons turned by the pose's yaw / pitch (still a flat fill).
+pub fn body_polygons(kind: AvatarKind, size: f32, pose: &AvatarPose) -> Vec<Vec<Pt>> {
+    shape_polygons(kind, size, pose.tilt_deg)
+        .into_iter()
+        .map(|poly| poly.into_iter().map(|p| project_body_pt(p, size, pose.yaw, pose.pitch)).collect())
+        .collect()
+}
+
 /// One eye: ovoid contour at `open = 1.0`, soft dash at `open = 0.0`, linear in between.
 fn eye_polygon(c: Pt, rx: f32, ry: f32, open: f32, open_deg: f32, closed_deg: f32) -> Vec<Pt> {
     let open = open.clamp(0.0, 1.0);
@@ -255,10 +300,17 @@ pub fn eye_polygons(kind: AvatarKind, size: f32, pose: &AvatarPose) -> [Vec<Pt>;
     let ecx = s / 2.0 + bx * s + pose.look_dx * scale;
     let ecy = s / 2.0 + by * s + pose.look_dy * scale;
     let gap = s * 0.195;
-    let left_c = (ecx - gap * 0.50, ecy + s * 0.005);
-    let right_c = (ecx + gap * 0.50, ecy - s * 0.012);
-    let (lrx, lry) = (s * 0.064, s * 0.096);
-    let (rrx, rry) = (s * 0.056, s * 0.084);
+    // Eyes sit on a frontal cap of radius R, ±eye_sep apart: they move faster than the
+    // silhouette (parallax) and narrow as they turn away (foreshortening).
+    let cap_r = EYE_CAP_R * s;
+    let eye_sep = (gap * 0.5 / cap_r).asin();
+    let (left_a, right_a) = (pose.yaw - eye_sep, pose.yaw + eye_sep);
+    let lift = cap_r * pose.pitch.sin();
+    let left_c = (ecx + cap_r * left_a.sin(), ecy + lift + s * 0.005);
+    let right_c = (ecx + cap_r * right_a.sin(), ecy + lift - s * 0.012);
+    let squash = |a: f32| a.cos().clamp(0.45, 1.0);
+    let (lrx, lry) = (s * 0.064 * squash(left_a), s * 0.096);
+    let (rrx, rry) = (s * 0.056 * squash(right_a), s * 0.084);
     let (left_scale, right_closed_deg) = if pose.winking {
         (1.0 + 0.04 * (1.0 - pose.right_open), 5.0 + tilt)
     } else {
@@ -280,11 +332,24 @@ pub struct AvatarPose {
     pub right_open: f32,
     pub tilt_deg: f32,
     pub winking: bool,
+    /// Head turn, radians (positive: right).
+    pub yaw: f32,
+    /// Head pitch, radians (negative: up).
+    pub pitch: f32,
 }
 
 impl Default for AvatarPose {
     fn default() -> Self {
-        Self { look_dx: 0.0, look_dy: 0.0, left_open: 1.0, right_open: 1.0, tilt_deg: 0.0, winking: false }
+        Self {
+            look_dx: 0.0,
+            look_dy: 0.0,
+            left_open: 1.0,
+            right_open: 1.0,
+            tilt_deg: 0.0,
+            winking: false,
+            yaw: REST_YAW,
+            pitch: REST_PITCH,
+        }
     }
 }
 
@@ -310,17 +375,35 @@ fn idle_hash(key: &str, count: u64) -> u64 {
     fnv1a64(&bytes)
 }
 
-/// Peak glance `(dx, dy)` and tilt of the idle motion `count`: signs and a 60–100 %
-/// amplitude drawn from the same hash, so each project glances its own way.
-fn idle_peak(key: &str, count: u64) -> (f32, f32, f32) {
+/// Peak of the idle motion `count`: glance `(dx, dy)`, tilt and head `(yaw, pitch)` swing
+/// around the rest pose. Signs and a 60–100 % amplitude come from the same hash, so each
+/// project moves its own way.
+fn idle_peak(key: &str, count: u64) -> IdlePeak {
     let h = idle_hash(key, count).rotate_left(17);
     let sign = |bit: u32| if h >> bit & 1 == 0 { 1.0 } else { -1.0 };
     let amp = 0.6 + 0.4 * ((h >> 8) % 101) as f32 / 100.0;
-    (
-        sign(0) * IDLE_GAZE_X_PX * amp,
-        sign(1) * IDLE_GAZE_Y_PX * amp,
-        sign(2) * IDLE_MAX_TILT_DEG * amp,
-    )
+    IdlePeak {
+        dx: sign(0) * IDLE_GAZE_X_PX * amp,
+        dy: sign(1) * IDLE_GAZE_Y_PX * amp,
+        tilt: sign(2) * IDLE_MAX_TILT_DEG * amp,
+        yaw: sign(3) * IDLE_YAW_RAD * amp,
+        pitch: sign(4) * IDLE_PITCH_RAD * amp,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct IdlePeak {
+    dx: f32,
+    dy: f32,
+    tilt: f32,
+    yaw: f32,
+    pitch: f32,
+}
+
+impl IdlePeak {
+    fn scaled(self, b: f32) -> Self {
+        Self { dx: self.dx * b, dy: self.dy * b, tilt: self.tilt * b, yaw: self.yaw * b, pitch: self.pitch * b }
+    }
 }
 
 /// `sin(π·t)` bump over `[0, 1)` of an animation started at `start` lasting `dur` ms.
@@ -334,6 +417,11 @@ pub struct AvatarAnimState {
     key: String,
     look: (f32, f32),
     target: (f32, f32),
+    /// Current head turn / pitch, eased toward `target_yaw` / `target_pitch`.
+    pub yaw: f32,
+    pub pitch: f32,
+    target_yaw: f32,
+    target_pitch: f32,
     blink_count: u64,
     pub next_blink_ms: u64,
     blink_start_ms: Option<u64>,
@@ -350,6 +438,10 @@ impl AvatarAnimState {
             key: key.to_string(),
             look: (0.0, 0.0),
             target: (0.0, 0.0),
+            yaw: REST_YAW,
+            pitch: REST_PITCH,
+            target_yaw: REST_YAW,
+            target_pitch: REST_PITCH,
             blink_count: 0,
             next_blink_ms: now_ms + blink_interval_ms(key, 0),
             blink_start_ms: None,
@@ -368,11 +460,16 @@ impl AvatarAnimState {
 
     pub fn set_hover_target(&mut self, dx: f32, dy: f32) {
         self.target = (dx.clamp(-GAZE_MAX_PX, GAZE_MAX_PX), dy.clamp(-GAZE_MAX_PX, GAZE_MAX_PX));
+        // Face the user, then follow the pointer slightly.
+        self.target_yaw = (dx / GAZE_MAX_PX * 0.28).clamp(-HOVER_YAW_MAX, HOVER_YAW_MAX);
+        self.target_pitch = (dy / GAZE_MAX_PX * 0.18).clamp(-HOVER_PITCH_MAX, HOVER_PITCH_MAX);
         self.hovering = true;
     }
 
     pub fn clear_hover(&mut self) {
         self.target = (0.0, 0.0);
+        self.target_yaw = REST_YAW;
+        self.target_pitch = REST_PITCH;
         self.hovering = false;
     }
 
@@ -391,6 +488,15 @@ impl AvatarAnimState {
         };
         step(&mut self.look.0, self.target.0);
         step(&mut self.look.1, self.target.1);
+        let turn_alpha = 1.0 - (-dt_ms.max(0.0) / TURN_SMOOTH_MS).exp();
+        let turn = |v: &mut f32, t: f32| {
+            *v += (t - *v) * turn_alpha;
+            if (t - *v).abs() < TURN_SNAP_RAD {
+                *v = t;
+            }
+        };
+        turn(&mut self.yaw, self.target_yaw);
+        turn(&mut self.pitch, self.target_pitch);
 
         match self.blink_start_ms {
             Some(start) if now_ms >= start + BLINK_DURATION_MS => {
@@ -415,6 +521,8 @@ impl AvatarAnimState {
         }
 
         self.look != self.target
+            || self.yaw != self.target_yaw
+            || self.pitch != self.target_pitch
             || self.blink_start_ms.is_some()
             || self.wink_start_ms.is_some()
             || self.idle_start_ms.is_some()
@@ -426,15 +534,14 @@ impl AvatarAnimState {
             .and_then(|s| bump(now_ms, s, BLINK_DURATION_MS))
             .map_or(1.0, |b| 1.0 - b);
         let wink = self.wink_start_ms.and_then(|s| bump(now_ms, s, WINK_DURATION_MS));
-        let (idle_dx, idle_dy, idle_tilt) = self
+        let idle = self
             .idle_start_ms
             .and_then(|s| bump(now_ms, s, IDLE_DURATION_MS))
-            .map_or((0.0, 0.0, 0.0), |b| {
-                let (dx, dy, tilt) = idle_peak(&self.key, self.idle_count);
-                (dx * b, dy * b, tilt * b)
-            });
-        // Hover owns the gaze; the click/send wink owns the tilt.
-        let (glance_dx, glance_dy) = if self.hovering { (0.0, 0.0) } else { (idle_dx, idle_dy) };
+            .map_or(IdlePeak::default(), |b| idle_peak(&self.key, self.idle_count).scaled(b));
+        // Hover owns the gaze and the head turn; the click/send wink owns the tilt.
+        let (glance_dx, glance_dy, swing_yaw, swing_pitch) =
+            if self.hovering { (0.0, 0.0, 0.0, 0.0) } else { (idle.dx, idle.dy, idle.yaw, idle.pitch) };
+        let idle_tilt = idle.tilt;
         AvatarPose {
             look_dx: (self.look.0 + glance_dx).clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
             look_dy: (self.look.1 + glance_dy).clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
@@ -442,6 +549,8 @@ impl AvatarAnimState {
             right_open: wink.map_or(blink_open, |b| blink_open.min(1.0 - b)).clamp(0.0, 1.0),
             tilt_deg: wink.map_or(idle_tilt, |b| WINK_MAX_TILT_DEG * b),
             winking: wink.is_some(),
+            yaw: self.yaw + swing_yaw,
+            pitch: self.pitch + swing_pitch,
         }
     }
 }
@@ -469,7 +578,7 @@ pub fn render(kind: AvatarKind, pose: AvatarPose) -> impl IntoElement {
         move |bounds, _, window, _| {
             let origin = bounds.origin;
             let body: Hsla = rgb(kind.hex()).into();
-            for poly in shape_polygons(kind, AVATAR_SIZE, pose.tilt_deg) {
+            for poly in body_polygons(kind, AVATAR_SIZE, &pose) {
                 paint_polygon(&poly, origin, body, window);
             }
             let eye: Hsla = rgb(EYE_COLOR).into();
@@ -674,5 +783,92 @@ mod tests {
         assert_eq!(end.tilt_deg, 0.0);
         assert!(!end.winking);
         assert_eq!(end.right_open, 1.0);
+    }
+
+    fn width(poly: &[Pt]) -> f32 {
+        let (min, max) = poly.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+        max - min
+    }
+
+    fn centroid(poly: &[Pt]) -> Pt {
+        let n = poly.len() as f32;
+        let (x, y) = poly.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0, y + p.1));
+        (x / n, y / n)
+    }
+
+    /// Steps 16 ms frames until the state stops requesting frames; returns the end time.
+    fn settle(st: &mut AvatarAnimState, mut now: u64) -> u64 {
+        for _ in 0..400 {
+            now += 16;
+            if !st.advance(now, 16.0) {
+                return now;
+            }
+        }
+        panic!("avatar never settled: {st:?}");
+    }
+
+    #[core::prelude::v1::test]
+    fn pseudo_3d_rest_is_top_right_and_hover_turns_face_on() {
+        // Rest pose: three-quarter, up and to the right.
+        let rest = AvatarPose::default();
+        assert_eq!((rest.yaw, rest.pitch), (REST_YAW, REST_PITCH));
+        assert!(rest.yaw > 0.0 && rest.pitch < 0.0);
+        let face = AvatarPose { yaw: 0.0, pitch: 0.0, ..rest };
+
+        for kind in AvatarKind::ALL {
+            let [rl, rr] = eye_polygons(kind, AVATAR_SIZE, &rest);
+            let [fl, fr] = eye_polygons(kind, AVATAR_SIZE, &face);
+            let (rlc, rrc, flc, frc) = (centroid(&rl), centroid(&rr), centroid(&fl), centroid(&fr));
+            // eyes shifted right and up at rest
+            assert!(rlc.0 + rrc.0 > flc.0 + frc.0, "{kind:?}");
+            assert!(rlc.1 + rrc.1 < flc.1 + frc.1, "{kind:?}");
+            // and narrower than face-on
+            assert!(width(&rr) < width(&fr), "{kind:?}");
+            assert!(width(&rl) + width(&rr) < width(&fl) + width(&fr), "{kind:?}");
+
+            // the silhouette is foreshortened and shifted right, but stays in the box
+            let body_rest = body_polygons(kind, AVATAR_SIZE, &rest);
+            let body_face = body_polygons(kind, AVATAR_SIZE, &face);
+            assert!(width(&body_rest[0]) < width(&body_face[0]), "{kind:?}");
+            assert!(centroid(&body_rest[0]).0 > centroid(&body_face[0]).0, "{kind:?}");
+            for p in body_rest.iter().flatten() {
+                assert!(p.0 > 0.0 && p.0 < AVATAR_SIZE && p.1 > 0.0 && p.1 < AVATAR_SIZE, "{kind:?} {p:?}");
+            }
+            // eyes travel farther than the body (parallax)
+            let eye_shift = (rlc.0 + rrc.0 - flc.0 - frc.0) / 2.0;
+            let body_shift = centroid(&body_rest[0]).0 - centroid(&body_face[0]).0;
+            assert!(eye_shift > body_shift, "{kind:?}");
+        }
+
+        let mut st = AvatarAnimState::new("/Users/me/Projects/MyAgentApp", 0);
+        st.next_blink_ms = u64::MAX;
+        st.next_idle_ms = u64::MAX;
+        let p = st.pose(0);
+        assert_eq!((p.yaw, p.pitch), (REST_YAW, REST_PITCH));
+        assert!(!st.advance(16, 16.0), "rest must not request frames");
+
+        // Hover with the pointer on the avatar: turn to face the user.
+        st.set_hover_target(0.0, 0.0);
+        assert!(st.advance(32, 16.0));
+        let turning = st.pose(32);
+        assert!(turning.yaw < REST_YAW && turning.yaw > 0.0, "{turning:?}");
+        let now = settle(&mut st, 32);
+        let p = st.pose(now);
+        assert_eq!((p.yaw, p.pitch), (0.0, 0.0));
+        assert!(!st.advance(now + 16, 16.0), "0-spin once face-on");
+
+        // Pointer tracking stays bounded.
+        st.set_hover_target(100.0, -100.0);
+        let now = settle(&mut st, now);
+        let p = st.pose(now);
+        assert_eq!((p.yaw, p.pitch), (0.30, -0.20));
+
+        // Leave: back to the rest pose, then 0-spin.
+        st.clear_hover();
+        let now = settle(&mut st, now);
+        let p = st.pose(now);
+        assert_eq!((p.yaw, p.pitch), (REST_YAW, REST_PITCH));
+        assert!(!st.advance(now + 16, 16.0));
+        assert_eq!(st.next_wake_ms(), u64::MAX);
     }
 }

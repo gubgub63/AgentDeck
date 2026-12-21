@@ -34,6 +34,26 @@ impl ClaudeBackend {
     }
 }
 
+/// Largest image file sent to Claude.
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Read an attached image off the async runtime, refusing files over [`MAX_IMAGE_BYTES`].
+async fn read_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let name = path.display();
+        let len = std::fs::metadata(&path)
+            .map_err(|e| format!("cannot read image {name}: {e}"))?
+            .len();
+        if len > MAX_IMAGE_BYTES {
+            return Err(format!("image {name} is larger than 20 MB, skipped"));
+        }
+        std::fs::read(&path).map_err(|e| format!("cannot read image {name}: {e}"))
+    })
+    .await
+    .map_err(|e| format!("image read task failed: {e}"))?
+}
+
 fn permission_mode(p: PermissionLevel) -> &'static str {
     match p {
         PermissionLevel::Ask => "default",
@@ -136,6 +156,26 @@ impl AgentBackend for ClaudeBackend {
                     Command::SendMessage(text) => {
                         let _ = ev_w.send(AgentEvent::TurnStarted);
                         parse::user_message_line(&text)
+                    }
+                    Command::SendMessageWithImages { text, images } => {
+                        let _ = ev_w.send(AgentEvent::TurnStarted);
+                        let mut blocks = Vec::with_capacity(images.len());
+                        for img in &images {
+                            match read_image(&img.path).await {
+                                Ok(bytes) => blocks.push((img.media_type.clone(), bytes)),
+                                Err(message) => {
+                                    let _ = ev_w.send(AgentEvent::Error { message });
+                                }
+                            }
+                        }
+                        if blocks.is_empty() && text.is_empty() {
+                            let _ = ev_w.send(AgentEvent::TurnCompleted {
+                                is_error: true,
+                                error: Some("no readable image to send".into()),
+                            });
+                            continue;
+                        }
+                        parse::user_message_with_images_line(&text, &blocks)
                     }
                     Command::Approve {
                         request_id,

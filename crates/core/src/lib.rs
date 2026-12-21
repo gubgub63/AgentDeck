@@ -4,7 +4,7 @@
 //! subscription), and exposes a session as two channels: commands in, events out.
 //! The UI only ever sees [`AgentEvent`]s and sends [`Command`]s.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -82,6 +82,8 @@ pub enum ApprovalDecision {
 pub enum Command {
     /// Start a new turn with this user message.
     SendMessage(String),
+    /// Start a new turn with this user message and attached images.
+    SendMessageWithImages { text: String, images: Vec<ImageAttachment> },
     /// Answer an [`AgentEvent::ApprovalRequested`].
     Approve { request_id: String, decision: ApprovalDecision },
     /// Stop the current turn.
@@ -140,6 +142,52 @@ pub enum AgentEvent {
     AvailableModels { models: Vec<ModelInfo> },
     /// The active model or effort changed.
     ModelChanged { model: String, effort: Option<String> },
+    /// How full the model's context window is after the latest request.
+    ContextUsage(ContextUsage),
+}
+
+/// Fallback context window when the agent does not report one.
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+
+/// Context window fill of the live conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    pub context_window: u64,
+}
+
+impl ContextUsage {
+    /// Window used for the ratio: the reported one, or [`DEFAULT_CONTEXT_WINDOW`] when 0.
+    pub fn window(&self) -> u64 {
+        if self.context_window == 0 { DEFAULT_CONTEXT_WINDOW } else { self.context_window }
+    }
+
+    /// Fill percentage, clamped to `0..=100`.
+    pub fn percent(&self) -> u8 {
+        let pct = (self.used_tokens as f64 / self.window() as f64 * 100.0).round();
+        pct.clamp(0.0, 100.0) as u8
+    }
+}
+
+/// An image attached to a user message (dropped into the composer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    pub path: PathBuf,
+    pub media_type: String,
+}
+
+/// MIME type of a supported image file, from its extension (case insensitive).
+pub fn image_media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -193,6 +241,8 @@ pub enum CompletionKind {
     McpPrompt,
     /// An MCP server (informational: shows its status).
     McpServer,
+    /// A file of the project, inserted as an `@path` mention.
+    File,
 }
 
 /// One entry of the composer's autocomplete menu.

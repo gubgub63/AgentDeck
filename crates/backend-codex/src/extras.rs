@@ -4,7 +4,8 @@
 //! Skills are invoked with `$name`; MCP servers are informational.
 
 use agentdeck_core::{
-    AgentKind, CompletionItem, CompletionKind, ModelInfo, Severity, UsageSnapshot, UsageWindow,
+    AgentKind, CompletionItem, CompletionKind, ImageAttachment, ModelInfo, Severity,
+    UsageSnapshot, UsageWindow,
 };
 use serde_json::{Value, json};
 
@@ -253,6 +254,22 @@ pub fn turn_input(text: &str, known: &[Skill]) -> Value {
     Value::Array(items)
 }
 
+/// [`turn_input`] plus one `localImage` item per attached image. An empty text item is
+/// dropped when images carry the message.
+pub fn turn_input_with_images(text: &str, known: &[Skill], images: &[ImageAttachment]) -> Value {
+    let mut items = match turn_input(text, known) {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+    if text.is_empty() && !images.is_empty() {
+        items.retain(|i| i["type"] != "text");
+    }
+    for img in images {
+        items.push(json!({"type": "localImage", "path": img.path.to_string_lossy()}));
+    }
+    Value::Array(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +398,31 @@ mod tests {
             json!({"type":"skill","name":"impeccable","path":"/s/impeccable/SKILL.md"})
         );
         assert_eq!(turn_input("plain", &known()).as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn turn_input_with_images_appends_local_image_items() {
+        let images = vec![
+            ImageAttachment {
+                path: "/tmp/shot.png".into(),
+                media_type: "image/png".into(),
+            },
+            ImageAttachment {
+                path: "/tmp/photo.jpg".into(),
+                media_type: "image/jpeg".into(),
+            },
+        ];
+        let v = turn_input_with_images("look $impeccable", &known(), &images);
+        let items = v.as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0], json!({"type":"text","text":"look $impeccable"}));
+        assert_eq!(items[1]["type"], "skill");
+        assert_eq!(items[2], json!({"type":"localImage","path":"/tmp/shot.png"}));
+        assert_eq!(items[3], json!({"type":"localImage","path":"/tmp/photo.jpg"}));
+
+        let only = turn_input_with_images("", &known(), &images[..1]);
+        assert_eq!(only, json!([{"type":"localImage","path":"/tmp/shot.png"}]));
+
+        assert_eq!(turn_input_with_images("plain", &known(), &[]), turn_input("plain", &known()));
     }
 }

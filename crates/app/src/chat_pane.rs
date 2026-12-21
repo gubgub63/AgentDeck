@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use agentdeck_core::{
-    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, ModelInfo, PermissionLevel,
-    SessionConfig, UsageSnapshot,
+    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, ImageAttachment, ModelInfo,
+    PermissionLevel, SessionConfig, UsageSnapshot, image_media_type,
 };
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
 use std::time::{Duration, Instant};
@@ -103,6 +103,13 @@ pub struct ChatPane {
     completions: Option<Vec<CompletionItem>>,
     /// Custom commands and skills found on disk (home and project), read at `begin`.
     local_completions: Vec<CompletionItem>,
+    /// Files of the project offered to `@` mentions (scanned in the background at `begin`).
+    project_files: Vec<CompletionItem>,
+    /// Root `project_files` was scanned from.
+    project_files_root: Option<PathBuf>,
+    _files_scan: Option<Task<()>>,
+    /// Images dropped on the pane, sent with the next message.
+    pending_images: Vec<ImageAttachment>,
     /// Highlighted row of the autocomplete popup.
     menu_sel: usize,
     /// Token whose popup was closed with Esc (stays closed until the token changes).
@@ -184,6 +191,10 @@ impl ChatPane {
             coalesce: None,
             completions: None,
             local_completions: Vec::new(),
+            project_files: Vec::new(),
+            project_files_root: None,
+            _files_scan: None,
+            pending_images: Vec::new(),
             menu_sel: 0,
             menu_dismissed: None,
             menu_scroll: ScrollHandle::new(),
@@ -281,6 +292,8 @@ impl ChatPane {
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
         let home = std::env::var_os("HOME").map(PathBuf::from);
         self.local_completions = slash::discover_local_commands(kind, home.as_deref(), Some(&project.path));
+        self.scan_project_files(project.path.clone(), cx);
+        self.pending_images.clear();
         self.models = default_models(kind);
         self.overlay = ComposerOverlay::Closed;
         self.expanded_groups.clear();
@@ -480,6 +493,7 @@ impl ChatPane {
         self.stop_dictation(cx);
         let text = self.input.read(cx).value().to_string();
         match bash::parse_composer(&text) {
+            ComposerLine::Empty if !self.pending_images.is_empty() => self.send_with_images(String::new(), window, cx),
             ComposerLine::Empty => {}
             ComposerLine::Bash { command } => {
                 if self.project.is_none() {
@@ -498,6 +512,13 @@ impl ChatPane {
             ComposerLine::Agent(text) => {
                 let Some(kind) = self.kind else { return };
                 if text.trim().is_empty() {
+                    if !self.pending_images.is_empty() {
+                        self.send_with_images(String::new(), window, cx);
+                    }
+                    return;
+                }
+                if !self.pending_images.is_empty() {
+                    self.send_with_images(text, window, cx);
                     return;
                 }
                 // AgentDeck commands and TUI-only ones never reach the CLI.
@@ -530,6 +551,73 @@ impl ChatPane {
                 cx.notify();
             }
         }
+    }
+
+    /// Send `text` with the dropped images (consumes them).
+    fn send_with_images(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind.is_none() || self.is_busy() || self.pending_images.is_empty() {
+            return;
+        }
+        self.clear_input(window, cx);
+        let images = std::mem::take(&mut self.pending_images);
+        let label = images_label(&text, &images);
+        self.send_command(Command::SendMessageWithImages { text, images });
+        self.transcript.push_user(label);
+        self.last_activity_ms = Some(crate::usage::now_ms());
+        self.sync_timer(cx);
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
+        if let Some(p) = &self.project {
+            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+        }
+        cx.notify();
+    }
+
+    /// Keep the dropped files that are supported images (deduplicated).
+    fn handle_external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if self.kind.is_none() {
+            return;
+        }
+        let mut added = false;
+        for path in paths.paths() {
+            let Some(media_type) = image_media_type(path) else { continue };
+            if self.pending_images.iter().any(|i| i.path == *path) {
+                continue;
+            }
+            self.pending_images.push(ImageAttachment { path: path.clone(), media_type: media_type.to_string() });
+            added = true;
+        }
+        if added {
+            cx.notify();
+        }
+    }
+
+    fn remove_pending_image(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.pending_images.len() {
+            self.pending_images.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// Index the project's files for `@` mentions without blocking the UI.
+    fn scan_project_files(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.project_files_root.as_ref() == Some(&root) {
+            return;
+        }
+        self.project_files.clear();
+        self.project_files_root = Some(root.clone());
+        let scan_root = root.clone();
+        let task = cx.background_spawn(async move { completion::scan_project_files(&scan_root, completion::MAX_PROJECT_FILES) });
+        self._files_scan = Some(cx.spawn(async move |this, cx| {
+            let files = task.await;
+            this.update(cx, |this, cx| {
+                if this.project_files_root.as_ref() == Some(&root) {
+                    this.project_files = files.into_iter().map(completion::file_item).collect();
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -849,6 +937,7 @@ impl ChatPane {
         self.conv_id = None;
         self.last_activity_ms = None;
         self.completions = None;
+        self.pending_images.clear();
         self.transcript = Transcript::default();
         self.conv_gen = self.conv_gen.wrapping_add(1);
         let conv_gen = self.conv_gen;
@@ -1003,9 +1092,16 @@ impl ChatPane {
         if self.menu_dismissed.as_ref().is_some_and(|(s, q)| *s == token.start && *q == token.query) {
             return None;
         }
-        // Natives and headless commands are listed at once, before the CLI answered.
-        let all = slash::merge_completions(kind, self.completions.as_deref(), &self.local_completions);
-        let items = completion::filter(&all, &token);
+        let items = if token.trigger == '@' {
+            // Files only; an empty list (scan still running) just shows "No match".
+            let mut files = completion::filter(&self.project_files, &token);
+            files.truncate(MAX_FILE_ROWS);
+            files
+        } else {
+            // Natives and headless commands are listed at once, before the CLI answered.
+            let all = slash::merge_completions(kind, self.completions.as_deref(), &self.local_completions);
+            completion::filter(&all, &token)
+        };
         let selected = self.menu_sel.min(items.len().saturating_sub(1));
         Some((token, Popup::Items { items, selected }))
     }
@@ -1553,7 +1649,7 @@ impl ChatPane {
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         let input_value = self.input.read(cx).value();
-        let has_text = !input_value.trim().is_empty();
+        let has_text = !input_value.trim().is_empty() || !self.pending_images.is_empty();
         let bash_line = matches!(bash::parse_composer(&input_value), ComposerLine::Bash { .. }) && self.project.is_some();
         let kind = self.kind;
         let model_name = self
@@ -1574,6 +1670,61 @@ impl ChatPane {
                 .child(ui::agent_logo(k, 14.))
                 .child(format!("{model_name} · {effort}"))
                 .child(icon("chevron-down").size_3())
+        });
+        let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
+            let pct = c.percent();
+            let color = if pct >= 90 {
+                theme::red()
+            } else if pct >= 75 {
+                theme::amber()
+            } else {
+                theme::text_muted()
+            };
+            let tip = format!("{} / {} tokens ({pct}%)", c.used_tokens, c.window());
+            div()
+                .id(("context-pill", self.index))
+                .flex_none()
+                .px_1p5()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(color)
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .child(format!("{pct}%"))
+        });
+        let image_chips = (!self.pending_images.is_empty()).then(|| {
+            div().w_full().h_flex().flex_wrap().gap_1().children(self.pending_images.iter().enumerate().map(|(i, img)| {
+                let name = img.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .max_w(px(220.))
+                    .h(px(22.))
+                    .pl_1p5()
+                    .pr_0p5()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::white(0.06))
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(theme::text_muted())
+                    .child(icon("image").size_3().flex_none())
+                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .id(("image-chip-remove", self.index * 1_000 + i))
+                            .flex_none()
+                            .size(px(16.))
+                            .rounded_full()
+                            .h_flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme::bg_hover()))
+                            .tooltip(ui::tip("Remove image"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_pending_image(i, cx)))
+                            .child(icon("x").size_3()),
+                    )
+            }))
         });
         let perm = composer_menu::permission_choice(self.permission);
         let perm_pill = ui::pill_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission)
@@ -1659,6 +1810,9 @@ impl ChatPane {
             .bg(theme::composer_fill())
             .border_1()
             .border_color(if self.focused { theme::border_strong() } else { theme::border() })
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
+            .children(image_chips)
             .child(div().w_full().min_h(px(22.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
             .when_some(blocked, |d, message| {
                 d.child(
@@ -1693,6 +1847,7 @@ impl ChatPane {
                             .h_flex()
                             .items_center()
                             .gap_1()
+                            .children(context_pill)
                             .children(model_pill)
                             .child(perm_pill)
                             .when(listening, |d| {
@@ -1814,6 +1969,8 @@ impl Render for ChatPane {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Focus)))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "tab" && ev.keystroke.modifiers.shift {
@@ -1913,6 +2070,19 @@ impl Render for ChatPane {
 }
 
 /// Fake autocomplete list for visual tests (`AGENTDECK_FAKE_USAGE=1`).
+/// Most `@` file rows rendered at once.
+const MAX_FILE_ROWS: usize = 100;
+
+/// Transcript line of a message sent with images.
+fn images_label(text: &str, images: &[ImageAttachment]) -> String {
+    let names: Vec<String> = images
+        .iter()
+        .map(|i| i.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| i.path.display().to_string()))
+        .collect();
+    let head = format!("[{} image{}: {}]", images.len(), if images.len() == 1 { "" } else { "s" }, names.join(", "));
+    if text.trim().is_empty() { head } else { format!("{head}\n{text}") }
+}
+
 fn fake_completions(kind: AgentKind) -> Vec<CompletionItem> {
     let item = |ck: CompletionKind, name: &str, hint: Option<&str>, desc: &str, status: Option<&str>| CompletionItem {
         kind: ck,

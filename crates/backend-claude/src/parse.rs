@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use agentdeck_core::{AgentEvent, ApprovalDecision, ApprovalRequest, CompletionItem};
+use agentdeck_core::{
+    AgentEvent, ApprovalDecision, ApprovalRequest, CompletionItem, ContextUsage,
+    DEFAULT_CONTEXT_WINDOW,
+};
 
 use crate::{completions, usage};
 use serde_json::{Value, json};
@@ -30,6 +33,8 @@ pub struct Mapper {
     /// Autocomplete items from `initialize` / `mcp_status`, re-sent in full on each answer.
     init_items: Vec<CompletionItem>,
     mcp_items: Vec<CompletionItem>,
+    /// Model context window, updated from `result.modelUsage.*.contextWindow`.
+    context_window: u64,
 }
 
 impl Mapper {
@@ -39,6 +44,7 @@ impl Mapper {
             pending,
             init_items: vec![],
             mcp_items: vec![],
+            context_window: DEFAULT_CONTEXT_WINDOW,
         }
     }
 
@@ -80,6 +86,11 @@ impl Mapper {
                     return out;
                 }
                 let ev = &v["event"];
+                if ev["type"] == "message_start"
+                    && let Some(used) = prompt_tokens(&ev["message"]["usage"])
+                {
+                    out.push(self.context_usage(used));
+                }
                 if ev["type"] == "content_block_delta"
                     && ev["delta"]["type"] == "text_delta"
                     && let Some(t) = ev["delta"]["text"].as_str()
@@ -93,6 +104,9 @@ impl Mapper {
             Some("assistant") => {
                 if !v.get("parent_tool_use_id").is_none_or(Value::is_null) {
                     return out;
+                }
+                if let Some(used) = prompt_tokens(&v["message"]["usage"]) {
+                    out.push(self.context_usage(used));
                 }
                 if let Some(blocks) = v["message"]["content"].as_array() {
                     let text: String = blocks
@@ -173,6 +187,21 @@ impl Mapper {
                 } else {
                     None
                 };
+                if let Some(window) = v["modelUsage"].as_object().and_then(|m| {
+                    m.values()
+                        .filter_map(|u| u["contextWindow"].as_u64())
+                        .find(|w| *w > 0)
+                }) {
+                    self.context_window = window;
+                }
+                let usage = &v["usage"];
+                let last = usage["iterations"]
+                    .as_array()
+                    .and_then(|it| it.last())
+                    .unwrap_or(usage);
+                if let Some(used) = prompt_tokens(last) {
+                    out.push(self.context_usage(used));
+                }
                 out.push(AgentEvent::TurnCompleted { is_error, error });
             }
             Some("control_response") => {
@@ -207,6 +236,28 @@ impl Mapper {
         }
         out
     }
+}
+
+impl Mapper {
+    fn context_usage(&self, used_tokens: u64) -> AgentEvent {
+        AgentEvent::ContextUsage(ContextUsage {
+            used_tokens,
+            context_window: self.context_window,
+        })
+    }
+}
+
+/// Tokens of the prompt sent to the model: `input + cache_creation + cache_read`.
+fn prompt_tokens(usage: &Value) -> Option<u64> {
+    let fields = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+    if !fields.iter().any(|f| usage[*f].is_u64()) {
+        return None;
+    }
+    Some(fields.iter().filter_map(|f| usage[*f].as_u64()).sum())
 }
 
 fn flatten_content(c: &Value) -> String {
@@ -245,6 +296,44 @@ fn summarize_input(tool: &str, input: &Value) -> String {
 
 pub fn user_message_line(text: &str) -> String {
     json!({"type":"user","message":{"role":"user","content":text}}).to_string()
+}
+
+/// User message with image blocks first, then the text block (omitted when empty).
+/// `images` holds `(media_type, raw bytes)`.
+pub fn user_message_with_images_line(text: &str, images: &[(String, Vec<u8>)]) -> String {
+    let mut content: Vec<Value> = images
+        .iter()
+        .map(|(media_type, bytes)| {
+            json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": base64_encode(bytes)},
+            })
+        })
+        .collect();
+    if !text.is_empty() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    json!({"type":"user","message":{"role":"user","content":content}}).to_string()
+}
+
+/// Standard base64 (RFC 4648) with `=` padding.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
 }
 
 pub fn control_request_line(request_id: &str, subtype: &str) -> String {
@@ -473,5 +562,69 @@ mod tests {
         .unwrap();
         assert_eq!(v["response"]["response"]["behavior"], "deny");
         assert_eq!(v["response"]["response"]["message"], "no");
+    }
+
+    #[test]
+    fn extracts_context_usage_from_assistant_and_result() {
+        let (evs, _) = run(include_str!(
+            "../../../docs/fixtures/claude-text-turn.jsonl"
+        ));
+        let usages: Vec<ContextUsage> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextUsage(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        // message_start, assistant, result
+        assert!(usages.len() >= 2);
+        assert!(usages.iter().all(|c| c.used_tokens == 42457));
+        assert_eq!(usages[0].context_window, DEFAULT_CONTEXT_WINDOW);
+        let last = usages.last().unwrap();
+        assert_eq!(last.used_tokens, 42457);
+        assert_eq!(last.context_window, 1_000_000);
+        // emitted before TurnCompleted so the UI has it when the turn ends
+        let pos_ctx = evs
+            .iter()
+            .rposition(|e| matches!(e, AgentEvent::ContextUsage(_)))
+            .unwrap();
+        let pos_done = evs
+            .iter()
+            .position(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+            .unwrap();
+        assert!(pos_ctx < pos_done);
+    }
+
+    #[test]
+    fn user_message_with_images_encodes_base64_blocks() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0x00]), "//4A");
+
+        let line = user_message_with_images_line(
+            "what is this?",
+            &[("image/png".into(), b"foobar".to_vec())],
+        );
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["role"], "user");
+        let content = v["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[0]["source"]["data"], "Zm9vYmFy");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "what is this?");
+
+        let only_image =
+            user_message_with_images_line("", &[("image/jpeg".into(), vec![1, 2, 3])]);
+        let v: Value = serde_json::from_str(&only_image).unwrap();
+        let content = v["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "image");
     }
 }

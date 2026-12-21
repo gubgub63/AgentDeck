@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
-use agentdeck_core::{AgentBackend, AgentEvent, AgentKind, SessionConfig, SessionHandle};
+use agentdeck_core::{AgentBackend, AgentEvent, AgentKind, ContextUsage, SessionConfig, SessionHandle};
 use agentdeck_store::TranscriptEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -160,6 +160,8 @@ pub struct Transcript {
     pub session_id: Option<String>,
     /// Last rate-limit info reported by the CLI, if any.
     pub rate_limit: Option<Value>,
+    /// Context window fill of the live conversation, once the agent reported it.
+    pub context: Option<ContextUsage>,
 }
 
 impl Default for Transcript {
@@ -171,6 +173,7 @@ impl Default for Transcript {
             model: None,
             session_id: None,
             rate_limit: None,
+            context: None,
         }
     }
 }
@@ -257,6 +260,7 @@ impl Transcript {
         match event {
             // Completions / models also mark a Starting session as ready (see below).
             AgentEvent::Usage(_) => {}
+            AgentEvent::ContextUsage(c) => self.context = Some(c),
             AgentEvent::ModelChanged { model, .. } => {
                 self.model = Some(model);
             }
@@ -573,5 +577,27 @@ mod tests {
         });
         assert_eq!(t.status, Status::Idle);
         assert!(matches!(&t.items[0], Item::Bash(_)));
+    }
+
+    #[test]
+    fn transcript_tracks_context_usage_and_percent_thresholds() {
+        let mut t = Transcript::default();
+        assert!(t.context.is_none());
+        t.apply(AgentEvent::ContextUsage(ContextUsage { used_tokens: 42_457, context_window: 1_000_000 }));
+        let c = t.context.expect("context recorded");
+        assert_eq!(c.used_tokens, 42_457);
+        assert_eq!(c.percent(), 4);
+        // latest report wins
+        t.apply(AgentEvent::ContextUsage(ContextUsage { used_tokens: 150_000, context_window: 200_000 }));
+        assert_eq!(t.context.unwrap().percent(), 75);
+        // clamp to 100
+        assert_eq!(ContextUsage { used_tokens: 500_000, context_window: 200_000 }.percent(), 100);
+        assert_eq!(ContextUsage { used_tokens: 0, context_window: 200_000 }.percent(), 0);
+        // window 0 falls back to 200k
+        let fallback = ContextUsage { used_tokens: 180_000, context_window: 0 };
+        assert_eq!(fallback.window(), 200_000);
+        assert_eq!(fallback.percent(), 90);
+        // a new session starts without context
+        assert!(Transcript::default().context.is_none());
     }
 }
