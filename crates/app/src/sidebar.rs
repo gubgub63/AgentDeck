@@ -28,7 +28,7 @@ const NOTE_ROW_H: f32 = 28.0;
 pub const SETTINGS_ROW_H: f32 = 30.0;
 pub const SETTINGS_MB: f32 = 8.0;
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
-const ACTION_SLOT_W: f32 = 44.0;
+const ACTION_SLOT_W: f32 = 72.0;
 
 /// Icon + label row of the top actions (New chat, Search).
 fn action_row(name: &str) -> Div {
@@ -286,7 +286,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .bottom_0()
                         .h_flex()
                         .items_center()
-                        .gap_0()
+                        .gap(px(2.))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -294,8 +294,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                                 cx.stop_propagation();
                             }),
                         )
-                        .child(quiet_action(new_chat_menu(pi, cx)))
-                        .child(quiet_action(project_menu(pi, cx))),
+                        .child(new_chat_menu(pi, cx))
+                        .child(project_menu(pi, cx)),
                 )
             });
 
@@ -553,21 +553,14 @@ fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         })
 }
 
-/// 20px hit target that keeps the row actions visually quiet.
-fn quiet_action(child: impl IntoElement) -> Div {
-    div().flex_none().size(px(20.)).h_flex().items_center().justify_center().child(child)
-}
-
 /// Per-project "+" : new conversation, Claude or Codex.
 fn new_chat_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let this = cx.entity().downgrade();
     Button::new(("project-new", pi))
         .ghost()
-        .xsmall()
-        .compact()
-        .rounded(px(theme::RADIUS_SM))
+        .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
-        .icon(icon("plus").size_3())
+        .icon(icon("plus"))
         .tooltip("New conversation")
         .dropdown_menu({
             let this = this.clone();
@@ -594,17 +587,15 @@ fn new_chat_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
         })
 }
 
-/// Per-project "…" menu: remove from the list.
+/// Per-project trash button; its menu confirms removing the project from the list.
 fn project_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let this = cx.entity().downgrade();
     Button::new(("project-menu", pi))
         .ghost()
-        .xsmall()
-        .compact()
-        .rounded(px(theme::RADIUS_SM))
+        .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
-        .icon(icon("ellipsis").size_3())
-        .tooltip("More")
+        .icon(icon("trash"))
+        .tooltip("Remove project")
         .dropdown_menu({
             let this = this.clone();
             move |menu, _, _| {
