@@ -39,6 +39,32 @@ pub struct Project {
     pub path: PathBuf,
 }
 
+/// How a file differs from where the session started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One file touched during a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: String,
+    pub kind: ChangeKind,
+    /// Lines added / removed; `None` when git has no count (binary file).
+    pub adds: Option<u32>,
+    pub dels: Option<u32>,
+}
+
+/// What a session changed in the code, computed by the app while the session runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub files: Vec<FileChange>,
+    /// One short line on what was done.
+    pub recap: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub agent: AgentKind,
@@ -53,6 +79,9 @@ pub struct ConversationSummary {
     /// The history file this was read from, when known.
     #[serde(default)]
     pub source: PathBuf,
+    /// Files changed during the session; `None` when never computed (older chats, no git).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SessionSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +259,9 @@ impl Store {
             existing.updated_at_ms = existing.updated_at_ms.max(conv.updated_at_ms);
             if !conv.source.as_os_str().is_empty() {
                 existing.source = conv.source;
+            }
+            if conv.summary.is_some() {
+                existing.summary = conv.summary;
             }
         } else {
             if is_placeholder_title(&conv.title) {
@@ -482,6 +514,7 @@ mod tests {
             title: "started in AgentDeck".into(),
             updated_at_ms: 1_700_000_000_000,
             source: PathBuf::new(),
+            summary: None,
         };
         store.upsert_conversation(app_chat.clone()).unwrap();
         let listed = store.conversations_for(&proj);
@@ -555,6 +588,7 @@ mod tests {
                 title: "Keep".into(),
                 updated_at_ms: 2,
                 source: PathBuf::new(),
+                summary: None,
             })
             .unwrap();
         store
@@ -565,6 +599,7 @@ mod tests {
                 title: "Drop".into(),
                 updated_at_ms: 1,
                 source: PathBuf::new(),
+                summary: None,
             })
             .unwrap();
         save_bash_sidecar(&state, "drop-me", br#"[{"id":"b1"}]"#).unwrap();
@@ -577,6 +612,41 @@ mod tests {
         assert_eq!(reopened.conversations_for(&proj)[0].id, "keep-me");
         assert!(!state_dir(&state).join("bash/drop-me.json").exists());
         assert_eq!(std::fs::read_to_string(&claude).unwrap(), "cli\n");
+    }
+
+    #[test]
+    fn session_summary_persists_and_old_state_still_loads() {
+        let t = TempDir::new("summary");
+        let proj = t.0.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let state = t.0.join("state.json");
+        let mut store = Store::open_at(&state).unwrap();
+        let conv = |summary| ConversationSummary {
+            agent: AgentKind::Claude,
+            id: "c1".into(),
+            cwd: proj.clone(),
+            title: "Chat".into(),
+            updated_at_ms: 1,
+            source: PathBuf::new(),
+            summary,
+        };
+        store.upsert_conversation(conv(None)).unwrap();
+        assert_eq!(store.conversations_for(&proj)[0].summary, None);
+        let summary = SessionSummary {
+            files: vec![FileChange { path: "a.rs".into(), kind: ChangeKind::Added, adds: Some(3), dels: None }],
+            recap: "did it".into(),
+        };
+        store.upsert_conversation(conv(Some(summary.clone()))).unwrap();
+        // A later record without a summary must not erase the stored one.
+        store.upsert_conversation(conv(None)).unwrap();
+        let reopened = Store::open_at(&state).unwrap();
+        assert_eq!(reopened.conversations_for(&proj)[0].summary, Some(summary));
+
+        // State files written before the field existed still deserialize.
+        let old = r#"{"projects":[],"conversations":[{"agent":"claude","id":"x","cwd":"/p","title":"t","updated_at_ms":1}]}"#;
+        std::fs::write(&state, old).unwrap();
+        let loaded = Store::open_at(&state).unwrap();
+        assert!(!loaded.recovered_from_corrupt());
     }
 
     #[test]

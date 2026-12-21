@@ -316,6 +316,7 @@ impl ChatPane {
             title: self.title(),
             updated_at_ms: self.last_activity_ms.unwrap_or_else(crate::usage::now_ms),
             source: PathBuf::new(),
+            summary: None,
         })
     }
 
