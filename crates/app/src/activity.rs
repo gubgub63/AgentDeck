@@ -149,12 +149,7 @@ pub fn live_activity_label(
     Some("Thinking…".into())
 }
 
-/// Master live row: idle / listening -> `None`; thinking, writing or a tool -> a label.
-pub fn master_live_activity_label(thinking: bool, writing: bool, tool: Option<&str>) -> Option<String> {
-    master_live_activity(thinking, writing, tool).map(|a| a.label)
-}
-
-/// Same derivation as [`master_live_activity_label`], as a full activity row.
+/// Master live row: idle / listening -> `None`; thinking, writing or a tool -> an activity.
 pub fn master_live_activity(thinking: bool, writing: bool, tool: Option<&str>) -> Option<Activity> {
     if let Some(name) = tool.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(Activity {
@@ -371,21 +366,20 @@ mod tests {
 
     #[test]
     fn master_idle_has_no_activity_label() {
-        assert_eq!(master_live_activity_label(false, false, None), None);
-        assert_eq!(master_live_activity_label(false, false, Some("")), None);
-        assert_eq!(master_live_activity_label(false, false, Some("   ")), None);
         assert_eq!(master_live_activity(false, false, None), None);
+        assert_eq!(master_live_activity(false, false, Some("")), None);
+        assert_eq!(master_live_activity(false, false, Some("   ")), None);
     }
 
     #[test]
     fn master_thinking_writing_and_tools_have_labels() {
-        assert_eq!(master_live_activity_label(true, false, None).as_deref(), Some("Thinking…"));
-        assert_eq!(master_live_activity_label(false, true, None).as_deref(), Some("Writing…"));
-        assert_eq!(master_live_activity_label(true, true, None).as_deref(), Some("Writing…"));
-        let reading = master_live_activity_label(true, false, Some("Read")).unwrap();
+        assert_eq!(master_live_activity(true, false, None).unwrap().label, "Thinking…");
+        assert_eq!(master_live_activity(false, true, None).unwrap().label, "Writing…");
+        assert_eq!(master_live_activity(true, true, None).unwrap().label, "Writing…");
+        let reading = master_live_activity(true, false, Some("Read")).unwrap().label;
         assert!(!reading.is_empty());
         assert_eq!(reading, "Reading…");
-        let working = master_live_activity_label(false, false, Some("Bash")).unwrap();
+        let working = master_live_activity(false, false, Some("Bash")).unwrap().label;
         assert!(!working.is_empty());
         assert_eq!(master_live_activity(true, false, None).unwrap().phase, Phase::Thinking);
         assert_eq!(master_live_activity(false, true, None).unwrap().phase, Phase::Writing);
