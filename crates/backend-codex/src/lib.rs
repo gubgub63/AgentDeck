@@ -17,7 +17,7 @@ pub struct CodexBackend {
 }
 
 impl CodexBackend {
-    fn resolve_bin(&self) -> PathBuf {
+    pub fn resolve_bin(&self) -> PathBuf {
         self.bin
             .clone()
             .or_else(|| std::env::var_os("AGENTDECK_CODEX_BIN").map(PathBuf::from))
@@ -68,6 +68,78 @@ async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapsh
     let stdin = child.stdin.take().expect("piped stdin");
     let lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let result = fetch_usage_handshake(stdin, lines, fetched_at_ms).await;
+    let _ = child.kill().await;
+    result
+}
+
+/// ChatGPT browser login through the official `account/login/start` RPC (for CLIs whose
+/// `codex login` needs a TTY). Opens `authUrl` with `open` and waits for
+/// `account/login/completed`. Codex itself stores the credentials; AgentDeck never sees them.
+pub async fn login_via_app_server(bin: PathBuf) -> anyhow::Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let cwd = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("app-server")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot spawn {}: {e}", bin.display()))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut reqs: rpc::Requests<()> = Default::default();
+    let init = reqs.request(
+        (),
+        "initialize",
+        serde_json::json!({"clientInfo": {"name": "agentdeck", "title": "AgentDeck", "version": env!("CARGO_PKG_VERSION")}}),
+    );
+    stdin.write_all(format!("{init}\n").as_bytes()).await?;
+    stdin.flush().await?;
+    let result = async {
+        loop {
+            let Some(l) = lines.next_line().await? else {
+                anyhow::bail!("codex exited before answering initialize");
+            };
+            if let Some(rpc::Incoming::Response { id: 1, result }) = rpc::parse_line(&l) {
+                result.map_err(|e| anyhow::anyhow!("initialize failed: {}", e.message))?;
+                break;
+            }
+        }
+        let mut out = format!("{}\n", rpc::notification("initialized", None));
+        out.push_str(&reqs.request((), "account/login/start", serde_json::json!({"type": "chatgpt"})));
+        out.push('\n');
+        stdin.write_all(out.as_bytes()).await?;
+        stdin.flush().await?;
+        loop {
+            let Some(l) = lines.next_line().await? else {
+                anyhow::bail!("codex exited before the login completed");
+            };
+            match rpc::parse_line(&l) {
+                Some(rpc::Incoming::Response { id: 2, result }) => {
+                    let v = result.map_err(|e| anyhow::anyhow!("account/login/start failed: {}", e.message))?;
+                    let url = v
+                        .get("authUrl")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("account/login/start: no authUrl"))?;
+                    tokio::process::Command::new("open").arg(url).status().await?;
+                }
+                Some(rpc::Incoming::Notification { method, params }) if method == "account/login/completed" => {
+                    return if params.get("success").and_then(serde_json::Value::as_bool) == Some(true) {
+                        Ok(())
+                    } else {
+                        let err = params.get("error").and_then(serde_json::Value::as_str).unwrap_or("login failed");
+                        Err(anyhow::anyhow!("{err}"))
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    .await;
     let _ = child.kill().await;
     result
 }

@@ -24,7 +24,7 @@ pub struct ClaudeBackend {
 }
 
 impl ClaudeBackend {
-    fn bin(&self) -> PathBuf {
+    pub fn bin(&self) -> PathBuf {
         self.claude_bin
             .clone()
             .or_else(|| std::env::var_os("AGENTDECK_CLAUDE_BIN").map(PathBuf::from))

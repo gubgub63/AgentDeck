@@ -15,15 +15,55 @@ pub enum SyncState {
     Unavailable,
 }
 
+/// Why limits are unavailable, read from the backend error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnavailableKind {
+    NotLoggedIn,
+    BinaryNotFound,
+    Other,
+}
+
+/// Classify a `fetch_usage` / session error message (case-insensitive).
+pub fn classify_usage_error(err: &str) -> UnavailableKind {
+    let e = err.to_lowercase();
+    const MISSING: [&str; 4] = ["failed to spawn", "cannot spawn", "no such file or directory", "enoent"];
+    const AUTH: [&str; 6] = [
+        "not a subscription login",
+        "authentication required",
+        "not logged in",
+        "please run /login",
+        "unauthorized",
+        "unauthenticated",
+    ];
+    if MISSING.iter().any(|m| e.contains(m)) {
+        UnavailableKind::BinaryNotFound
+    } else if AUTH.iter().any(|m| e.contains(m)) {
+        UnavailableKind::NotLoggedIn
+    } else {
+        UnavailableKind::Other
+    }
+}
+
 #[derive(Default)]
 pub struct AgentUsage {
     pub snapshot: Option<UsageSnapshot>,
     /// Why the last fetch failed. Kept even when a stale snapshot is still shown.
     pub error: Option<String>,
     pub loading: bool,
+    /// A `login` / `logout` CLI run is in progress for this agent.
+    pub auth_busy: bool,
 }
 
 impl AgentUsage {
+    /// Why limits are missing, when there is no snapshot and the last fetch failed.
+    pub fn unavailable_kind(&self) -> Option<UnavailableKind> {
+        if self.snapshot.is_some() {
+            return None;
+        }
+        self.error.as_deref().map(classify_usage_error)
+    }
+
+
     pub fn sync_state(&self, now_ms: i64) -> SyncState {
         if self.loading {
             return SyncState::Syncing;
@@ -132,6 +172,19 @@ impl UsageModel {
             .filter_map(|k| self.get(*k).snapshot.as_ref())
             .flat_map(|s| s.windows.iter().filter_map(|w| w.resets_at_ms))
             .min()
+    }
+
+    pub fn set_auth_busy(&mut self, kind: AgentKind, busy: bool, cx: &mut gpui_kit::Context<Self>) {
+        self.slot(kind).auth_busy = busy;
+        cx.notify();
+    }
+
+    /// Forget the limits of an agent (after logout: the old account's quotas no longer apply).
+    pub fn reset(&mut self, kind: AgentKind, cx: &mut gpui_kit::Context<Self>) {
+        let slot = self.slot(kind);
+        slot.snapshot = None;
+        slot.error = None;
+        cx.notify();
     }
 
     pub fn fail(&mut self, kind: AgentKind, reason: String, cx: &mut gpui_kit::Context<Self>) {
@@ -252,6 +305,7 @@ mod tests {
             snapshot: Some(snap(AgentKind::Claude, Some("max"), vec![("5h", 10.0)], 0)),
             error: Some("timeout".into()),
             loading: false,
+            auth_busy: false,
         };
         assert_eq!(u.sync_state(1_000), SyncState::Stale);
         u.error = None;
@@ -265,6 +319,21 @@ mod tests {
         u.error = None;
         u.snapshot = Some(snap(AgentKind::Claude, None, vec![("5h", 1.0)], 0));
         assert_eq!(u.sync_state(16 * 60_000), SyncState::Stale);
+    }
+
+    #[test]
+    fn classify_usage_error_distinguishes_auth_missing_cli_and_other() {
+        use UnavailableKind::*;
+        assert_eq!(classify_usage_error("get_usage: no rate limits available (not a subscription login?)"), NotLoggedIn);
+        assert_eq!(
+            classify_usage_error("rateLimits/read failed: codex account authentication required to read rate limits"),
+            NotLoggedIn
+        );
+        assert_eq!(classify_usage_error("Not logged in · Please run /login"), NotLoggedIn);
+        assert_eq!(classify_usage_error("failed to spawn claude (claude): No such file or directory (os error 2)"), BinaryNotFound);
+        assert_eq!(classify_usage_error("cannot spawn codex: entity not found"), BinaryNotFound);
+        assert_eq!(classify_usage_error("claude get_usage timed out"), Other);
+        assert_eq!(classify_usage_error("codex rateLimits/read timed out"), Other);
     }
 
     #[test]

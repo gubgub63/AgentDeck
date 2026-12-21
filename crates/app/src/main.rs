@@ -1,5 +1,6 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
 
+mod auth;
 mod bash;
 mod changes;
 mod chat_pane;
@@ -7,6 +8,7 @@ mod completion;
 mod composer_menu;
 mod data;
 mod dictation;
+mod env;
 mod git;
 mod logos;
 mod messages;
@@ -14,6 +16,7 @@ mod palette;
 mod session;
 mod settings;
 mod sidebar;
+mod slash;
 mod theme;
 mod transcript;
 mod working;
@@ -31,6 +34,8 @@ use workspace::{
 };
 
 fn main() {
+    // First: later threads and child processes must see the login shell's PATH.
+    env::hydrate();
     logos::init();
     settings::load_startup();
     // Create the runtime up front: backends need it, and a failure should be immediate.

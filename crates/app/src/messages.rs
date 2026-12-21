@@ -526,7 +526,7 @@ impl ChatPane {
                 .font_family(theme::MONO)
                 .text_size(px(11.5))
                 .text_color(theme::text_faint())
-                .child(format!("────────  {text}  ────────"))
+                .child(div().min_w_0().text_center().child(format!("────────  {text}  ────────")))
                 .into_any_element(),
             Item::Approval { request_id, tool, description, state } => {
                 if *state == ApprovalState::Pending {
@@ -535,19 +535,40 @@ impl ChatPane {
                     self.render_approval(ix, request_id, tool, description, *state, cx)
                 }
             }
-            Item::Error(msg) => div()
-                .h_flex()
-                .items_start()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded(px(10.))
-                .bg(theme::red().opacity(0.09))
-                .text_size(px(theme::TEXT_UI))
-                .text_color(theme::red())
-                .child(icon("circle-alert").size_4().flex_none().mt(px(1.)))
-                .child(div().flex_1().min_w_0().child(SharedString::from(msg.clone())))
-                .into_any_element(),
+            Item::Error(msg) => {
+                let banner = div()
+                    .h_flex()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(theme::red().opacity(0.09))
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(theme::red())
+                    .child(icon("circle-alert").size_4().flex_none().mt(px(1.)))
+                    .child(div().flex_1().min_w_0().child(SharedString::from(msg.clone())));
+                // Auth failure: one click runs the provider login.
+                let login = self.kind.filter(|_| {
+                    crate::usage::classify_usage_error(msg) == crate::usage_sync::UnavailableKind::NotLoggedIn
+                });
+                match login {
+                    Some(kind) => {
+                        let busy = self.usage.read(cx).get(kind).auth_busy;
+                        div()
+                            .v_flex()
+                            .gap_1p5()
+                            .child(banner)
+                            .child(crate::usage::login_button(("error-login", ix), busy).when(!busy, |d| {
+                                d.on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(crate::chat_pane::PaneEvent::Login(kind))
+                                }))
+                            }))
+                            .into_any_element()
+                    }
+                    None => banner.into_any_element(),
+                }
+            }
             Item::Bash(run) => self.render_bash(ix, run, cx),
         }
     }

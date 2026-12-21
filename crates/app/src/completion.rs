@@ -132,7 +132,6 @@ fn status_color(status: &str) -> Hsla {
 
 /// What the popup shows.
 pub enum Popup {
-    Loading,
     Items { items: Vec<CompletionItem>, selected: usize },
 }
 
@@ -173,7 +172,6 @@ pub fn popup(
     };
 
     match state {
-        Popup::Loading => shell.child(note("Loading commands…")),
         Popup::Items { items, .. } if items.is_empty() => shell.child(note("No match")),
         Popup::Items { items, selected } => {
             let mut list = div().id(("completion-list", pane)).v_flex().gap_px().max_h(px(ROW_H * MAX_ROWS as f32)).overflow_y_scroll().track_scroll(scroll);

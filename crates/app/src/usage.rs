@@ -12,10 +12,10 @@ use gpui_kit::*;
 
 use crate::theme;
 use crate::ui;
-use crate::usage_sync::AgentUsage;
+use crate::usage_sync::{AgentUsage, UnavailableKind};
 use crate::workspace::Workspace;
 
-pub use crate::usage_sync::{fake_enabled, fake_snapshot, now_ms, KINDS, SyncState, UsageModel};
+pub use crate::usage_sync::{classify_usage_error, fake_enabled, fake_snapshot, now_ms, KINDS, SyncState, UsageModel};
 
 pub const FOOTER_PAD_Y: f32 = 10.0;
 pub const FOOTER_GAP: f32 = 6.0;
@@ -46,7 +46,11 @@ fn local_reset(ms: i64) -> String {
 }
 
 fn resets_in(ms: i64) -> String {
-    let mins = ((ms - now_ms()) / 60_000).max(0);
+    resets_in_at(ms, now_ms())
+}
+
+fn resets_in_at(ms: i64, now: i64) -> String {
+    let mins = ((ms - now) / 60_000).max(0);
     match mins {
         0 => "now".into(),
         1..=59 => format!("{mins}m"),
@@ -96,6 +100,50 @@ fn tightest(u: &AgentUsage) -> Option<&UsageWindow> {
     u.snapshot.as_ref().and_then(|s| s.tightest())
 }
 
+/// Text of `/usage` for one agent: plan and windows, or why they are missing.
+pub fn format_usage_summary(kind: AgentKind, u: &AgentUsage, now: i64) -> String {
+    let name = theme::agent_name(kind);
+    match &u.snapshot {
+        Some(s) if !s.windows.is_empty() => {
+            let mut parts = vec![match &s.plan {
+                Some(plan) => format!("{name} · plan {plan}"),
+                None => name.to_string(),
+            }];
+            for w in &s.windows {
+                let mut part = format!("{} {}%", w.label, w.used_percent.round() as i32);
+                if let Some(r) = w.resets_at_ms {
+                    part.push_str(&format!(" (reset dans {})", resets_in_at(r, now)));
+                }
+                parts.push(part);
+            }
+            if u.error.is_some() {
+                parts.push(format!("mis à jour il y a {} min", ((now - s.fetched_at_ms) / 60_000).max(0)));
+            }
+            parts.join(" · ")
+        }
+        _ if u.loading => format!("{name} : lecture des quotas…"),
+        _ => match u.error.as_deref().map(classify_usage_error) {
+            Some(UnavailableKind::NotLoggedIn) => format!("{name} : non connecté. Tapez /login pour vous connecter."),
+            Some(UnavailableKind::BinaryNotFound) => {
+                format!("{name} : CLI introuvable. Installez-la puis relancez AgentDeck.")
+            }
+            Some(UnavailableKind::Other) => {
+                format!("{name} : quotas indisponibles ({})", crate::session::one_line(u.error.as_deref().unwrap_or(""), 100))
+            }
+            None => format!("{name} : aucun quota signalé."),
+        },
+    }
+}
+
+/// Footer text and color when no percentage is known.
+fn footer_status(u: &AgentUsage) -> (&'static str, Hsla) {
+    match u.unavailable_kind() {
+        Some(UnavailableKind::NotLoggedIn) => ("Sign in", theme::amber()),
+        Some(UnavailableKind::BinaryNotFound) => ("Missing CLI", theme::text_faint()),
+        _ => ("Offline", theme::text_faint()),
+    }
+}
+
 // ---- sidebar footer ---------------------------------------------------------------------
 
 fn window_pct(u: &AgentUsage, label: &str) -> Option<f32> {
@@ -127,10 +175,15 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         };
         let five = window_pct(u, "5h").map(|p| format!("5h {}%", p.round() as i32));
         let seven = window_pct(u, "7d").map(|p| format!("7d {}%", p.round() as i32));
+        let mut values_color = theme::text_faint();
         let values = match (five, seven, top) {
             (Some(a), Some(b), _) => format!("{a} · {b}"),
             (_, _, Some(w)) => format!("{}%", w.used_percent.round() as i32),
-            _ if matches!(state, SyncState::Unavailable) => "Offline".into(),
+            _ if matches!(state, SyncState::Unavailable) => {
+                let (label, color) = footer_status(u);
+                values_color = color;
+                label.into()
+            }
             _ => "—".into(),
         };
         let stale = matches!(state, SyncState::Stale);
@@ -164,7 +217,7 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                             div()
                                 .font_family(theme::MONO)
                                 .text_size(px(11.5))
-                                .text_color(theme::text_faint())
+                                .text_color(values_color)
                                 .child(values),
                         ),
                 )
@@ -210,7 +263,40 @@ fn window_row(w: &UsageWindow) -> impl IntoElement {
         )
 }
 
-fn agent_section(kind: AgentKind, u: &AgentUsage) -> impl IntoElement {
+/// Compact "Se connecter" button (spinner + "Connexion…" while a login runs).
+pub fn login_button(id: impl Into<ElementId>, busy: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h_flex()
+        .items_center()
+        .gap_1p5()
+        .h(px(24.))
+        .px_2p5()
+        .flex_none()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .text_size(px(theme::TEXT_SMALL))
+        .font_weight(FontWeight::MEDIUM)
+        .when(busy, |d| {
+            d.bg(theme::white(0.06))
+                .text_color(theme::text_muted())
+                .child(div().size(px(12.)).child(Spinner::new().xsmall()))
+                .child("Connexion…")
+        })
+        .when(!busy, |d| {
+            d.cursor_pointer()
+                .bg(theme::primary())
+                .text_color(theme::on_primary())
+                .hover(|d| d.opacity(0.85))
+                .child("Se connecter")
+        })
+}
+
+fn agent_section(
+    kind: AgentKind,
+    u: &AgentUsage,
+    on_login: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let unavailable = u.unavailable_kind();
     let mut col = div().v_flex().gap_2().child(
         div()
             .h_flex()
@@ -230,11 +316,13 @@ fn agent_section(kind: AgentKind, u: &AgentUsage) -> impl IntoElement {
                 )
             })
             .child({
-                let label = match u.sync_state(now_ms()) {
-                    SyncState::Fresh => "Fresh",
-                    SyncState::Syncing => "Syncing",
-                    SyncState::Stale => "Stale",
-                    SyncState::Unavailable => "Unavailable",
+                let label = match (u.sync_state(now_ms()), unavailable) {
+                    (SyncState::Fresh, _) => "Fresh",
+                    (SyncState::Syncing, _) => "Syncing",
+                    (SyncState::Stale, _) => "Stale",
+                    (SyncState::Unavailable, Some(UnavailableKind::NotLoggedIn)) => "Not logged in",
+                    (SyncState::Unavailable, Some(UnavailableKind::BinaryNotFound)) => "Missing CLI",
+                    (SyncState::Unavailable, _) => "Unavailable",
                 };
                 div()
                     .text_size(px(theme::TEXT_TINY))
@@ -262,6 +350,23 @@ fn agent_section(kind: AgentKind, u: &AgentUsage) -> impl IntoElement {
                 );
             }
         }
+        _ if !u.loading && unavailable == Some(UnavailableKind::NotLoggedIn) => {
+            let busy = u.auth_busy;
+            col = col.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(theme::text_faint())
+                            .child(format!("Connectez {} pour voir vos quotas", theme::agent_name(kind))),
+                    )
+                    .child(login_button(("usage-login", kind as usize), busy).when(!busy, |d| d.on_click(on_login))),
+            );
+        }
         _ => {
             let reason = if u.loading {
                 "Loading…".to_string()
@@ -286,8 +391,16 @@ fn agent_section(kind: AgentKind, u: &AgentUsage) -> impl IntoElement {
 
 /// Floating card above the footer (absolute inside the sidebar).
 pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let claude_login = cx.listener(|this: &mut Workspace, _: &ClickEvent, window, cx| {
+        this.run_auth(AgentKind::Claude, crate::auth::AuthAction::Login, None, window, cx)
+    });
+    let codex_login = cx.listener(|this: &mut Workspace, _: &ClickEvent, window, cx| {
+        this.run_auth(AgentKind::Codex, crate::auth::AuthAction::Login, None, window, cx)
+    });
     let model = ws.usage.read(cx);
     let busy = KINDS.iter().any(|k| model.get(*k).loading);
+    let claude = agent_section(AgentKind::Claude, model.get(AgentKind::Claude), claude_login);
+    let codex = agent_section(AgentKind::Codex, model.get(AgentKind::Codex), codex_login);
     div()
         .id("usage-card")
         .absolute()
@@ -323,7 +436,49 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(cx))),
                 ),
         )
-        .child(agent_section(AgentKind::Claude, model.get(AgentKind::Claude)))
+        .child(claude)
         .child(div().h(px(1.)).bg(theme::border()))
-        .child(agent_section(AgentKind::Codex, model.get(AgentKind::Codex)))
+        .child(codex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentdeck_core::UsageSnapshot;
+
+    #[core::prelude::v1::test]
+    fn format_usage_summary_for_slash_usage() {
+        let now = 1_000_000_000;
+        let window = |label: &str, used: f32, mins: i64| UsageWindow {
+            label: label.into(),
+            used_percent: used,
+            resets_at_ms: Some(now + mins * 60_000),
+            severity: Severity::Normal,
+        };
+        let ok = AgentUsage {
+            snapshot: Some(UsageSnapshot {
+                agent: AgentKind::Claude,
+                plan: Some("max".into()),
+                windows: vec![window("5h", 43.2, 130), window("7d", 95.0, 60)],
+                fetched_at_ms: now,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_usage_summary(AgentKind::Claude, &ok, now),
+            "Claude · plan max · 5h 43% (reset dans 2h 10m) · 7d 95% (reset dans 1h)"
+        );
+
+        let logged_out = AgentUsage {
+            error: Some("rateLimits/read failed: codex account authentication required to read rate limits".into()),
+            ..Default::default()
+        };
+        let text = format_usage_summary(AgentKind::Codex, &logged_out, now);
+        assert!(text.starts_with("Codex") && text.contains("non connecté") && text.contains("/login"), "{text}");
+        assert!(!text.contains("$0"), "{text}");
+
+        let missing = AgentUsage { error: Some("failed to spawn claude (claude): No such file or directory".into()), ..Default::default() };
+        let text = format_usage_summary(AgentKind::Claude, &missing, now);
+        assert!(text.contains("CLI introuvable") && !text.contains("/login"), "{text}");
+    }
 }

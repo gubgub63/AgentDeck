@@ -37,6 +37,27 @@ fn sandbox_for(p: PermissionLevel) -> &'static str {
     }
 }
 
+/// `app-server` request for a Codex slash command typed in the composer, if it has one.
+fn slash_rpc(text: &str, thread: &str) -> Option<(&'static str, Value)> {
+    let rest = text.trim().strip_prefix('/')?;
+    let (word, args) = match rest.find(char::is_whitespace) {
+        Some(i) => (&rest[..i], rest[i..].trim()),
+        None => (rest, ""),
+    };
+    match word.to_lowercase().as_str() {
+        "compact" => Some(("thread/compact/start", json!({"threadId": thread}))),
+        "review" => {
+            let target = if args.is_empty() {
+                json!({"type": "uncommittedChanges"})
+            } else {
+                json!({"type": "custom", "instructions": args})
+            };
+            Some(("review/start", json!({"threadId": thread, "target": target})))
+        }
+        _ => None,
+    }
+}
+
 pub fn start(bin: PathBuf, config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let mut child = tokio::process::Command::new(&bin)
         .arg("app-server")
@@ -205,6 +226,11 @@ impl Driver {
                 let Some(thread) = self.thread_id.clone() else {
                     return;
                 };
+                // `/compact` and `/review` have dedicated RPCs; never send them as a prompt.
+                if let Some((method, params)) = slash_rpc(&text, &thread) {
+                    self.send_request(Pending::TurnStart, method, params).await;
+                    return;
+                }
                 let mut params = json!({"threadId": thread, "input": extras::turn_input(&text, &self.skills)});
                 if let Some(m) = &self.model {
                     params["model"] = json!(m);

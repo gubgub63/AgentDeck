@@ -14,6 +14,7 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::auth::{AuthAction, AuthOutcome};
 use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::changes::{self, ChangesState};
 use crate::data;
@@ -91,6 +92,8 @@ pub struct Workspace {
     pub palette_sel: usize,
     pub settings_open: bool,
     pub alpha_slider: Entity<SliderState>,
+    /// Panes waiting for `/usage`: the summary is posted once that agent's fetch ends.
+    usage_waiters: Vec<(WeakEntity<ChatPane>, AgentKind)>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -118,6 +121,11 @@ impl Workspace {
                 PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
                 PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
                 PaneEvent::GitDirty => this.reload_changes(cx),
+                PaneEvent::Login(kind) => this.run_auth(*kind, AuthAction::Login, Some(pane.downgrade()), window, cx),
+                PaneEvent::Logout(kind) => this.run_auth(*kind, AuthAction::Logout, Some(pane.downgrade()), window, cx),
+                PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),
+                PaneEvent::OpenSettings => this.open_settings(window, cx),
+                PaneEvent::ToggleChanges => this.toggle_changes(cx),
             }));
             panes.push(pane);
         }
@@ -182,6 +190,7 @@ impl Workspace {
             palette_sel: 0,
             settings_open: false,
             alpha_slider,
+            usage_waiters: Vec::new(),
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -456,6 +465,7 @@ impl Workspace {
                     u.merge(usage::fake_snapshot(kind), cx);
                 }
             });
+            self.flush_usage_waiters(None, cx);
             return;
         }
         let started = self.usage.update(cx, |u, _| u.try_begin_refresh());
@@ -463,29 +473,120 @@ impl Workspace {
             return;
         }
         for kind in usage::KINDS {
-            self.usage.update(cx, |u, cx| u.set_loading(kind, cx));
-            let task = crate::session::runtime().spawn(async move {
-                match kind {
-                    AgentKind::Claude => ClaudeBackend::default().fetch_usage().await,
-                    AgentKind::Codex => CodexBackend::default().fetch_usage().await,
-                }
-            });
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                this.update(cx, |ws, cx| {
-                    ws.usage.update(cx, |u, cx| {
-                        match result {
-                            Ok(Ok(snap)) => u.merge(snap, cx),
-                            Ok(Err(e)) => u.fail(kind, format!("{e:#}"), cx),
-                            Err(e) => u.fail(kind, e.to_string(), cx),
-                        }
-                        u.finish_one_refresh();
-                    })
-                })
-                .ok();
-            })
-            .detach();
+            self.fetch_usage_kind(kind, true, cx);
         }
+    }
+
+    /// Fetch one agent's limits. `counted` fetches belong to a `refresh_usage` round.
+    fn fetch_usage_kind(&mut self, kind: AgentKind, counted: bool, cx: &mut Context<Self>) {
+        self.usage.update(cx, |u, cx| u.set_loading(kind, cx));
+        let task = crate::session::runtime().spawn(async move {
+            match kind {
+                AgentKind::Claude => ClaudeBackend::default().fetch_usage().await,
+                AgentKind::Codex => CodexBackend::default().fetch_usage().await,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |ws, cx| {
+                ws.usage.update(cx, |u, cx| {
+                    match result {
+                        Ok(Ok(snap)) => u.merge(snap, cx),
+                        Ok(Err(e)) => u.fail(kind, format!("{e:#}"), cx),
+                        Err(e) => u.fail(kind, e.to_string(), cx),
+                    }
+                    if counted {
+                        u.finish_one_refresh();
+                    }
+                });
+                ws.flush_usage_waiters(Some(kind), cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `/usage`: refresh, then post the summary in `pane` (at once when nothing is in flight).
+    fn show_usage(&mut self, kind: AgentKind, pane: WeakEntity<ChatPane>, cx: &mut Context<Self>) {
+        self.usage_waiters.push((pane, kind));
+        self.refresh_usage(cx);
+        if !self.usage.read(cx).get(kind).loading {
+            self.flush_usage_waiters(Some(kind), cx);
+        }
+    }
+
+    fn flush_usage_waiters(&mut self, kind: Option<AgentKind>, cx: &mut Context<Self>) {
+        let (ready, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.usage_waiters).into_iter().partition(|(_, k)| kind.is_none_or(|kind| *k == kind));
+        self.usage_waiters = keep;
+        for (pane, k) in ready {
+            let text = usage::format_usage_summary(k, self.usage.read(cx).get(k), usage::now_ms());
+            pane.update(cx, |p, cx| p.push_notice(text, cx)).ok();
+        }
+    }
+
+    /// Run `login` / `logout` of the official CLI. `origin` gets the progress notices
+    /// (the focused pane when the card's button was used).
+    pub fn run_auth(
+        &mut self,
+        kind: AgentKind,
+        action: AuthAction,
+        origin: Option<WeakEntity<ChatPane>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage.read(cx).get(kind).auth_busy {
+            return;
+        }
+        self.usage.update(cx, |u, cx| u.set_auth_busy(kind, true, cx));
+        let target = origin.unwrap_or_else(|| self.panes[self.focused].downgrade());
+        let name = theme::agent_name(kind);
+        let start = match action {
+            AuthAction::Login => format!("Connexion à {name}… terminez dans le navigateur."),
+            AuthAction::Logout => format!("Déconnexion de {name}…"),
+        };
+        target.update(cx, |p, cx| p.push_notice(start, cx)).ok();
+        let task = crate::session::runtime().spawn(crate::auth::run(kind, action));
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await.unwrap_or_else(|e| AuthOutcome::Failed(e.to_string()));
+            this.update_in(cx, |ws, window, cx| ws.finish_auth(kind, action, outcome, target, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn finish_auth(
+        &mut self,
+        kind: AgentKind,
+        action: AuthAction,
+        outcome: AuthOutcome,
+        target: WeakEntity<ChatPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.usage.update(cx, |u, cx| u.set_auth_busy(kind, false, cx));
+        let name = theme::agent_name(kind);
+        let notice = match (action, outcome) {
+            (AuthAction::Login, AuthOutcome::Done) => {
+                self.fetch_usage_kind(kind, false, cx);
+                for pane in self.panes.clone() {
+                    if pane.read(cx).needs_restart_after_login(kind) {
+                        pane.update(cx, |p, cx| p.restart_session(window, cx));
+                    }
+                }
+                format!("Connecté à {name}. Quotas actualisés.")
+            }
+            (AuthAction::Login, AuthOutcome::OpenedTerminal) => {
+                format!("Terminez la connexion à {name} dans Terminal, puis tapez /usage.")
+            }
+            (AuthAction::Logout, AuthOutcome::Done | AuthOutcome::OpenedTerminal) => {
+                self.usage.update(cx, |u, cx| u.reset(kind, cx));
+                self.fetch_usage_kind(kind, false, cx);
+                format!("Déconnecté de {name}.")
+            }
+            (AuthAction::Login, AuthOutcome::Failed(e)) => format!("Connexion à {name} échouée : {e}"),
+            (AuthAction::Logout, AuthOutcome::Failed(e)) => format!("Déconnexion de {name} échouée : {e}"),
+        };
+        target.update(cx, |p, cx| p.push_notice(notice, cx)).ok();
     }
 
     pub fn toggle_usage(&mut self, cx: &mut Context<Self>) {

@@ -29,6 +29,8 @@ use crate::composer_menu::{
 use crate::dictation::{self, Dictation};
 use crate::messages::TranscriptView;
 use crate::session::{ApprovalState, BashRun, BashStatus, Item, Status, Transcript};
+use crate::slash::{self, NativeCommand, SlashRoute};
+use crate::usage_sync::UnavailableKind;
 use crate::usage::UsageModel;
 use crate::ui::{self, icon};
 use crate::working::WorkingIndicator;
@@ -50,6 +52,16 @@ pub enum PaneEvent {
     OpenChanges(String),
     /// Git-relevant events: tool results, turn completed, Codex diffs.
     GitDirty,
+    /// `/login` or the inline "Se connecter" button.
+    Login(AgentKind),
+    /// `/logout`.
+    Logout(AgentKind),
+    /// `/usage`: refresh the limits, then show them in this pane.
+    ShowUsage(AgentKind),
+    /// `/settings`, `/theme`.
+    OpenSettings,
+    /// `/diff`.
+    ToggleChanges,
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -63,9 +75,8 @@ pub struct ChatPane {
     pub(crate) project: Option<Project>,
     /// Project the empty pane offers to start a session in (the sidebar selection).
     pub suggested: Option<Project>,
-    /// Subscription limits (the composer shows the agent's ring).
-    #[allow(dead_code)]
-    usage: Entity<UsageModel>,
+    /// Subscription limits and login state of both agents.
+    pub(crate) usage: Entity<UsageModel>,
     /// When the running turn started (drives the "Working 12s" line).
     pub(crate) turn_started: Option<Instant>,
     _ticker: Option<Task<()>>,
@@ -480,16 +491,28 @@ impl ChatPane {
                 }
             }
             ComposerLine::Agent(text) => {
-                if self.kind.is_none() || self.is_busy() {
-                    return;
-                }
+                let Some(kind) = self.kind else { return };
                 if text.trim().is_empty() {
                     return;
                 }
-                self.input.update(cx, |s, cx| {
-                    s.set_value("", window, cx);
-                    s.set_placeholder(FOLLOW_UP, window, cx);
-                });
+                // AgentDeck commands and TUI-only ones never reach the CLI.
+                match slash::parse_slash_command(&text, kind) {
+                    SlashRoute::Native(cmd) => {
+                        self.clear_input(window, cx);
+                        self.run_native(cmd, kind, window, cx);
+                        return;
+                    }
+                    SlashRoute::UnsupportedInteractive { hint, .. } => {
+                        self.clear_input(window, cx);
+                        self.push_notice(hint, cx);
+                        return;
+                    }
+                    SlashRoute::ForwardToCli | SlashRoute::NotSlash => {}
+                }
+                if self.is_busy() {
+                    return;
+                }
+                self.clear_input(window, cx);
                 self.send_command(Command::SendMessage(text.clone()));
                 self.transcript.push_user(text);
                 self.last_activity_ms = Some(crate::usage::now_ms());
@@ -502,6 +525,123 @@ impl ChatPane {
                 cx.notify();
             }
         }
+    }
+
+    fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(FOLLOW_UP, window, cx);
+        });
+    }
+
+    /// Centered notice in this pane's transcript.
+    pub fn push_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.transcript.items.push(Item::SystemNotice(text));
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
+        cx.notify();
+    }
+
+    fn run_native(&mut self, cmd: NativeCommand, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            NativeCommand::Login => cx.emit(PaneEvent::Login(kind)),
+            NativeCommand::Logout => cx.emit(PaneEvent::Logout(kind)),
+            NativeCommand::Usage => cx.emit(PaneEvent::ShowUsage(kind)),
+            NativeCommand::Status => {
+                let text = self.status_text(kind, cx);
+                self.push_notice(text, cx);
+            }
+            NativeCommand::NewChat => {
+                if let Some(project) = self.project.clone() {
+                    self.begin(kind, project, None, window, cx);
+                }
+            }
+            NativeCommand::Model(None) => {
+                self.overlay = ComposerOverlay::Model;
+                cx.notify();
+            }
+            NativeCommand::Model(Some(name)) => match self.find_model(&name) {
+                Some(id) => self.pick_model(id, cx),
+                None => {
+                    let list = self.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>().join(", ");
+                    self.push_notice(format!("Modèle « {name} » inconnu. Disponibles : {list}"), cx);
+                }
+            },
+            NativeCommand::Permissions(None) => {
+                self.overlay = ComposerOverlay::Permission;
+                cx.notify();
+            }
+            NativeCommand::Permissions(Some(arg)) => match slash::permission_arg(&arg) {
+                Some(level) => {
+                    self.set_permission(level, cx);
+                    self.push_notice(format!("Permission : {}", composer_menu::permission_choice(level).label), cx);
+                }
+                None => self.push_notice(format!("Mode « {arg} » inconnu. Choix : ask, auto-edit, plan"), cx),
+            },
+            NativeCommand::Plan => {
+                self.set_permission(PermissionLevel::Plan, cx);
+                self.push_notice("Permission : Plan".into(), cx);
+            }
+            NativeCommand::Settings => cx.emit(PaneEvent::OpenSettings),
+            NativeCommand::Diff => cx.emit(PaneEvent::ToggleChanges),
+            NativeCommand::Help => {
+                let text = slash::help_text(kind, self.completions.as_deref());
+                self.push_notice(text, cx);
+            }
+        }
+    }
+
+    /// Model id matching what the user typed after `/model` (id, display name or short name).
+    fn find_model(&self, name: &str) -> Option<String> {
+        let q = name.trim().to_lowercase();
+        let exact = self.models.iter().find(|m| {
+            m.id.to_lowercase() == q || m.display_name.to_lowercase() == q || short_model(&m.id).to_lowercase() == q
+        });
+        exact
+            .or_else(|| self.models.iter().find(|m| m.id.to_lowercase().contains(&q) || m.display_name.to_lowercase().contains(&q)))
+            .map(|m| m.id.clone())
+    }
+
+    /// `/status` line: provider, auth, model / effort, permission, session, folder.
+    fn status_text(&self, kind: AgentKind, cx: &App) -> String {
+        let u = self.usage.read(cx).get(kind);
+        let auth = match u.unavailable_kind() {
+            _ if u.snapshot.is_some() => "connecté",
+            Some(UnavailableKind::NotLoggedIn) => "non connecté (/login)",
+            Some(UnavailableKind::BinaryNotFound) => "CLI introuvable",
+            _ if u.loading => "vérification…",
+            _ => "statut inconnu",
+        };
+        let model = self.transcript.model.as_deref().map(short_model).unwrap_or_else(|| "défaut".into());
+        let session = self.session_id().unwrap_or_else(|| "—".into());
+        let folder = self.project.as_ref().map(|p| p.path.display().to_string()).unwrap_or_else(|| "—".into());
+        format!(
+            "{} · {auth} · modèle {model} ({}) · permission {} · session {session} · {folder}",
+            theme::agent_name(kind),
+            self.effort,
+            composer_menu::permission_choice(self.permission).label
+        )
+    }
+
+    /// The pane failed on auth (or never got its session info): worth restarting after a login.
+    pub fn needs_restart_after_login(&self, kind: AgentKind) -> bool {
+        self.kind == Some(kind) && !self.is_busy() && (self.has_auth_error() || self.completions.is_none())
+    }
+
+    fn has_auth_error(&self) -> bool {
+        self.transcript
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Error(e) if crate::usage::classify_usage_error(e) == UnavailableKind::NotLoggedIn))
+    }
+
+    /// Restart the session so `initialize` (models, commands) runs with the new login. A
+    /// conversation that failed on auth restarts fresh; a healthy one is resumed.
+    pub fn restart_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(kind), Some(project)) = (self.kind, self.project.clone()) else { return };
+        let has_user = self.transcript.items.iter().any(|i| matches!(i, Item::User(_)));
+        let conv = (has_user && !self.has_auth_error()).then(|| self.conversation_record()).flatten();
+        self.begin(kind, project, conv, window, cx);
     }
 
     /// Debug hook (AGENTDECK_AUTOSEND): send a message without the UI.
@@ -843,7 +983,7 @@ impl ChatPane {
 
     /// The popup to show right now, with the token it completes.
     fn menu(&self, window: &Window, cx: &App) -> Option<(Token, Popup)> {
-        self.kind?;
+        let kind = self.kind?;
         let input = self.input.read(cx);
         if !input.focus_handle(cx).is_focused(window) {
             return None;
@@ -853,15 +993,11 @@ impl ChatPane {
         if self.menu_dismissed.as_ref().is_some_and(|(s, q)| *s == token.start && *q == token.query) {
             return None;
         }
-        let popup = match &self.completions {
-            None => Popup::Loading,
-            Some(all) => {
-                let items = completion::filter(all, &token);
-                let selected = self.menu_sel.min(items.len().saturating_sub(1));
-                Popup::Items { items, selected }
-            }
-        };
-        Some((token, popup))
+        // Natives and headless commands are listed at once, before the CLI answered.
+        let all = slash::merge_completions(kind, self.completions.as_deref());
+        let items = completion::filter(&all, &token);
+        let selected = self.menu_sel.min(items.len().saturating_sub(1));
+        Some((token, Popup::Items { items, selected }))
     }
 
     /// Items the keyboard can act on (menu open and non-empty).
