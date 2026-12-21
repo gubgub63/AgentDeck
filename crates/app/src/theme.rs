@@ -9,12 +9,15 @@ use agentdeck_core::AgentKind;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+use crate::settings::UserBubbleColor;
+
 // ---- metrics ------------------------------------------------------------------------------
 
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const RADIUS_CARD: f32 = 12.0;
 pub const RADIUS_COMPOSER: f32 = 14.0;
+pub const RADIUS_USER_BUBBLE: f32 = 14.;
 /// Height of the integrated titlebar band (traffic lights live inside it).
 pub const TOPBAR_H: f32 = 44.0;
 pub const CONTENT_MAX_W: f32 = 760.0;
@@ -51,7 +54,6 @@ pub struct Palette {
     pub bg_pane: Hsla,
     pub bg_chat: Hsla,
     pub bg_surface: Hsla,
-    pub bg_user_bubble: Hsla,
     pub bg_elevated: Hsla,
     pub bg_hover: Hsla,
     pub bg_selected: Hsla,
@@ -93,7 +95,6 @@ fn dark_palette() -> Palette {
         // washing out `text_primary`.
         bg_chat: rgba(46, 44, 40, 0.55),
         bg_surface: hex(0x1E1D1A),
-        bg_user_bubble: hex(0x252420),
         bg_elevated: hex(0x272622),
         bg_hover: rgba(255, 255, 255, 0.055),
         bg_selected: rgba(255, 255, 255, 0.095),
@@ -123,7 +124,6 @@ fn light_palette() -> Palette {
         bg_pane: rgba(252, 251, 249, 0.98),
         bg_chat: rgba(248, 246, 242, 0.58),
         bg_surface: hex(0xF5F4F0),
-        bg_user_bubble: hex(0xECEAE4),
         bg_elevated: hex(0xFFFFFF),
         bg_hover: rgba(20, 19, 17, 0.045),
         bg_selected: rgba(20, 19, 17, 0.08),
@@ -221,9 +221,6 @@ pub fn bg_field() -> Hsla {
 pub fn bg_surface() -> Hsla {
     current().bg_surface
 }
-pub fn bg_user_bubble() -> Hsla {
-    current().bg_user_bubble
-}
 pub fn bg_raised() -> Hsla {
     current().bg_elevated
 }
@@ -286,6 +283,49 @@ pub fn red() -> Hsla {
 }
 pub fn blue() -> Hsla {
     current().agent_codex
+}
+
+// ---- user message bubble ----------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BubbleStyle {
+    pub fill: Hsla,
+    pub border: Hsla,
+    pub swatch: Hsla,
+}
+
+/// Accent of a bubble preset, `(dark, light)`. `None` for « Sans bulle ».
+fn bubble_accent(c: UserBubbleColor) -> Option<(u32, u32)> {
+    match c {
+        UserBubbleColor::None => None,
+        UserBubbleColor::Neutral => Some((0x827F78, 0x78756E)),
+        UserBubbleColor::RustRed => Some((0xD9442A, 0xCC361E)),
+        UserBubbleColor::Blue => Some((0x4A8FE7, 0x2D76E0)),
+        UserBubbleColor::Amber => Some((0xD98A2B, 0xC47010)),
+        UserBubbleColor::Green => Some((0x34A867, 0x1C9150)),
+        UserBubbleColor::Violet => Some((0x946CE8, 0x7C4EDC)),
+    }
+}
+
+/// Translucent tint + hairline border so the native blur stays visible underneath.
+/// `None` keeps the bubble-less rendering.
+pub fn user_bubble_style(c: UserBubbleColor, dark: bool) -> Option<BubbleStyle> {
+    let (d, l) = bubble_accent(c)?;
+    let swatch = hex(if dark { d } else { l });
+    let (fill_a, border_a) = if dark { (0.14, 0.36) } else { (0.10, 0.30) };
+    Some(BubbleStyle { fill: swatch.opacity(fill_a), border: swatch.opacity(border_a), swatch })
+}
+
+pub fn user_bubble_label(c: UserBubbleColor) -> &'static str {
+    match c {
+        UserBubbleColor::None => "Sans bulle",
+        UserBubbleColor::Neutral => "Neutre",
+        UserBubbleColor::RustRed => "Rouge Rust",
+        UserBubbleColor::Blue => "Bleu",
+        UserBubbleColor::Amber => "Ambre",
+        UserBubbleColor::Green => "Vert",
+        UserBubbleColor::Violet => "Violet",
+    }
 }
 
 pub fn agent_color(kind: AgentKind) -> Hsla {
@@ -371,10 +411,16 @@ pub fn apply(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bg_surface, composer_fill, is_dark};
+    use super::{
+        bg_surface, bubble_accent, composer_fill, dark_palette, hex, is_dark, light_palette, user_bubble_label,
+        user_bubble_style,
+    };
+    use crate::settings::{UserBubbleColor, USER_BUBBLE_ORDER};
+    use gpui_kit::Hsla;
 
     #[test]
     fn composer_fill_tracks_chat_transparency_including_opaque() {
+        let _guard = crate::settings::test_lock();
         crate::settings::set_chat_alpha_for_test(Some(1.0));
         let opaque = composer_fill();
         assert_eq!(opaque.a, 1.0);
@@ -385,5 +431,84 @@ mod tests {
         crate::settings::set_chat_alpha_for_test(None);
         let restored = composer_fill();
         assert!((restored.a - crate::settings::lot_a_alpha(is_dark())).abs() < 0.001);
+    }
+
+    fn channels(c: Hsla) -> [f32; 3] {
+        let rgb = c.to_rgb();
+        [rgb.r, rgb.g, rgb.b]
+    }
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
+    }
+
+    #[test]
+    fn bubble_alphas_dark_and_light() {
+        for c in USER_BUBBLE_ORDER.into_iter().filter(|c| *c != UserBubbleColor::None) {
+            let (d, l) = bubble_accent(c).unwrap();
+            for (dark, accent, fill_a, border_a) in [(true, d, 0.14, 0.36), (false, l, 0.10, 0.30)] {
+                let s = user_bubble_style(c, dark).unwrap();
+                let want = channels(hex(accent));
+                assert!((s.fill.a - fill_a).abs() < 0.001, "{c:?} dark={dark} fill a={}", s.fill.a);
+                assert!((s.border.a - border_a).abs() < 0.001, "{c:?} dark={dark} border a={}", s.border.a);
+                assert_eq!(s.swatch.a, 1.0);
+                assert!(close(channels(s.fill), want), "{c:?} dark={dark} fill hue");
+                assert!(close(channels(s.border), want), "{c:?} dark={dark} border hue");
+                assert!(close(channels(s.swatch), want), "{c:?} dark={dark} swatch");
+            }
+        }
+        assert_eq!(channels(user_bubble_style(UserBubbleColor::RustRed, true).unwrap().swatch), channels(hex(0xD9442A)));
+        assert!(close(channels(user_bubble_style(UserBubbleColor::Blue, false).unwrap().swatch), channels(hex(0x2D76E0))));
+    }
+
+    #[test]
+    fn none_has_no_bubble() {
+        assert_eq!(user_bubble_style(UserBubbleColor::None, true), None);
+        assert_eq!(user_bubble_style(UserBubbleColor::None, false), None);
+    }
+
+    #[test]
+    fn order_and_labels() {
+        let labels: Vec<&str> = USER_BUBBLE_ORDER.iter().map(|c| user_bubble_label(*c)).collect();
+        assert_eq!(labels, ["Sans bulle", "Neutre", "Rouge Rust", "Bleu", "Ambre", "Vert", "Violet"]);
+        assert_eq!(
+            USER_BUBBLE_ORDER,
+            [
+                UserBubbleColor::None,
+                UserBubbleColor::Neutral,
+                UserBubbleColor::RustRed,
+                UserBubbleColor::Blue,
+                UserBubbleColor::Amber,
+                UserBubbleColor::Green,
+                UserBubbleColor::Violet,
+            ]
+        );
+    }
+
+    fn over(top: Hsla, base: [f32; 3]) -> [f32; 3] {
+        let t = channels(top);
+        [0, 1, 2].map(|i| t[i] * top.a + base[i] * (1. - top.a))
+    }
+
+    fn luminance(c: [f32; 3]) -> f32 {
+        let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    }
+
+    fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn rust_red_text_contrast_aaa() {
+        for p in [dark_palette(), light_palette()] {
+            // `bg_chat` laid down opaque, then the translucent RustRed fill on top.
+            let base = channels(p.bg_chat);
+            let fill = user_bubble_style(UserBubbleColor::RustRed, p.dark).unwrap().fill;
+            let bg = over(fill, base);
+            let ratio = contrast(channels(p.text_primary), bg);
+            assert!(ratio >= 7.0, "dark={} contrast {ratio:.2}", p.dark);
+        }
     }
 }

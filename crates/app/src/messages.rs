@@ -12,9 +12,23 @@ use gpui_kit::*;
 
 use crate::chat_pane::ChatPane;
 use crate::session::{self, ApprovalState, BashStatus, Item, Status, ToolState};
+use crate::settings::{self, UserBubbleColor};
 use crate::transcript::{self, Row, TranscriptSnapshot};
 use crate::ui::{self, icon};
 use crate::theme;
+
+/// Bubble around a sent message. The only place the preset style is applied
+/// (transcript and the settings preview). « Sans bulle » leaves `el` untouched.
+pub(crate) fn user_bubble(el: Div, c: UserBubbleColor, dark: bool) -> Div {
+    el.when_some(theme::user_bubble_style(c, dark), |d, s| {
+        d.px(px(14.))
+            .py(px(10.))
+            .rounded(px(theme::RADIUS_USER_BUBBLE))
+            .bg(s.fill)
+            .border_1()
+            .border_color(s.border)
+    })
+}
 
 fn tool_group_summary(items: &[Item]) -> String {
     let mut reads = 0;
@@ -143,6 +157,12 @@ impl TranscriptView {
             stream: None,
             stream_text: String::new(),
         }
+    }
+
+    /// Row heights depend on the user bubble preset; drop the cached sizes.
+    pub fn remeasure(&mut self, cx: &mut Context<Self>) {
+        self.list.remeasure();
+        cx.notify();
     }
 
     pub fn reset_conversation(&mut self, conv_gen: u64, cx: &mut Context<Self>) {
@@ -507,7 +527,7 @@ impl ChatPane {
                 .h_flex()
                 .justify_end()
                 .child(
-                    div()
+                    user_bubble(div(), settings::user_bubble(), theme::is_dark())
                         .max_w(relative(0.80))
                         .min_w_0()
                         .text_size(px(theme::TEXT_CHAT))

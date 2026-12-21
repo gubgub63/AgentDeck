@@ -19,11 +19,11 @@ use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::changes::{self, ChangesState};
 use crate::data;
 use crate::palette::{self, PaletteItem};
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, UserBubbleColor};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
 use crate::ui;
-use crate::{sidebar, theme, tiles};
+use crate::{messages, sidebar, theme, tiles};
 
 actions!(
     agentdeck,
@@ -164,7 +164,10 @@ impl Workspace {
             if this.settings_open
                 && let SliderEvent::Change(value) = ev
             {
-                settings::persist(Settings { chat_alpha: Some(settings::clamp_alpha(value.end())) });
+                settings::persist(Settings {
+                    chat_alpha: Some(settings::clamp_alpha(value.end())),
+                    ..settings::current()
+                });
                 cx.notify();
             }
         }));
@@ -824,8 +827,17 @@ impl Workspace {
     }
 
     pub fn restore_chat_alpha(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        settings::persist(Settings { chat_alpha: None });
+        settings::persist(Settings { chat_alpha: None, ..settings::current() });
         sync_alpha_slider(&self.alpha_slider, window, cx);
+        cx.notify();
+    }
+
+    pub fn set_user_bubble(&mut self, c: UserBubbleColor, cx: &mut Context<Self>) {
+        settings::persist(Settings { user_bubble: c, ..settings::current() });
+        for pane in &self.panes {
+            let view = pane.read(cx).transcript_view.clone();
+            view.update(cx, |t, cx| t.remeasure(cx));
+        }
         cx.notify();
     }
 }
@@ -922,7 +934,109 @@ fn render_settings(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                 .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
                                 .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
                                 .child("Rétablir la valeur par défaut"),
-                        ),
+                        )
+                        .child(render_user_bubble_card(cx)),
+                ),
+        )
+}
+
+fn render_user_bubble_card(cx: &mut Context<Workspace>) -> impl IntoElement {
+    let selected = settings::user_bubble();
+    let dark = theme::is_dark();
+    let swatches = settings::USER_BUBBLE_ORDER.into_iter().map(|c| {
+        let active = c == selected;
+        let key = serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+        let swatch = match theme::user_bubble_style(c, dark) {
+            Some(s) => div().size(px(44.)).rounded_full().bg(s.swatch).into_any_element(),
+            None => ui::icon("ban").size(px(44.)).text_color(theme::text_faint()).into_any_element(),
+        };
+        div()
+            .v_flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .id(SharedString::from(format!("user-bubble-{key}")))
+                    .size(px(62.))
+                    .rounded_full()
+                    .border_3()
+                    .border_color(if active { theme::white(1.) } else { hsla(0., 0., 0., 0.) })
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_user_bubble(c, cx)))
+                    .child(swatch),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .when(active, |d| d.font_weight(FontWeight::BOLD).text_color(theme::text()))
+                    .when(!active, |d| d.text_color(theme::text_muted()))
+                    .child(theme::user_bubble_label(c)),
+            )
+    });
+    div()
+        .mt_2()
+        .p_4()
+        .rounded(px(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(theme::border())
+        .v_flex()
+        .gap_4()
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_UI))
+                        .text_color(theme::text())
+                        .child("Couleur des messages envoyés"),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child("Teinte subtile et bordure fine autour de tes messages d'entrée dans le fil."),
+                ),
+        )
+        .child(div().h_flex().flex_wrap().gap_3().children(swatches))
+        .child(
+            div()
+                .v_flex()
+                .gap_3()
+                .pt_3()
+                .border_t_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child(format!(
+                            "APERÇU EN DIRECT · {}",
+                            theme::user_bubble_label(selected).to_uppercase()
+                        )),
+                )
+                .child(
+                    div().w_full().h_flex().justify_end().child(
+                        messages::user_bubble(div(), selected, dark)
+                            .max_w(relative(0.80))
+                            .min_w_0()
+                            .text_size(px(theme::TEXT_CHAT))
+                            .line_height(relative(theme::LINE_CHAT))
+                            .text_color(theme::text())
+                            .child("Peux-tu relire le diff et ajouter un test ?"),
+                    ),
+                )
+                .child(
+                    div()
+                        .max_w(relative(0.80))
+                        .text_size(px(theme::TEXT_CHAT))
+                        .line_height(relative(theme::LINE_CHAT))
+                        .text_color(theme::text())
+                        .child("Bien sûr. Je lis les fichiers modifiés puis j'ajoute un test qui couvre le cas limite."),
                 ),
         )
 }

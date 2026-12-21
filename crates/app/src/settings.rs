@@ -1,18 +1,49 @@
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 const LOT_A_DARK: f32 = 0.55;
 const LOT_A_LIGHT: f32 = 0.58;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserBubbleColor {
+    None,
+    Neutral,
+    #[default]
+    RustRed,
+    Blue,
+    Amber,
+    Green,
+    Violet,
+}
+
+pub const USER_BUBBLE_ORDER: [UserBubbleColor; 7] = [
+    UserBubbleColor::None,
+    UserBubbleColor::Neutral,
+    UserBubbleColor::RustRed,
+    UserBubbleColor::Blue,
+    UserBubbleColor::Amber,
+    UserBubbleColor::Green,
+    UserBubbleColor::Violet,
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Settings {
     #[serde(default)]
     pub chat_alpha: Option<f32>,
+    #[serde(default, deserialize_with = "lenient_bubble")]
+    pub user_bubble: UserBubbleColor,
 }
 
-static SAVED: RwLock<Settings> = RwLock::new(Settings { chat_alpha: None });
+/// Unknown or malformed values fall back to the default instead of failing the whole file.
+fn lenient_bubble<'de, D: Deserializer<'de>>(d: D) -> Result<UserBubbleColor, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+static SAVED: RwLock<Settings> = RwLock::new(Settings { chat_alpha: None, user_bubble: UserBubbleColor::RustRed });
 
 pub fn lot_a_alpha(dark: bool) -> f32 {
     if dark { LOT_A_DARK } else { LOT_A_LIGHT }
@@ -63,11 +94,25 @@ pub fn chat_alpha_override() -> Option<f32> {
     SAVED.read().ok().and_then(|s| s.chat_alpha)
 }
 
+pub fn user_bubble() -> UserBubbleColor {
+    SAVED.read().map(|s| s.user_bubble).unwrap_or_default()
+}
+
+/// Runtime settings. Build updates as `Settings { field: x, ..current() }` so one
+/// preference never resets the others.
+pub fn current() -> Settings {
+    SAVED.read().map(|s| s.clone()).unwrap_or_default()
+}
+
 pub fn persist(settings: Settings) {
+    persist_to(default_path().as_deref(), settings);
+}
+
+fn persist_to(path: Option<&Path>, settings: Settings) {
     let settings = sanitize(settings);
     set_runtime(settings.clone());
-    if let Some(path) = default_path() {
-        let _ = save_to(&path, &settings);
+    if let Some(path) = path {
+        let _ = save_to(path, &settings);
     }
 }
 
@@ -77,9 +122,16 @@ fn set_runtime(settings: Settings) {
     }
 }
 
+/// Serialises tests that touch the runtime settings slot.
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 pub fn set_chat_alpha_for_test(alpha: Option<f32>) {
-    set_runtime(Settings { chat_alpha: alpha });
+    set_runtime(Settings { chat_alpha: alpha, ..Settings::default() });
 }
 
 #[cfg(test)]
@@ -118,7 +170,7 @@ mod tests {
     #[test]
     fn saved_override_roundtrips() {
         let path = temp_settings();
-        save_to(&path, &Settings { chat_alpha: Some(0.42) }).unwrap();
+        save_to(&path, &Settings { chat_alpha: Some(0.42), ..Settings::default() }).unwrap();
         let loaded = load_from(&path);
         assert_eq!(loaded.chat_alpha, Some(0.42));
         assert_eq!(effective_alpha(loaded.chat_alpha, true), 0.42);
@@ -128,8 +180,8 @@ mod tests {
     #[test]
     fn restore_default_returns_to_lot_a() {
         let path = temp_settings();
-        save_to(&path, &Settings { chat_alpha: Some(0.9) }).unwrap();
-        save_to(&path, &Settings { chat_alpha: None }).unwrap();
+        save_to(&path, &Settings { chat_alpha: Some(0.9), ..Settings::default() }).unwrap();
+        save_to(&path, &Settings { chat_alpha: None, ..Settings::default() }).unwrap();
         let loaded = load_from(&path);
         assert_eq!(loaded.chat_alpha, None);
         assert_eq!(effective_alpha(loaded.chat_alpha, true), 0.55);
@@ -140,7 +192,7 @@ mod tests {
     #[test]
     fn opaque_one_is_stored_and_read_back() {
         let path = temp_settings();
-        save_to(&path, &Settings { chat_alpha: Some(1.0) }).unwrap();
+        save_to(&path, &Settings { chat_alpha: Some(1.0), ..Settings::default() }).unwrap();
         let loaded = load_from(&path);
         assert_eq!(loaded.chat_alpha, Some(1.0));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -149,14 +201,91 @@ mod tests {
     #[test]
     fn values_outside_unit_interval_clamp() {
         let path = temp_settings();
-        save_to(&path, &Settings { chat_alpha: Some(1.7) }).unwrap();
+        save_to(&path, &Settings { chat_alpha: Some(1.7), ..Settings::default() }).unwrap();
         assert_eq!(load_from(&path).chat_alpha, Some(1.0));
-        save_to(&path, &Settings { chat_alpha: Some(-0.4) }).unwrap();
+        save_to(&path, &Settings { chat_alpha: Some(-0.4), ..Settings::default() }).unwrap();
         assert_eq!(load_from(&path).chat_alpha, Some(0.0));
         std::fs::write(&path, br#"{"chat_alpha": 2.5}"#).unwrap();
         assert_eq!(load_from(&path).chat_alpha, Some(1.0));
         std::fs::write(&path, br#"{"chat_alpha": -3.0}"#).unwrap();
         assert_eq!(load_from(&path).chat_alpha, Some(0.0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_key_defaults_to_rust_red() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"chat_alpha":0.4}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.user_bubble, UserBubbleColor::RustRed);
+        assert_eq!(loaded.chat_alpha, Some(0.4));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_file_defaults_to_rust_red() {
+        let path = temp_settings();
+        assert_eq!(load_from(&path).user_bubble, UserBubbleColor::RustRed);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn user_bubble_roundtrips_all_presets() {
+        let path = temp_settings();
+        for c in USER_BUBBLE_ORDER {
+            save_to(&path, &Settings { chat_alpha: Some(0.3), user_bubble: c }).unwrap();
+            let loaded = load_from(&path);
+            assert_eq!(loaded.user_bubble, c);
+            assert_eq!(loaded.chat_alpha, Some(0.3));
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unknown_value_falls_back_to_rust_red() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"chat_alpha":0.25,"user_bubble":"pink"}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.user_bubble, UserBubbleColor::RustRed);
+        assert_eq!(loaded.chat_alpha, Some(0.25));
+        std::fs::write(&path, br#"{"user_bubble":"pink"}"#).unwrap();
+        assert_eq!(load_from(&path).user_bubble, UserBubbleColor::RustRed);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn serde_names_are_stable() {
+        assert_eq!(serde_json::to_string(&UserBubbleColor::RustRed).unwrap(), "\"rust_red\"");
+        assert_eq!(serde_json::to_string(&UserBubbleColor::None).unwrap(), "\"none\"");
+    }
+
+    #[test]
+    fn alpha_change_keeps_bubble() {
+        let _guard = test_lock();
+        let path = temp_settings();
+        set_runtime(Settings { chat_alpha: Some(0.3), user_bubble: UserBubbleColor::Blue });
+        persist_to(Some(&path), Settings { chat_alpha: Some(0.7), ..current() });
+        assert_eq!(user_bubble(), UserBubbleColor::Blue);
+        let loaded = load_from(&path);
+        assert_eq!(loaded.user_bubble, UserBubbleColor::Blue);
+        assert_eq!(loaded.chat_alpha, Some(0.7));
+        persist_to(Some(&path), Settings { chat_alpha: None, ..current() });
+        assert_eq!(load_from(&path).user_bubble, UserBubbleColor::Blue);
+        set_runtime(Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn bubble_change_keeps_alpha() {
+        let _guard = test_lock();
+        let path = temp_settings();
+        set_runtime(Settings { chat_alpha: Some(0.42), user_bubble: UserBubbleColor::RustRed });
+        persist_to(Some(&path), Settings { user_bubble: UserBubbleColor::Violet, ..current() });
+        assert_eq!(chat_alpha_override(), Some(0.42));
+        let loaded = load_from(&path);
+        assert_eq!(loaded.chat_alpha, Some(0.42));
+        assert_eq!(loaded.user_bubble, UserBubbleColor::Violet);
+        set_runtime(Settings::default());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
