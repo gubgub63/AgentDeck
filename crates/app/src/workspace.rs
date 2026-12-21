@@ -515,7 +515,7 @@ impl Workspace {
     }
 
     /// Restarts the ticker now: 16 ms frames while something moves, otherwise
-    /// a single sleep until the nearest blink.
+    /// a single sleep until the nearest blink or idle glance.
     fn wake_avatars(&mut self, cx: &mut Context<Self>) {
         self.avatar_animating = true;
         self.avatar_ticker = Some(cx.spawn(async move |this, cx| {
@@ -551,7 +551,7 @@ impl Workspace {
         if active {
             return Some(Duration::from_millis(16));
         }
-        let next = self.avatar_anim.values().map(|s| s.next_blink_ms).min()?;
+        let next = self.avatar_anim.values().map(AvatarAnimState::next_wake_ms).min()?;
         Some(Duration::from_millis(next.saturating_sub(now).max(1)))
     }
 

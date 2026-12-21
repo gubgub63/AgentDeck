@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 
 use gpui_kit::*;
 
-pub const AVATAR_SIZE: f32 = 34.0;
+pub const AVATAR_SIZE: f32 = 38.0;
 /// Eye fill, readable on both the dark (#161513) and light (#FCFBF9) themes.
 pub const EYE_COLOR: u32 = 0x191614;
 
@@ -16,6 +16,12 @@ pub const GAZE_MAX_PX: f32 = 2.5;
 pub const GAZE_SMOOTH_MS: f32 = 120.0;
 pub const WINK_DURATION_MS: u64 = 240;
 pub const WINK_MAX_TILT_DEG: f32 = 6.0;
+pub const IDLE_MIN_MS: u64 = 2_500;
+pub const IDLE_MAX_MS: u64 = 5_500;
+pub const IDLE_DURATION_MS: u64 = 700;
+pub const IDLE_GAZE_X_PX: f32 = 1.6;
+pub const IDLE_GAZE_Y_PX: f32 = 0.8;
+pub const IDLE_MAX_TILT_DEG: f32 = 2.2;
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
@@ -290,6 +296,33 @@ fn blink_interval_ms(key: &str, count: u64) -> u64 {
     BLINK_MIN_MS + fnv1a64(&bytes) % (BLINK_MAX_MS - BLINK_MIN_MS + 1)
 }
 
+/// Pseudo-random idle micro-motion interval in `[IDLE_MIN_MS, IDLE_MAX_MS]`,
+/// from FNV-1a over key + count, salted apart from the blink sequence.
+fn idle_interval_ms(key: &str, count: u64) -> u64 {
+    IDLE_MIN_MS + idle_hash(key, count) % (IDLE_MAX_MS - IDLE_MIN_MS + 1)
+}
+
+fn idle_hash(key: &str, count: u64) -> u64 {
+    let mut bytes = Vec::with_capacity(key.len() + 13);
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.extend_from_slice(b"#idle");
+    bytes.extend_from_slice(&count.to_le_bytes());
+    fnv1a64(&bytes)
+}
+
+/// Peak glance `(dx, dy)` and tilt of the idle motion `count`: signs and a 60–100 %
+/// amplitude drawn from the same hash, so each project glances its own way.
+fn idle_peak(key: &str, count: u64) -> (f32, f32, f32) {
+    let h = idle_hash(key, count).rotate_left(17);
+    let sign = |bit: u32| if h >> bit & 1 == 0 { 1.0 } else { -1.0 };
+    let amp = 0.6 + 0.4 * ((h >> 8) % 101) as f32 / 100.0;
+    (
+        sign(0) * IDLE_GAZE_X_PX * amp,
+        sign(1) * IDLE_GAZE_Y_PX * amp,
+        sign(2) * IDLE_MAX_TILT_DEG * amp,
+    )
+}
+
 /// `sin(π·t)` bump over `[0, 1)` of an animation started at `start` lasting `dur` ms.
 fn bump(now_ms: u64, start: u64, dur: u64) -> Option<f32> {
     let t = now_ms.saturating_sub(start) as f32 / dur as f32;
@@ -305,6 +338,10 @@ pub struct AvatarAnimState {
     pub next_blink_ms: u64,
     blink_start_ms: Option<u64>,
     wink_start_ms: Option<u64>,
+    hovering: bool,
+    idle_count: u64,
+    pub next_idle_ms: u64,
+    idle_start_ms: Option<u64>,
 }
 
 impl AvatarAnimState {
@@ -317,15 +354,26 @@ impl AvatarAnimState {
             next_blink_ms: now_ms + blink_interval_ms(key, 0),
             blink_start_ms: None,
             wink_start_ms: None,
+            hovering: false,
+            idle_count: 0,
+            next_idle_ms: now_ms + idle_interval_ms(key, 0),
+            idle_start_ms: None,
         }
+    }
+
+    /// Next instant the ticker must wake at when nothing is moving.
+    pub fn next_wake_ms(&self) -> u64 {
+        self.next_blink_ms.min(self.next_idle_ms)
     }
 
     pub fn set_hover_target(&mut self, dx: f32, dy: f32) {
         self.target = (dx.clamp(-GAZE_MAX_PX, GAZE_MAX_PX), dy.clamp(-GAZE_MAX_PX, GAZE_MAX_PX));
+        self.hovering = true;
     }
 
     pub fn clear_hover(&mut self) {
         self.target = (0.0, 0.0);
+        self.hovering = false;
     }
 
     pub fn trigger_wink(&mut self, now_ms: u64) {
@@ -356,8 +404,20 @@ impl AvatarAnimState {
         if self.wink_start_ms.is_some_and(|start| now_ms >= start + WINK_DURATION_MS) {
             self.wink_start_ms = None;
         }
+        match self.idle_start_ms {
+            Some(start) if now_ms >= start + IDLE_DURATION_MS => {
+                self.idle_start_ms = None;
+                self.idle_count += 1;
+                self.next_idle_ms = now_ms + idle_interval_ms(&self.key, self.idle_count);
+            }
+            None if now_ms >= self.next_idle_ms => self.idle_start_ms = Some(now_ms),
+            _ => {}
+        }
 
-        self.look != self.target || self.blink_start_ms.is_some() || self.wink_start_ms.is_some()
+        self.look != self.target
+            || self.blink_start_ms.is_some()
+            || self.wink_start_ms.is_some()
+            || self.idle_start_ms.is_some()
     }
 
     pub fn pose(&self, now_ms: u64) -> AvatarPose {
@@ -366,12 +426,21 @@ impl AvatarAnimState {
             .and_then(|s| bump(now_ms, s, BLINK_DURATION_MS))
             .map_or(1.0, |b| 1.0 - b);
         let wink = self.wink_start_ms.and_then(|s| bump(now_ms, s, WINK_DURATION_MS));
+        let (idle_dx, idle_dy, idle_tilt) = self
+            .idle_start_ms
+            .and_then(|s| bump(now_ms, s, IDLE_DURATION_MS))
+            .map_or((0.0, 0.0, 0.0), |b| {
+                let (dx, dy, tilt) = idle_peak(&self.key, self.idle_count);
+                (dx * b, dy * b, tilt * b)
+            });
+        // Hover owns the gaze; the click/send wink owns the tilt.
+        let (glance_dx, glance_dy) = if self.hovering { (0.0, 0.0) } else { (idle_dx, idle_dy) };
         AvatarPose {
-            look_dx: self.look.0.clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
-            look_dy: self.look.1.clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
+            look_dx: (self.look.0 + glance_dx).clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
+            look_dy: (self.look.1 + glance_dy).clamp(-GAZE_MAX_PX, GAZE_MAX_PX),
             left_open: blink_open.clamp(0.0, 1.0),
             right_open: wink.map_or(blink_open, |b| blink_open.min(1.0 - b)).clamp(0.0, 1.0),
-            tilt_deg: wink.map_or(0.0, |b| WINK_MAX_TILT_DEG * b),
+            tilt_deg: wink.map_or(idle_tilt, |b| WINK_MAX_TILT_DEG * b),
             winking: wink.is_some(),
         }
     }
@@ -393,7 +462,7 @@ fn paint_polygon(pts: &[Pt], origin: Point<Pixels>, color: Hsla, window: &mut Wi
     }
 }
 
-/// 34×34 px flat avatar painted on the GPU (no SVG, no bitmap).
+/// 38×38 px flat avatar painted on the GPU (no SVG, no bitmap).
 pub fn render(kind: AvatarKind, pose: AvatarPose) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -516,6 +585,7 @@ mod tests {
             assert!((BLINK_MIN_MS..=BLINK_MAX_MS).contains(&ms), "{ms}");
         }
         let mut st = AvatarAnimState::new("conv-blink", 1_000);
+        st.next_idle_ms = u64::MAX; // isolate the blink cycle from idle micro-motion
         assert!((1_000 + BLINK_MIN_MS..=1_000 + BLINK_MAX_MS).contains(&st.next_blink_ms));
         assert!(!st.advance(1_016, 16.0), "idle must not request frames");
 
@@ -528,6 +598,59 @@ mod tests {
         let end = st.pose(start + 140);
         assert_eq!((end.left_open, end.right_open), (1.0, 1.0));
         assert!((start + 140 + BLINK_MIN_MS..=start + 140 + BLINK_MAX_MS).contains(&st.next_blink_ms));
+    }
+
+    /// Runs `key` idle (no hover, no click) at 16 ms frames until its first micro-motion
+    /// ends; returns the start instant and the peak pose seen.
+    fn run_first_idle(key: &str) -> (u64, AvatarPose) {
+        let mut st = AvatarAnimState::new(key, 0);
+        assert!((IDLE_MIN_MS..=IDLE_MAX_MS).contains(&st.next_idle_ms));
+        let start = st.next_idle_ms;
+        assert!(st.next_wake_ms() <= start);
+        let mut peak = AvatarPose::default();
+        let mut now = 0;
+        while now < start + IDLE_DURATION_MS {
+            now = if now < start { start } else { now + 16 };
+            st.advance(now, 16.0);
+            let p = st.pose(now);
+            assert!(p.look_dx.abs() <= IDLE_GAZE_X_PX && p.look_dy.abs() <= IDLE_GAZE_Y_PX, "{p:?}");
+            if !p.winking {
+                assert!(p.tilt_deg.abs() <= IDLE_MAX_TILT_DEG, "{p:?}");
+            }
+            if p.look_dx.abs() > peak.look_dx.abs() {
+                peak = p;
+            }
+        }
+        let end = st.pose(now);
+        assert_eq!((end.look_dx, end.look_dy, end.tilt_deg), (0.0, 0.0, 0.0), "{end:?}");
+        assert!((now + IDLE_MIN_MS..=now + IDLE_MAX_MS).contains(&st.next_idle_ms));
+        (start, peak)
+    }
+
+    #[core::prelude::v1::test]
+    fn idle_glance_moves_within_bounds_and_desynchronizes_projects() {
+        for i in 0..200u64 {
+            let ms = idle_interval_ms(&format!("k{i}"), i);
+            assert!((IDLE_MIN_MS..=IDLE_MAX_MS).contains(&ms), "{ms}");
+        }
+        let (start_a, peak_a) = run_first_idle("/Users/me/Projects/MyAgentApp");
+        let (start_b, peak_b) = run_first_idle("/Users/me/Projects/Other");
+        assert_ne!(start_a, start_b, "projects glance in unison");
+        for p in [peak_a, peak_b] {
+            assert!(p.look_dx != 0.0 && p.look_dy != 0.0 && p.tilt_deg != 0.0, "{p:?}");
+        }
+
+        // Hover owns the gaze immediately; the wink owns the tilt.
+        let mut st = AvatarAnimState::new("/Users/me/Projects/MyAgentApp", 0);
+        st.advance(start_a, 16.0);
+        let mid = start_a + IDLE_DURATION_MS / 2;
+        st.set_hover_target(0.0, 0.0);
+        let hovered = st.pose(mid);
+        assert_eq!((hovered.look_dx, hovered.look_dy), (0.0, 0.0));
+        assert!(hovered.tilt_deg != 0.0);
+        st.clear_hover();
+        st.trigger_wink(mid - WINK_DURATION_MS / 2);
+        assert_eq!(st.pose(mid).tilt_deg, WINK_MAX_TILT_DEG);
     }
 
     #[core::prelude::v1::test]

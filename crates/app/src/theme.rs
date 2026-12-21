@@ -88,7 +88,7 @@ fn dark_palette() -> Palette {
     Palette {
         dark: true,
         bg_window: rgba(24, 23, 21, 0.72),
-        bg_sidebar: rgba(30, 29, 26, 0.68),
+        bg_sidebar: rgba(14, 14, 13, 0.84),
         bg_pane: rgba(22, 21, 19, 0.96),
         // Chat sits on the native blurred window. Keep it lighter and more
         // transparent than `bg_pane` so the desktop reads through without
@@ -410,7 +410,8 @@ pub fn apply(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::{
-        bg_surface, composer_fill, hex, is_dark, user_bubble_label, user_bubble_style,
+        bg_surface, composer_fill, dark_palette, hex, is_dark, light_palette, user_bubble_label,
+        user_bubble_style,
     };
     use crate::settings::{UserBubbleColor, USER_BUBBLE_ORDER};
     use gpui_kit::Hsla;
@@ -496,6 +497,17 @@ mod tests {
     fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn dark_sidebar_is_darker_than_chat_and_preserves_blur() {
+        let dark = dark_palette();
+        let sidebar = luminance(channels(dark.bg_sidebar));
+        let chat = luminance(channels(dark.bg_chat));
+        assert!(sidebar < chat, "sidebar {sidebar:.4} >= chat {chat:.4}");
+        assert!((0.75..=0.90).contains(&dark.bg_sidebar.a), "a={}", dark.bg_sidebar.a);
+        let light = light_palette().bg_sidebar;
+        assert!(luminance(channels(light)) > 0.7, "light sidebar not light");
     }
 
     #[test]

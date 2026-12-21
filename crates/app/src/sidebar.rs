@@ -19,7 +19,7 @@ use crate::workspace::{DragSidebar, ProjectEntry, Workspace};
 
 /// Conversations shown per project until "Show more" is clicked.
 const COLLAPSED_LIMIT: usize = 5;
-pub const PROJECT_ROW_H: f32 = 52.0;
+pub const PROJECT_ROW_H: f32 = 56.0;
 pub const CHAT_ROW_H: f32 = 30.0;
 /// Left indent of the chat rows and notes under their project.
 const CHAT_INDENT: f32 = 22.0;
@@ -632,10 +632,10 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn sidebar_row_metrics_and_usage_card_clearance() {
-        assert_eq!(PROJECT_ROW_H, 52.0);
+        assert_eq!(PROJECT_ROW_H, 56.0);
         assert_eq!(CHAT_ROW_H, 30.0);
         assert!(CHAT_ROW_H < PROJECT_ROW_H);
-        assert_eq!(avatar::AVATAR_SIZE, 34.0);
+        assert_eq!(avatar::AVATAR_SIZE, 38.0);
         assert!(usage::USAGE_CARD_BOTTOM > usage::footer_height() + SETTINGS_ROW_H + SETTINGS_MB);
     }
 }
