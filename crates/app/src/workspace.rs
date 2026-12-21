@@ -834,6 +834,11 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .track_focus(&self.focus_handle)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                for pane in &this.panes {
+                    pane.update(cx, |p, cx| p.close_overlay_from_pointer(cx));
+                }
+            }))
             .key_context("Workspace")
             .on_action(cx.listener(|this, _: &FocusPane1, w, cx| this.set_focus(0, w, cx)))
             .on_action(cx.listener(|this, _: &FocusPane2, w, cx| this.set_focus(1, w, cx)))

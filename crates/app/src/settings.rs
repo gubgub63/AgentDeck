@@ -78,6 +78,11 @@ fn set_runtime(settings: Settings) {
 }
 
 #[cfg(test)]
+pub fn set_chat_alpha_for_test(alpha: Option<f32>) {
+    set_runtime(Settings { chat_alpha: alpha });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};

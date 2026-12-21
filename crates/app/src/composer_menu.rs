@@ -1,0 +1,164 @@
+use agentdeck_core::PermissionLevel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ComposerOverlay {
+    #[default]
+    Closed,
+    Model,
+    Permission,
+}
+
+pub(crate) struct PermissionChoice {
+    pub level: PermissionLevel,
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+const CHOICES: [PermissionChoice; 3] = [
+    PermissionChoice {
+        level: PermissionLevel::Ask,
+        icon: "shield",
+        label: "Ask",
+        hint: "Confirm before edits and tools",
+    },
+    PermissionChoice {
+        level: PermissionLevel::AcceptEdits,
+        icon: "file-pen",
+        label: "Auto-edit",
+        hint: "Edit files automatically",
+    },
+    PermissionChoice {
+        level: PermissionLevel::Plan,
+        icon: "map",
+        label: "Plan",
+        hint: "Plan without changing files",
+    },
+];
+
+pub(crate) fn permission_choices() -> &'static [PermissionChoice] {
+    &CHOICES
+}
+
+pub(crate) fn permission_choice(level: PermissionLevel) -> &'static PermissionChoice {
+    CHOICES
+        .iter()
+        .find(|choice| choice.level == level)
+        .unwrap_or(&CHOICES[0])
+}
+
+pub(crate) fn toggle_overlay(current: ComposerOverlay, target: ComposerOverlay) -> ComposerOverlay {
+    if current == target {
+        ComposerOverlay::Closed
+    } else {
+        target
+    }
+}
+
+pub(crate) fn overlay_after_escape(current: ComposerOverlay) -> Option<ComposerOverlay> {
+    match current {
+        ComposerOverlay::Closed => None,
+        _ => Some(ComposerOverlay::Closed),
+    }
+}
+
+pub(crate) fn overlay_after_outside_click(current: ComposerOverlay) -> ComposerOverlay {
+    match current {
+        ComposerOverlay::Closed | ComposerOverlay::Model | ComposerOverlay::Permission => {
+            ComposerOverlay::Closed
+        }
+    }
+}
+
+pub(crate) fn choose_permission(level: PermissionLevel) -> (PermissionLevel, ComposerOverlay) {
+    (level, ComposerOverlay::Closed)
+}
+
+pub(crate) fn shift_tab_cycles(current: ComposerOverlay) -> bool {
+    current == ComposerOverlay::Closed
+}
+
+pub(crate) fn next_permission(level: PermissionLevel) -> PermissionLevel {
+    match level {
+        PermissionLevel::Ask => PermissionLevel::AcceptEdits,
+        PermissionLevel::AcceptEdits => PermissionLevel::Plan,
+        PermissionLevel::Plan => PermissionLevel::Ask,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_permission_selects_level_and_closes_menu() {
+        for level in [
+            PermissionLevel::Ask,
+            PermissionLevel::AcceptEdits,
+            PermissionLevel::Plan,
+        ] {
+            let (chosen, overlay) = choose_permission(level);
+            assert_eq!(chosen, level);
+            assert_eq!(overlay, ComposerOverlay::Closed);
+        }
+    }
+
+    #[test]
+    fn model_and_permission_menus_exclude_each_other() {
+        let model = toggle_overlay(ComposerOverlay::Closed, ComposerOverlay::Model);
+        assert_eq!(model, ComposerOverlay::Model);
+        let permission = toggle_overlay(model, ComposerOverlay::Permission);
+        assert_eq!(permission, ComposerOverlay::Permission);
+        let model_again = toggle_overlay(permission, ComposerOverlay::Model);
+        assert_eq!(model_again, ComposerOverlay::Model);
+        assert_eq!(
+            toggle_overlay(model_again, ComposerOverlay::Model),
+            ComposerOverlay::Closed
+        );
+    }
+
+    #[test]
+    fn escape_closes_composer_menu() {
+        assert_eq!(
+            overlay_after_escape(ComposerOverlay::Model),
+            Some(ComposerOverlay::Closed)
+        );
+        assert_eq!(
+            overlay_after_escape(ComposerOverlay::Permission),
+            Some(ComposerOverlay::Closed)
+        );
+        assert_eq!(overlay_after_escape(ComposerOverlay::Closed), None);
+    }
+
+    #[test]
+    fn outside_click_closes_composer_menu() {
+        assert_eq!(
+            overlay_after_outside_click(ComposerOverlay::Model),
+            ComposerOverlay::Closed
+        );
+        assert_eq!(
+            overlay_after_outside_click(ComposerOverlay::Permission),
+            ComposerOverlay::Closed
+        );
+        assert_eq!(
+            overlay_after_outside_click(ComposerOverlay::Closed),
+            ComposerOverlay::Closed
+        );
+    }
+
+    #[test]
+    fn shift_tab_cycles_permission_only_while_menu_closed() {
+        assert!(shift_tab_cycles(ComposerOverlay::Closed));
+        assert!(!shift_tab_cycles(ComposerOverlay::Model));
+        assert!(!shift_tab_cycles(ComposerOverlay::Permission));
+        assert_eq!(
+            next_permission(PermissionLevel::Ask),
+            PermissionLevel::AcceptEdits
+        );
+        assert_eq!(
+            next_permission(PermissionLevel::AcceptEdits),
+            PermissionLevel::Plan
+        );
+        assert_eq!(next_permission(PermissionLevel::Plan), PermissionLevel::Ask);
+    }
+}

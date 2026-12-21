@@ -22,6 +22,10 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::bash::{self, BashControl, BashEvent, ComposerLine};
 use crate::completion::{self, Popup, Token};
+use crate::composer_menu::{
+    self, choose_permission, next_permission, overlay_after_escape, overlay_after_outside_click, shift_tab_cycles,
+    toggle_overlay, ComposerOverlay,
+};
 use crate::dictation::{self, Dictation};
 use crate::messages::TranscriptView;
 use crate::session::{ApprovalState, BashRun, BashStatus, Item, Status, Transcript};
@@ -95,7 +99,7 @@ pub struct ChatPane {
     pub(crate) models: Vec<ModelInfo>,
     pub(crate) effort: String,
     pub(crate) permission: PermissionLevel,
-    pub(crate) model_open: bool,
+    pub(crate) overlay: ComposerOverlay,
     pub(crate) model_filter: String,
     /// Tool-group starts the user expanded after auto-collapse.
     pub(crate) expanded_groups: HashSet<usize>,
@@ -173,7 +177,7 @@ impl ChatPane {
             models: Vec::new(),
             effort: "high".into(),
             permission: PermissionLevel::Ask,
-            model_open: false,
+            overlay: ComposerOverlay::Closed,
             model_filter: String::new(),
             expanded_groups: HashSet::new(),
             approval_expanded: false,
@@ -262,7 +266,7 @@ impl ChatPane {
         self.last_activity_ms = conversation.as_ref().map(|c| c.updated_at_ms);
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
         self.models = default_models(kind);
-        self.model_open = false;
+        self.overlay = ComposerOverlay::Closed;
         self.expanded_groups.clear();
         self.approval_expanded = false;
         self.deny_note = false;
@@ -908,9 +912,30 @@ impl ChatPane {
 
     pub fn toggle_model_popover(&mut self, cx: &mut Context<Self>) {
         if self.kind.is_some() {
-            self.model_open = !self.model_open;
+            self.overlay = toggle_overlay(self.overlay, ComposerOverlay::Model);
             cx.notify();
         }
+    }
+
+    pub fn toggle_permission_popover(&mut self, cx: &mut Context<Self>) {
+        self.overlay = toggle_overlay(self.overlay, ComposerOverlay::Permission);
+        cx.notify();
+    }
+
+    pub fn close_overlay_from_pointer(&mut self, cx: &mut Context<Self>) {
+        let next = overlay_after_outside_click(self.overlay);
+        if next != self.overlay {
+            self.overlay = next;
+            cx.notify();
+        }
+    }
+
+    pub fn set_permission(&mut self, level: PermissionLevel, cx: &mut Context<Self>) {
+        let (level, overlay) = choose_permission(level);
+        self.permission = level;
+        self.overlay = overlay;
+        self.send_command(Command::SetPermission { permission: self.permission });
+        cx.notify();
     }
 
     pub fn cycle_effort(&mut self, cx: &mut Context<Self>) {
@@ -924,11 +949,10 @@ impl ChatPane {
     }
 
     pub fn cycle_permission(&mut self, cx: &mut Context<Self>) {
-        self.permission = match self.permission {
-            PermissionLevel::Ask => PermissionLevel::AcceptEdits,
-            PermissionLevel::AcceptEdits => PermissionLevel::Plan,
-            PermissionLevel::Plan => PermissionLevel::Ask,
-        };
+        if !shift_tab_cycles(self.overlay) {
+            return;
+        }
+        self.permission = next_permission(self.permission);
         self.send_command(Command::SetPermission { permission: self.permission });
         cx.notify();
     }
@@ -948,7 +972,7 @@ impl ChatPane {
 
     pub(crate) fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
         self.transcript.model = Some(model);
-        self.model_open = false;
+        self.overlay = ComposerOverlay::Closed;
         self.apply_model(cx);
     }
 
@@ -1208,7 +1232,7 @@ impl ChatPane {
     }
 
     fn render_model_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.model_open {
+        if self.overlay != ComposerOverlay::Model {
             return None;
         }
         let kind = self.kind?;
@@ -1263,11 +1287,14 @@ impl ChatPane {
         let effort_vals = efforts.clone();
         Some(
             div()
+                .id(("model-popover", self.index))
                 .absolute()
-                .left_0()
+                .right_0()
                 .bottom(relative(1.))
                 .mb_2()
                 .w(px(320.))
+                .max_w_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .v_flex()
                 .gap_2()
                 .p_2()
@@ -1297,6 +1324,68 @@ impl ChatPane {
         )
     }
 
+
+    fn render_permission_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.overlay != ComposerOverlay::Permission {
+            return None;
+        }
+        let mut list = div().id(("perm-list", self.index)).v_flex().gap_0p5();
+        for (i, choice) in composer_menu::permission_choices().iter().enumerate() {
+            let level = choice.level;
+            let active = level == self.permission;
+            list = list.child(
+                div()
+                    .id(("perm-row", self.index * 8 + i))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(36.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme::bg_selected()))
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_permission(level, cx)))
+                    .child(icon(choice.icon).size_3p5().text_color(permission_tint(level)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .v_flex()
+                            .child(choice.label)
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_TINY))
+                                    .text_color(theme::text_faint())
+                                    .child(choice.hint),
+                            ),
+                    )
+                    .when(active, |d| d.child(icon("check").size_3p5())),
+            );
+        }
+        Some(
+            div()
+                .id(("perm-popover", self.index))
+                .absolute()
+                .right_0()
+                .bottom(relative(1.))
+                .mb_2()
+                .w(px(260.))
+                .max_w_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .v_flex()
+                .gap_0p5()
+                .p_1()
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(theme::bg_raised())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .child(list)
+                .into_any_element(),
+        )
+    }
+
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
         let input_value = self.input.read(cx).value();
@@ -1313,22 +1402,25 @@ impl ChatPane {
         let effort = effort_label(&self.effort);
 
         let model_pill = kind.map(|k| {
-            ui::pill_button(("model-pill", self.index), self.model_open)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_model_popover(cx)))
+            ui::pill_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.toggle_model_popover(cx);
+                    cx.stop_propagation();
+                }))
                 .child(ui::agent_logo(k, 14.))
                 .child(format!("{model_name} · {effort}"))
                 .child(icon("chevron-down").size_3())
         });
-        let (perm_icon, perm_label, perm_color) = match self.permission {
-            PermissionLevel::Ask => ("shield", "Ask", theme::text_muted()),
-            PermissionLevel::AcceptEdits => ("file-pen", "Auto-edit", theme::green()),
-            PermissionLevel::Plan => ("map", "Plan", theme::blue()),
-        };
-        let perm_pill = ui::pill_button(("perm-pill", self.index), false)
-            .text_color(perm_color)
-            .on_click(cx.listener(|this, _, _, cx| this.cycle_permission(cx)))
-            .child(icon(perm_icon).size_3p5())
-            .child(perm_label);
+        let perm = composer_menu::permission_choice(self.permission);
+        let perm_pill = ui::pill_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission)
+            .text_color(permission_tint(self.permission))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.toggle_permission_popover(cx);
+                cx.stop_propagation();
+            }))
+            .child(icon(perm.icon).size_3p5())
+            .child(perm.label)
+            .child(icon("chevron-down").size_3());
 
         let button = if bash_line {
             div()
@@ -1338,7 +1430,7 @@ impl ChatPane {
                 .bg(theme::primary())
                 .hover(|d| d.opacity(0.85))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                .child(icon("arrow-up").size_4().text_color(theme::on_primary()))
+                .child(icon("arrow-up").size_3p5().text_color(theme::on_primary()))
         } else if busy {
             div()
                 .id(("stop", self.index))
@@ -1347,7 +1439,7 @@ impl ChatPane {
                 .bg(theme::primary())
                 .hover(|d| d.opacity(0.85))
                 .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
-                .child(icon("square").size_3p5().text_color(theme::on_primary()))
+                .child(icon("square").size_3().text_color(theme::on_primary()))
         } else if has_text {
             div()
                 .id(("send", self.index))
@@ -1356,14 +1448,14 @@ impl ChatPane {
                 .bg(theme::primary())
                 .hover(|d| d.opacity(0.85))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                .child(icon("arrow-up").size_4().text_color(theme::on_primary()))
+                .child(icon("arrow-up").size_3p5().text_color(theme::on_primary()))
         } else {
             div()
                 .id(("send", self.index))
                 .bg(theme::white(0.08))
-                .child(icon("arrow-up").size_4().text_color(theme::text_faint()))
+                .child(icon("arrow-up").size_3p5().text_color(theme::text_faint()))
         }
-        .size(px(28.))
+        .size(px(24.))
         .flex_none()
         .rounded_full()
         .h_flex()
@@ -1375,7 +1467,7 @@ impl ChatPane {
             .id(("mic", self.index))
             .tooltip(ui::tip(if listening { "Stop dictation" } else { "Dictate" }))
             .cursor_pointer()
-            .size(px(28.))
+            .size(px(24.))
             .flex_none()
             .rounded_full()
             .h_flex()
@@ -1384,26 +1476,26 @@ impl ChatPane {
             .when(listening, |d| d.bg(theme::red()))
             .when(!listening, |d| d.hover(|d| d.bg(theme::bg_hover())))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)))
-            .child(icon("mic").size_4().text_color(if listening { theme::on_primary() } else { theme::text_muted() }));
+            .child(icon("mic").size_3p5().text_color(if listening { theme::on_primary() } else { theme::text_muted() }));
 
         let blocked = match &self.dictation {
             Dictation::Blocked { message } => Some(message.clone()),
             _ => None,
         };
 
+        let project_name = self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
         let field = div()
             .w_full()
             .v_flex()
-            .gap_1p5()
-            .px(px(14.))
-            .pt(px(12.))
-            .pb(px(10.))
+            .gap_1()
+            .px(px(12.))
+            .pt(px(8.))
+            .pb(px(6.))
             .rounded(px(theme::RADIUS_COMPOSER))
-            .bg(theme::bg_surface())
+            .bg(theme::composer_fill())
             .border_1()
             .border_color(if self.focused { theme::border_strong() } else { theme::border() })
-            .shadow_sm()
-            .child(div().w_full().min_h(px(32.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
+            .child(div().w_full().min_h(px(22.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
             .when_some(blocked, |d, message| {
                 d.child(
                     div()
@@ -1417,23 +1509,28 @@ impl ChatPane {
                     .h_flex()
                     .items_center()
                     .justify_between()
-                    .h(px(30.))
-                    .child(div().h_flex().items_center().gap_1().children(model_pill).child(perm_pill))
+                    .gap_2()
+                    .h(px(26.))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .h_flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_size(px(11.5))
-                                    .text_color(theme::text_faint())
-                                    .child(icon("folder").size_3())
-                                    .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
-                            )
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_faint())
+                            .child(icon("folder").size_3().flex_none())
+                            .child(div().min_w_0().truncate().child(project_name)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .children(model_pill)
+                            .child(perm_pill)
                             .when(listening, |d| {
                                 d.child(
                                     div()
@@ -1481,9 +1578,19 @@ impl ChatPane {
                         .w_full()
                         .child(field)
                         .children(menu)
-                        .children(self.render_model_popover(cx)),
+                        .children(self.render_model_popover(cx))
+                        .children(self.render_permission_popover(cx)),
                 ),
         )
+    }
+}
+
+
+fn permission_tint(level: PermissionLevel) -> Hsla {
+    match level {
+        PermissionLevel::Ask => theme::text_muted(),
+        PermissionLevel::AcceptEdits => theme::green(),
+        PermissionLevel::Plan => theme::blue(),
     }
 }
 
@@ -1538,8 +1645,10 @@ impl Render for ChatPane {
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Focus)))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "tab" && ev.keystroke.modifiers.shift {
-                    this.cycle_permission(cx);
-                    cx.stop_propagation();
+                    if shift_tab_cycles(this.overlay) {
+                        this.cycle_permission(cx);
+                        cx.stop_propagation();
+                    }
                     return;
                 }
                 if ev.keystroke.key == "enter"
@@ -1587,6 +1696,12 @@ impl Render for ChatPane {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if let Some(next) = overlay_after_escape(this.overlay) {
+                    this.overlay = next;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.dismiss_menu(window, cx) {
                     cx.stop_propagation();
                 }

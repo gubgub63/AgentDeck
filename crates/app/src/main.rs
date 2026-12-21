@@ -4,6 +4,7 @@ mod bash;
 mod changes;
 mod chat_pane;
 mod completion;
+mod composer_menu;
 mod data;
 mod dictation;
 mod git;

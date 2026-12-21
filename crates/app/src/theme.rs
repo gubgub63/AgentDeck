@@ -14,7 +14,7 @@ use gpui_kit::*;
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const RADIUS_CARD: f32 = 12.0;
-pub const RADIUS_COMPOSER: f32 = 16.0;
+pub const RADIUS_COMPOSER: f32 = 14.0;
 /// Height of the integrated titlebar band (traffic lights live inside it).
 pub const TOPBAR_H: f32 = 44.0;
 pub const CONTENT_MAX_W: f32 = 760.0;
@@ -211,6 +211,10 @@ pub fn bg_chat() -> Hsla {
     }
     c
 }
+
+pub fn composer_fill() -> Hsla {
+    bg_chat()
+}
 pub fn bg_field() -> Hsla {
     current().bg_surface
 }
@@ -363,4 +367,23 @@ pub fn apply(cx: &mut App) {
         c.window_border = p.border_subtle;
         c.skeleton = p.bg_elevated;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bg_surface, composer_fill, is_dark};
+
+    #[test]
+    fn composer_fill_tracks_chat_transparency_including_opaque() {
+        crate::settings::set_chat_alpha_for_test(Some(1.0));
+        let opaque = composer_fill();
+        assert_eq!(opaque.a, 1.0);
+        assert_ne!(opaque, bg_surface());
+        crate::settings::set_chat_alpha_for_test(Some(0.2));
+        let glassy = composer_fill();
+        assert!((glassy.a - 0.2).abs() < 0.001);
+        crate::settings::set_chat_alpha_for_test(None);
+        let restored = composer_fill();
+        assert!((restored.a - crate::settings::lot_a_alpha(is_dark())).abs() < 0.001);
+    }
 }
