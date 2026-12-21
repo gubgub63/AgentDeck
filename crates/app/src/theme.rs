@@ -216,7 +216,7 @@ pub fn composer_fill() -> Hsla {
     bg_chat()
 }
 pub fn bg_field() -> Hsla {
-    current().bg_surface
+    bg_surface()
 }
 pub fn bg_surface() -> Hsla {
     current().bg_surface
