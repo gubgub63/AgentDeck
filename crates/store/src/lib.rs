@@ -1,10 +1,16 @@
-//! App state on disk + read-only import of the agents' own conversation history.
+//! App state on disk, plus read-only loading of transcripts for conversations
+//! AgentDeck itself started.
 //!
-//! - [`Store`]: the user's project list, persisted as JSON in
-//!   `~/Library/Application Support/AgentDeck/state.json`.
-//! - [`discover_projects`], [`list_conversations`], [`load_transcript`]: read what
-//!   Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`) already
-//!   recorded. Never written to.
+//! - [`Store`]: the user's project list and AgentDeck conversations, persisted as
+//!   JSON in `~/Library/Application Support/AgentDeck/state.json`.
+//!   `AGENTDECK_STATE` overrides that path. Finished bash runs live in sidecar
+//!   files under the same directory, keyed by conversation id.
+//! - [`list_conversations`] returns only conversations recorded by AgentDeck.
+//!   Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`, SQLite)
+//!   history is never imported into the sidebar.
+//! - [`load_transcript`] may read a CLI history file for a conversation the app
+//!   already owns, so a resumed chat can show its messages. Those files are never
+//!   written to.
 //!
 //! This API is the contract the UI codes against.
 //!
@@ -33,7 +39,7 @@ pub struct Project {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub agent: AgentKind,
     /// What to pass as `SessionConfig::resume`: Claude session id / Codex thread id.
@@ -44,7 +50,8 @@ pub struct ConversationSummary {
     pub title: String,
     /// Last activity, Unix milliseconds.
     pub updated_at_ms: i64,
-    /// The history file this was read from.
+    /// The history file this was read from, when known.
+    #[serde(default)]
     pub source: PathBuf,
 }
 
@@ -61,6 +68,9 @@ pub struct Store {
     #[serde(skip)]
     path: PathBuf,
     projects: Vec<Project>,
+    /// Conversations started inside AgentDeck. CLI history is never copied here.
+    #[serde(default)]
+    conversations: Vec<ConversationSummary>,
     #[serde(skip)]
     recovered: bool,
 }
@@ -76,10 +86,12 @@ fn project_id(path: &Path) -> String {
 }
 
 impl Store {
-    /// Open (or create empty) `~/Library/Application Support/AgentDeck/state.json`.
+    /// Open (or create empty) the default state file.
+    ///
+    /// `AGENTDECK_STATE` overrides the path so a test instance can avoid the user's store.
+    /// Default: `~/Library/Application Support/AgentDeck/state.json`.
     pub fn open_default() -> anyhow::Result<Self> {
-        let home = util::home_dir().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
-        Self::open_at(home.join("Library/Application Support/AgentDeck/state.json"))
+        Self::open_at(default_state_path()?)
     }
 
     /// Open (or create empty) the state file at `path`.
@@ -148,6 +160,94 @@ impl Store {
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
+
+    /// Conversations AgentDeck recorded for `project_path` (or a folder inside it).
+    pub fn conversations_for(&self, project_path: &Path) -> Vec<ConversationSummary> {
+        let canon = std::fs::canonicalize(project_path).ok();
+        let mut v: Vec<ConversationSummary> = self
+            .conversations
+            .iter()
+            .filter(|c| belongs_to_project(&c.cwd, project_path, canon.as_deref()))
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+        v
+    }
+
+    /// One pass over the saved AgentDeck conversations, bucketed by project path.
+    pub fn conversations_batch(&self, project_paths: &[PathBuf]) -> HashMap<PathBuf, Vec<ConversationSummary>> {
+        let targets: Vec<(&PathBuf, Option<PathBuf>)> =
+            project_paths.iter().map(|p| (p, std::fs::canonicalize(p).ok())).collect();
+        let mut out: HashMap<PathBuf, Vec<ConversationSummary>> =
+            project_paths.iter().map(|p| (p.clone(), Vec::new())).collect();
+        for conv in &self.conversations {
+            for (path, canon) in &targets {
+                if belongs_to_project(&conv.cwd, path, canon.as_deref())
+                    && let Some(bucket) = out.get_mut(*path)
+                {
+                    bucket.push(conv.clone());
+                }
+            }
+        }
+        for bucket in out.values_mut() {
+            bucket.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
+        }
+        out
+    }
+
+    /// Drop one AgentDeck conversation by id. Saves. Never touches CLI history files.
+    pub fn remove_conversation(&mut self, id: &str) -> anyhow::Result<()> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let before = self.conversations.len();
+        self.conversations.retain(|c| c.id != id);
+        if self.conversations.len() != before {
+            self.save()?;
+        }
+        if !self.path.as_os_str().is_empty() {
+            let sidecar = bash_sidecar_path(&self.path, id);
+            let _ = std::fs::remove_file(sidecar);
+        }
+        Ok(())
+    }
+
+    /// Record or refresh a conversation started in AgentDeck. Saves.
+    pub fn upsert_conversation(&mut self, mut conv: ConversationSummary) -> anyhow::Result<()> {
+        if conv.id.is_empty() {
+            return Ok(());
+        }
+        if (conv.source.as_os_str().is_empty() || !conv.source.exists())
+            && let Some(src) = locate_source(conv.agent, &conv.id)
+        {
+            conv.source = src;
+        }
+        if let Some(existing) = self.conversations.iter_mut().find(|c| c.agent == conv.agent && c.id == conv.id) {
+            if !is_placeholder_title(&conv.title) {
+                existing.title = conv.title;
+            }
+            existing.cwd = conv.cwd;
+            existing.updated_at_ms = existing.updated_at_ms.max(conv.updated_at_ms);
+            if !conv.source.as_os_str().is_empty() {
+                existing.source = conv.source;
+            }
+        } else {
+            if is_placeholder_title(&conv.title) {
+                conv.title = "New chat".into();
+            }
+            self.conversations.push(conv);
+        }
+        self.save()
+    }
+}
+
+fn is_placeholder_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty() || t == "New chat" || t == "(untitled)"
+}
+
+fn belongs_to_project(cwd: &Path, project_path: &Path, canon: Option<&Path>) -> bool {
+    cwd.starts_with(project_path) || canon.is_some_and(|p| cwd.starts_with(p))
 }
 
 fn claude_root() -> Option<PathBuf> {
@@ -158,65 +258,119 @@ fn codex_home() -> Option<PathBuf> {
     Some(util::home_dir()?.join(".codex"))
 }
 
-fn all_conversations(claude: Option<&Path>, codex_home: Option<&Path>) -> Vec<ConversationSummary> {
-    let mut all = Vec::new();
-    if let Some(r) = claude {
-        all.extend(claude::list_all(r));
-    }
-    if let Some(h) = codex_home {
-        // Rollout files first, then SQLite rows replace same-id entries (DB metadata wins).
-        let mut by_id: HashMap<String, ConversationSummary> =
-            codex::list_all(&h.join("sessions")).into_iter().map(|c| (c.id.clone(), c)).collect();
-        for c in codex_db::list_all(h) {
-            by_id.insert(c.id.clone(), c);
+/// Locate a CLI history file for one session id. Read-only; used only to load the
+/// transcript of a conversation AgentDeck already recorded.
+fn locate_source(agent: AgentKind, id: &str) -> Option<PathBuf> {
+    match agent {
+        AgentKind::Claude => claude_root().and_then(|r| claude::find_by_id(&r, id)),
+        AgentKind::Codex => {
+            let home = codex_home()?;
+            if let Some(p) = codex::find_by_id(&home.join("sessions"), id) {
+                return Some(p);
+            }
+            if let Some(db) = codex_db::db_if_thread(&home, id) {
+                if let Some(p) = codex_db::rollout_path(&db, id).filter(|p| p.is_file()) {
+                    return Some(p);
+                }
+                return Some(db);
+            }
+            None
         }
-        all.extend(by_id.into_values());
     }
-    all
 }
 
-fn discover_in(claude: Option<&Path>, codex: Option<&Path>) -> Vec<PathBuf> {
-    let mut latest: HashMap<PathBuf, i64> = HashMap::new();
-    for c in all_conversations(claude, codex) {
-        let e = latest.entry(c.cwd).or_insert(i64::MIN);
-        *e = (*e).max(c.updated_at_ms);
+/// Path of AgentDeck's `state.json`. Honors `AGENTDECK_STATE` when set.
+pub fn default_state_path() -> anyhow::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("AGENTDECK_STATE") {
+        return Ok(PathBuf::from(path));
     }
-    let mut v: Vec<(PathBuf, i64)> = latest.into_iter().filter(|(p, _)| p.is_dir()).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    v.into_iter().map(|(p, _)| p).collect()
+    let home = util::home_dir().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    Ok(home.join("Library/Application Support/AgentDeck/state.json"))
 }
 
-fn list_in(
-    claude: Option<&Path>,
-    codex: Option<&Path>,
-    project_path: &Path,
-) -> Vec<ConversationSummary> {
-    let canon = std::fs::canonicalize(project_path).ok();
-    let mut v: Vec<ConversationSummary> = all_conversations(claude, codex)
-        .into_iter()
-        .filter(|c| {
-            c.cwd.starts_with(project_path) || canon.as_ref().is_some_and(|p| c.cwd.starts_with(p))
-        })
+pub fn state_dir(state_path: &Path) -> PathBuf {
+    state_path.parent().unwrap_or(state_path).to_path_buf()
+}
+
+fn bash_sidecar_path(state_path: &Path, conv_id: &str) -> PathBuf {
+    state_dir(state_path).join("bash").join(format!("{}.json", sanitize_conv_id(conv_id)))
+}
+
+fn sanitize_conv_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    v.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id)));
-    v
+    if cleaned.is_empty() { "_".into() } else { cleaned }
 }
 
-/// Folders that appear as `cwd` in Claude/Codex history, that still exist on disk,
-/// most recently used first, without duplicates.
+/// Write finished bash runs for one AgentDeck conversation. Never touches CLI history.
+pub fn save_bash_sidecar(state_path: &Path, conv_id: &str, json: &[u8]) -> anyhow::Result<()> {
+    if conv_id.is_empty() {
+        return Ok(());
+    }
+    let path = bash_sidecar_path(state_path, conv_id);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Load the bash sidecar for one conversation. Missing file is an empty list.
+pub fn load_bash_sidecar(state_path: &Path, conv_id: &str) -> anyhow::Result<Vec<u8>> {
+    if conv_id.is_empty() {
+        return Ok(b"[]".to_vec());
+    }
+    let path = bash_sidecar_path(state_path, conv_id);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(b"[]".to_vec()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Folders previously discovered from CLI history. AgentDeck no longer imports
+/// projects or conversations from Claude Code or Codex, so this is always empty.
 pub fn discover_projects() -> Vec<PathBuf> {
-    discover_in(claude_root().as_deref(), codex_home().as_deref())
+    Vec::new()
 }
 
-/// Conversations of both agents whose cwd is `project_path` (or inside it, e.g. a
-/// worktree under it), newest first.
+/// AgentDeck conversations whose cwd is `project_path` (or inside it), newest first.
+/// CLI-only history is not included.
 pub fn list_conversations(project_path: &Path) -> anyhow::Result<Vec<ConversationSummary>> {
-    Ok(list_in(claude_root().as_deref(), codex_home().as_deref(), project_path))
+    let store = Store::open_default()?;
+    Ok(store.conversations_for(project_path))
+}
+
+/// Bucket saved AgentDeck conversations by project path (newest first).
+pub fn list_conversations_batch(project_paths: &[PathBuf]) -> HashMap<PathBuf, Vec<ConversationSummary>> {
+    match Store::open_default() {
+        Ok(store) => store.conversations_batch(project_paths),
+        Err(_) => project_paths.iter().map(|p| (p.clone(), Vec::new())).collect(),
+    }
 }
 
 /// The visible messages of one conversation, in order (user / assistant text, tool calls).
 pub fn load_transcript(conversation: &ConversationSummary) -> anyhow::Result<Vec<TranscriptEntry>> {
+    let resolved;
+    let conversation = if conversation.source.as_os_str().is_empty() || !conversation.source.exists() {
+        let mut c = conversation.clone();
+        if let Some(src) = locate_source(c.agent, &c.id) {
+            c.source = src;
+        }
+        resolved = c;
+        &resolved
+    } else {
+        conversation
+    };
     let src = &conversation.source;
+    if src.as_os_str().is_empty() || !src.exists() {
+        return Ok(Vec::new());
+    }
     let entries = match conversation.agent {
         AgentKind::Claude => claude::transcript(src)?,
         AgentKind::Codex if src.extension().and_then(|e| e.to_str()) == Some("sqlite") => {
@@ -268,41 +422,176 @@ mod tests {
         assert!(s2.add_project(t.0.join("missing")).is_err());
     }
 
+    fn file_fingerprint(path: &Path) -> (u64, i64) {
+        let meta = std::fs::metadata(path).unwrap();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        (meta.len(), mtime)
+    }
+
     #[test]
-    fn list_and_discover() {
-        let t = TempDir::new("list");
+    fn cli_history_is_not_listed_and_app_chats_persist() {
+        let t = TempDir::new("app-history");
         let proj = t.0.join("proj");
         let wt = proj.join("wt");
         let other = t.0.join("other");
-        let sibling = t.0.join("proj-sibling");
-        for d in [&wt, &other, &sibling] {
+        for d in [&wt, &other] {
             std::fs::create_dir_all(d).unwrap();
         }
         let c = |p: &Path| p.to_str().unwrap().to_string();
-        t.write("claude/-p/s1.jsonl", &claude_line(&c(&proj), "2026-01-01T00:00:00.000Z", "old one"));
-        t.write("claude/-w/s2.jsonl", &claude_line(&c(&wt), "2026-03-01T00:00:00.000Z", "in worktree"));
-        t.write("claude/-o/s3.jsonl", &claude_line(&c(&other), "2026-02-01T00:00:00.000Z", "other"));
-        t.write("claude/-s/s4.jsonl", &claude_line(&c(&sibling), "2026-02-02T00:00:00.000Z", "sibling"));
-        t.write("claude/-g/s5.jsonl", &claude_line("/gone/forever", "2026-04-01T00:00:00.000Z", "gone"));
+        let claude_cli = t.write(
+            "claude/-p/cli-only.jsonl",
+            &claude_line(&c(&proj), "2026-01-01T00:00:00.000Z", "cli only chat"),
+        );
+        let claude_wt = t.write(
+            "claude/-w/cli-wt.jsonl",
+            &claude_line(&c(&wt), "2026-03-01T00:00:00.000Z", "in worktree"),
+        );
         let codex = format!(
             "{{\"type\":\"session_meta\",\"timestamp\":\"2026-02-15T00:00:00.000Z\",\"payload\":{{\"id\":\"cx1\",\"cwd\":\"{}\"}}}}\n{{\"timestamp\":\"2026-02-15T00:00:01.000Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"codex q\"}}]}}}}\n",
             c(&proj)
         );
-        t.write("codex/sessions/2026/02/15/rollout-x-00000000-0000-0000-0000-000000000000.jsonl", &codex);
-        let (cr, xr) = (t.0.join("claude"), t.0.join("codex"));
-
-        let l = list_in(Some(&cr), Some(&xr), &proj);
-        let titles: Vec<_> = l.iter().map(|c| (c.agent, c.title.as_str())).collect();
-        assert_eq!(
-            titles,
-            vec![
-                (AgentKind::Claude, "in worktree"),
-                (AgentKind::Codex, "codex q"),
-                (AgentKind::Claude, "old one"),
-            ]
+        let codex_cli = t.write(
+            "codex/sessions/2026/02/15/rollout-x-00000000-0000-0000-0000-000000000000.jsonl",
+            &codex,
         );
-        let d = discover_in(Some(&cr), Some(&xr));
-        assert_eq!(d, vec![wt.clone(), proj.clone(), sibling.clone(), other.clone()]);
-        assert!(!d.contains(&PathBuf::from("/gone/forever")));
+        let before = [
+            (claude_cli.clone(), file_fingerprint(&claude_cli)),
+            (claude_wt.clone(), file_fingerprint(&claude_wt)),
+            (codex_cli.clone(), file_fingerprint(&codex_cli)),
+        ];
+
+        // CLI fixtures still parse, proving they would have been importable before.
+        assert_eq!(claude::list_all(&t.0.join("claude")).len(), 2);
+        assert_eq!(codex::list_all(&t.0.join("codex/sessions")).len(), 1);
+
+        let state = t.0.join("state.json");
+        let mut store = Store::open_at(&state).unwrap();
+        store.add_project(&proj).unwrap();
+        assert!(store.conversations_for(&proj).is_empty());
+        assert!(discover_projects().is_empty());
+
+        let app_chat = ConversationSummary {
+            agent: AgentKind::Claude,
+            id: "app-session-1".into(),
+            cwd: proj.clone(),
+            title: "started in AgentDeck".into(),
+            updated_at_ms: 1_700_000_000_000,
+            source: PathBuf::new(),
+        };
+        store.upsert_conversation(app_chat.clone()).unwrap();
+        let listed = store.conversations_for(&proj);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "app-session-1");
+        assert_eq!(listed[0].title, "started in AgentDeck");
+        assert!(listed.iter().all(|c| c.id != "cli-only" && c.id != "cli-wt" && c.id != "cx1"));
+
+        let batch = store.conversations_batch(&[proj.clone(), other.clone()]);
+        assert_eq!(batch.get(&proj).map(Vec::len), Some(1));
+        assert_eq!(batch.get(&other).map(Vec::len), Some(0));
+
+        let reopened = Store::open_at(&state).unwrap();
+        assert_eq!(reopened.projects().len(), 1);
+        let again = reopened.conversations_for(&proj);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, "app-session-1");
+        assert_eq!(again[0].title, "started in AgentDeck");
+
+        // Placeholder titles from a fresh resume must not wipe the saved title.
+        let mut store = reopened;
+        store
+            .upsert_conversation(ConversationSummary {
+                title: "New chat".into(),
+                updated_at_ms: 1_700_000_000_100,
+                ..app_chat
+            })
+            .unwrap();
+        assert_eq!(store.conversations_for(&proj)[0].title, "started in AgentDeck");
+
+        for (path, fp) in &before {
+            assert_eq!(&file_fingerprint(path), fp, "CLI history file changed: {path:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&claude_cli).unwrap(),
+            claude_line(&c(&proj), "2026-01-01T00:00:00.000Z", "cli only chat")
+        );
+    }
+
+    #[test]
+    fn old_state_without_conversations_keeps_projects() {
+        let t = TempDir::new("legacy-state");
+        let proj = t.0.join("kept");
+        std::fs::create_dir_all(&proj).unwrap();
+        let state = t.0.join("state.json");
+        let json = format!(
+            "{{\n  \"projects\": [{{\"id\": \"abc\", \"name\": \"kept\", \"path\": \"{}\"}}]\n}}\n",
+            proj.display()
+        );
+        std::fs::write(&state, json).unwrap();
+        let store = Store::open_at(&state).unwrap();
+        assert_eq!(store.projects().len(), 1);
+        assert_eq!(store.projects()[0].name, "kept");
+        assert!(store.conversations_for(&proj).is_empty());
+    }
+
+    #[test]
+    fn remove_conversation_persists_and_leaves_cli_history() {
+        let t = TempDir::new("remove-conv");
+        let proj = t.0.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let claude = t.write("claude/keep.jsonl", "cli\n");
+        let state = t.0.join("state.json");
+        let mut store = Store::open_at(&state).unwrap();
+        store.add_project(&proj).unwrap();
+        store
+            .upsert_conversation(ConversationSummary {
+                agent: AgentKind::Claude,
+                id: "keep-me".into(),
+                cwd: proj.clone(),
+                title: "Keep".into(),
+                updated_at_ms: 2,
+                source: PathBuf::new(),
+            })
+            .unwrap();
+        store
+            .upsert_conversation(ConversationSummary {
+                agent: AgentKind::Claude,
+                id: "drop-me".into(),
+                cwd: proj.clone(),
+                title: "Drop".into(),
+                updated_at_ms: 1,
+                source: PathBuf::new(),
+            })
+            .unwrap();
+        save_bash_sidecar(&state, "drop-me", br#"[{"id":"b1"}]"#).unwrap();
+        store.remove_conversation("drop-me").unwrap();
+        let listed = store.conversations_for(&proj);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "keep-me");
+        let reopened = Store::open_at(&state).unwrap();
+        assert_eq!(reopened.conversations_for(&proj).len(), 1);
+        assert_eq!(reopened.conversations_for(&proj)[0].id, "keep-me");
+        assert!(!state_dir(&state).join("bash/drop-me.json").exists());
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), "cli\n");
+    }
+
+    #[test]
+    fn bash_sidecar_roundtrip_stays_beside_state() {
+        let t = TempDir::new("bash-sidecar");
+        let state = t.0.join("AgentDeck/state.json");
+        Store::open_at(&state).unwrap();
+        let payload = br#"[{"id":"b1","command":"pwd"}]"#;
+        save_bash_sidecar(&state, "conv-1", payload).unwrap();
+        let loaded = load_bash_sidecar(&state, "conv-1").unwrap();
+        assert_eq!(loaded, payload);
+        let sidecar = t.0.join("AgentDeck/bash/conv-1.json");
+        assert!(sidecar.is_file());
+        assert!(!t.0.join(".claude").exists());
+        assert!(!t.0.join(".codex").exists());
+        assert_eq!(load_bash_sidecar(&state, "missing").unwrap(), b"[]");
     }
 }

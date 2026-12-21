@@ -1,21 +1,30 @@
 //! Shared helpers: title cleanup, timestamps, head/tail file reading, head cache.
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
+#[cfg(test)]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
 use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
 /// Max bytes read from the start of a history file to find cwd / id / title.
+#[cfg(test)]
 pub(crate) const HEAD_BUDGET: usize = 1_000_000;
 /// Bytes read from the end of a history file to find the last timestamp.
+#[cfg(test)]
 const TAIL_BYTES: u64 = 64 * 1024;
+#[cfg(test)]
 const TITLE_MAX: usize = 80;
 
 /// What a quick head-scan of a history file yields.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct Head {
     pub id: String,
@@ -25,6 +34,7 @@ pub(crate) struct Head {
 }
 
 /// One line, whitespace collapsed, at most ~80 chars with an ellipsis.
+#[cfg(test)]
 pub(crate) fn make_title(text: &str) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.is_empty() {
@@ -52,6 +62,7 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
 }
 
 /// Parse `2026-12-18T09:26:48.557Z` into Unix ms. Only UTC (`Z`) is supported.
+#[cfg(test)]
 pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let s = s.trim().strip_suffix('Z')?;
     let (date, time) = s.split_once('T')?;
@@ -84,6 +95,7 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + ms)
 }
 
+#[cfg(test)]
 pub(crate) fn mtime_ms(path: &Path) -> i64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -95,10 +107,12 @@ pub(crate) fn mtime_ms(path: &Path) -> i64 {
 
 /// Timestamp (ms) of the last record carrying a top-level `timestamp`, read from
 /// the last 64 KB of the file. Falls back to the file mtime.
+#[cfg(test)]
 pub(crate) fn last_timestamp_ms(path: &Path) -> i64 {
     tail_timestamp(path).unwrap_or_else(|| mtime_ms(path))
 }
 
+#[cfg(test)]
 fn tail_timestamp(path: &Path) -> Option<i64> {
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
@@ -122,12 +136,14 @@ fn tail_timestamp(path: &Path) -> Option<i64> {
     None
 }
 
+#[cfg(test)]
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Iterate JSON lines of the head of a file, up to [`HEAD_BUDGET`] bytes (a line
 /// that crosses the budget is still read whole). `f` returns `true` to stop.
+#[cfg(test)]
 pub(crate) fn scan_head<F: FnMut(&Value) -> bool>(path: &Path, mut f: F) -> std::io::Result<()> {
     let mut r = BufReader::new(File::open(path)?);
     let mut buf = Vec::new();
@@ -166,10 +182,12 @@ pub(crate) fn scan_all<F: FnMut(&Value)>(path: &Path, mut f: F) -> std::io::Resu
     Ok(())
 }
 
+#[cfg(test)]
 type CacheMap = HashMap<PathBuf, (i64, u64, Option<Head>)>;
 
 /// Head-scan results cached per (path, mtime, size) for the process lifetime, so
 /// repeated `list_conversations` calls (one per project) stay near-instant.
+#[cfg(test)]
 pub(crate) fn cached_head(path: &Path, scan: impl FnOnce(&Path) -> Option<Head>) -> Option<Head> {
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);

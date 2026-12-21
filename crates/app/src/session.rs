@@ -7,8 +7,9 @@ use std::sync::OnceLock;
 
 use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
-use agentdeck_core::{AgentBackend, AgentEvent, AgentKind, SessionConfig, SessionHandle};
+use agentdeck_core::{AgentBackend, AgentEvent, AgentKind, ContextUsage, SessionConfig, SessionHandle};
 use agentdeck_store::TranscriptEntry;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The one multi-thread tokio runtime of the app (backends spawn child processes on it).
@@ -16,7 +17,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("agentdeck-rt")
             .build()
@@ -61,13 +62,92 @@ pub enum ApprovalState {
     Denied,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum BashStatus {
+    Running,
+    Exited { code: i32 },
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashRun {
+    pub id: String,
+    pub command: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub started_at_ms: i64,
+    pub duration_ms: u64,
+    pub status: BashStatus,
+    /// Count of User/Assistant/Tool items that preceded this run.
+    pub after_cli_items: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum Item {
     User(String),
     Assistant(String),
-    Tool { id: String, name: String, summary: String, state: ToolState, output: Option<String> },
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        state: ToolState,
+        output: Option<String>,
+        /// Lines added / removed by an edit, when the call carried enough to tell.
+        delta: Option<(u32, u32)>,
+    },
     Approval { request_id: String, tool: String, description: String, state: ApprovalState },
     Error(String),
+    /// Centered notice after a model / effort switch.
+    SystemNotice(String),
+    Bash(BashRun),
+}
+
+pub fn is_cli_item(item: &Item) -> bool {
+    matches!(item, Item::User(_) | Item::Assistant(_) | Item::Tool { .. })
+}
+
+pub fn cli_item_count(items: &[Item]) -> usize {
+    items.iter().filter(|i| is_cli_item(i)).count()
+}
+
+pub fn merge_bash_runs(cli_items: Vec<Item>, mut runs: Vec<BashRun>) -> Vec<Item> {
+    runs.retain(|r| r.status != BashStatus::Running);
+    runs.sort_by(|a, b| a.after_cli_items.cmp(&b.after_cli_items).then(a.started_at_ms.cmp(&b.started_at_ms)));
+    let mut out = Vec::with_capacity(cli_items.len() + runs.len());
+    let mut cli_seen = 0usize;
+    let mut ri = 0usize;
+    while ri < runs.len() && runs[ri].after_cli_items == 0 {
+        out.push(Item::Bash(runs[ri].clone()));
+        ri += 1;
+    }
+    for item in cli_items {
+        let cli = is_cli_item(&item);
+        out.push(item);
+        if cli {
+            cli_seen += 1;
+            while ri < runs.len() && runs[ri].after_cli_items == cli_seen {
+                out.push(Item::Bash(runs[ri].clone()));
+                ri += 1;
+            }
+        }
+    }
+    while ri < runs.len() {
+        out.push(Item::Bash(runs[ri].clone()));
+        ri += 1;
+    }
+    out
+}
+
+pub fn recompute_after_cli_items(items: &mut [Item]) {
+    let mut n = 0usize;
+    for item in items {
+        match item {
+            Item::Bash(run) => run.after_cli_items = n,
+            other if is_cli_item(other) => n += 1,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -80,6 +160,33 @@ pub struct Transcript {
     pub session_id: Option<String>,
     /// Last rate-limit info reported by the CLI, if any.
     pub rate_limit: Option<Value>,
+    /// Context window fill of the live conversation, once the agent reported it.
+    pub context: Option<ContextUsage>,
+    /// Claude Code subagents spawned in this session (`Agent` / `Task`).
+    pub subagents: Vec<Subagent>,
+    /// True between `TurnStarted` and `TurnCompleted`.
+    turn_open: bool,
+}
+
+/// Lifecycle of one Claude Code subagent inside a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// One tracked subagent: id is the spawning `tool_use` id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subagent {
+    pub id: String,
+    pub label: String,
+    pub subagent_type: String,
+    pub parent_id: Option<String>,
+    pub status: SubagentStatus,
+    pub started_at_ms: i64,
+    /// Survives the parent `tool_result` / turn end until Claude reports the task done.
+    pub backgrounded: bool,
 }
 
 impl Default for Transcript {
@@ -91,6 +198,9 @@ impl Default for Transcript {
             model: None,
             session_id: None,
             rate_limit: None,
+            context: None,
+            subagents: Vec::new(),
+            turn_open: false,
         }
     }
 }
@@ -108,9 +218,34 @@ impl Transcript {
                     summary,
                     state: ToolState::History,
                     output: None,
+                    delta: None,
                 },
             })
             .collect();
+    }
+
+    /// Insert loaded history in front of any live items already on this transcript.
+    /// Used when a resumed conversation's store load finishes after the session started.
+    #[cfg(test)]
+    pub fn prepend_history(&mut self, entries: Vec<TranscriptEntry>) {
+        self.prepend_history_with_bash(entries, Vec::new());
+    }
+
+    pub fn prepend_history_with_bash(&mut self, entries: Vec<TranscriptEntry>, runs: Vec<BashRun>) {
+        let mut history = Transcript::default();
+        history.load_history(entries);
+        let live = std::mem::take(&mut self.items);
+        let live_ids: std::collections::HashSet<String> = live
+            .iter()
+            .filter_map(|i| match i {
+                Item::Bash(run) => Some(run.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let runs: Vec<BashRun> = runs.into_iter().filter(|r| !live_ids.contains(&r.id)).collect();
+        self.items = merge_bash_runs(history.items, runs);
+        self.items.extend(live);
+        recompute_after_cli_items(&mut self.items);
     }
 
     pub fn push_user(&mut self, text: String) {
@@ -118,11 +253,57 @@ impl Transcript {
         self.status = Status::Working;
     }
 
+    /// Drop `items[ix..]` and any in-flight stream so an edited user turn can restart.
+    pub fn truncate_from(&mut self, ix: usize) {
+        if ix < self.items.len() {
+            self.items.truncate(ix);
+        }
+        self.streaming.clear();
+        self.turn_open = false;
+        if !matches!(self.status, Status::Empty | Status::Starting | Status::Exited) {
+            self.status = Status::Idle;
+        }
+    }
+
+    /// Append a bash run. Does not change transcript status.
+    pub fn push_bash(&mut self, mut run: BashRun) {
+        run.after_cli_items = cli_item_count(&self.items);
+        self.items.push(Item::Bash(run));
+    }
+
+    pub fn bash_mut(&mut self, id: &str) -> Option<&mut BashRun> {
+        self.items.iter_mut().rev().find_map(|i| match i {
+            Item::Bash(run) if run.id == id => Some(run),
+            _ => None,
+        })
+    }
+
+    pub fn bash(&self, id: &str) -> Option<&BashRun> {
+        self.items.iter().rev().find_map(|i| match i {
+            Item::Bash(run) if run.id == id => Some(run),
+            _ => None,
+        })
+    }
+
+    pub fn finished_bash_runs(&self) -> Vec<BashRun> {
+        self.items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Bash(run) if run.status != BashStatus::Running => Some(run.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Fold one backend event into the transcript.
     pub fn apply(&mut self, event: AgentEvent) {
         match event {
-            // Handled by the usage indicator / composer autocomplete (TODO).
-            AgentEvent::Usage(_) | AgentEvent::Completions { .. } => {}
+            // Completions / models also mark a Starting session as ready (see below).
+            AgentEvent::Usage(_) => {}
+            AgentEvent::ContextUsage(c) => self.context = Some(c),
+            AgentEvent::ModelChanged { model, .. } => {
+                self.model = Some(model);
+            }
             AgentEvent::SessionStarted { session_id, model } => {
                 self.session_id = Some(session_id);
                 self.model = model.or(self.model.take());
@@ -130,7 +311,18 @@ impl Transcript {
                     self.status = Status::Idle;
                 }
             }
-            AgentEvent::TurnStarted => self.status = Status::Working,
+            AgentEvent::Completions { .. } | AgentEvent::AvailableModels { .. }
+                if matches!(self.status, Status::Starting) =>
+            {
+                // Handshake completed: the CLI is ready even if SessionStarted
+                // has not been mapped yet.
+                self.status = Status::Idle;
+            }
+            AgentEvent::Completions { .. } | AgentEvent::AvailableModels { .. } => {}
+            AgentEvent::TurnStarted => {
+                self.turn_open = true;
+                self.status = Status::Working;
+            }
             AgentEvent::TextDelta { text } => {
                 self.streaming.push_str(&text);
                 self.status = Status::Working;
@@ -145,7 +337,21 @@ impl Transcript {
             AgentEvent::ToolCall { id, name, input } => {
                 self.flush_streaming();
                 let summary = summarize_input(&name, &input);
-                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None });
+                let delta = edit_delta(&name, &input);
+                self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, delta });
+            }
+            AgentEvent::ToolOutput { id, chunk } => {
+                for item in self.items.iter_mut().rev() {
+                    if let Item::Tool { id: tid, output, .. } = item
+                        && *tid == id
+                    {
+                        match output {
+                            Some(existing) => existing.push_str(&chunk),
+                            None => *output = Some(chunk),
+                        }
+                        break;
+                    }
+                }
             }
             AgentEvent::ToolResult { id, output, is_error } => {
                 for item in self.items.iter_mut().rev() {
@@ -156,6 +362,29 @@ impl Transcript {
                         *out = Some(output);
                         break;
                     }
+                }
+                let backgrounded = self.subagents.iter().any(|s| s.id == id && s.backgrounded);
+                if !backgrounded {
+                    self.finish_subagent(&id, is_error);
+                }
+            }
+            AgentEvent::SubagentStarted { id, label, subagent_type, parent_id, backgrounded } => {
+                self.start_subagent(id, label, subagent_type, parent_id, backgrounded);
+            }
+            AgentEvent::SubagentProgress { id } => {
+                if let Some(s) = self.subagents.iter_mut().find(|s| s.id == id)
+                    && s.status == SubagentStatus::Running
+                {
+                    self.status = Status::Working;
+                }
+            }
+            AgentEvent::SubagentFinished { id, failed } => {
+                self.finish_subagent(&id, failed);
+                if !self.turn_open
+                    && self.status == Status::Working
+                    && !self.subagents.iter().any(|s| s.status == SubagentStatus::Running)
+                {
+                    self.status = Status::Idle;
                 }
             }
             AgentEvent::ApprovalRequested(req) => {
@@ -171,9 +400,14 @@ impl Transcript {
             AgentEvent::RateLimit { info } => self.rate_limit = Some(info),
             AgentEvent::TurnCompleted { is_error, error } => {
                 self.flush_streaming();
+                self.turn_open = false;
+                self.finish_foreground_subagents(is_error);
                 if is_error {
                     self.items.push(Item::Error(error.unwrap_or_else(|| "turn failed".into())));
                     self.status = Status::Error;
+                } else if self.subagents.iter().any(|s| s.status == SubagentStatus::Running) {
+                    // Background Claude agents keep working after the parent turn ends.
+                    self.status = Status::Working;
                 } else {
                     self.status = Status::Idle;
                 }
@@ -185,12 +419,88 @@ impl Transcript {
             }
             AgentEvent::Exited { code } => {
                 self.flush_streaming();
+                self.finish_running_subagents(code.is_some_and(|c| c != 0));
                 if code.is_some_and(|c| c != 0) && self.status != Status::Error {
                     self.items.push(Item::Error(format!("agent exited with code {}", code.unwrap_or(-1))));
                 }
                 self.status = Status::Exited;
             }
         }
+    }
+
+    fn start_subagent(
+        &mut self,
+        id: String,
+        label: String,
+        subagent_type: String,
+        parent_id: Option<String>,
+        backgrounded: bool,
+    ) {
+        if let Some(existing) = self.subagents.iter_mut().find(|s| s.id == id) {
+            existing.status = SubagentStatus::Running;
+            if !label.is_empty() {
+                existing.label = label;
+            }
+            if !subagent_type.is_empty() {
+                existing.subagent_type = subagent_type;
+            }
+            if parent_id.is_some() {
+                existing.parent_id = parent_id;
+            }
+            existing.backgrounded |= backgrounded;
+            self.status = Status::Working;
+            return;
+        }
+        self.subagents.push(Subagent {
+            id,
+            label,
+            subagent_type,
+            parent_id,
+            status: SubagentStatus::Running,
+            started_at_ms: crate::usage::now_ms(),
+            backgrounded,
+        });
+        self.status = Status::Working;
+    }
+
+    fn finish_subagent(&mut self, id: &str, failed: bool) {
+        if let Some(s) = self.subagents.iter_mut().find(|s| s.id == id)
+            && s.status == SubagentStatus::Running
+        {
+            s.status = if failed { SubagentStatus::Failed } else { SubagentStatus::Completed };
+        }
+    }
+
+    fn finish_running_subagents(&mut self, failed: bool) {
+        for s in &mut self.subagents {
+            if s.status == SubagentStatus::Running {
+                s.status = if failed { SubagentStatus::Failed } else { SubagentStatus::Completed };
+            }
+        }
+    }
+
+    fn finish_foreground_subagents(&mut self, failed: bool) {
+        for s in &mut self.subagents {
+            if s.status == SubagentStatus::Running && !s.backgrounded {
+                s.status = if failed { SubagentStatus::Failed } else { SubagentStatus::Completed };
+            }
+        }
+    }
+
+    /// User interrupt / cancel: remaining running subagents stop.
+    pub fn cancel_running_subagents(&mut self) {
+        self.finish_running_subagents(true);
+        self.turn_open = false;
+    }
+
+    #[cfg(test)]
+    pub fn running_subagents(&self) -> impl Iterator<Item = &Subagent> {
+        self.subagents.iter().filter(|s| s.status == SubagentStatus::Running)
+    }
+
+    #[cfg(test)]
+    pub fn running_subagent_count(&self) -> usize {
+        self.running_subagents().count()
     }
 
     /// Keep streamed text that never got its final message (interrupt, crash).
@@ -232,6 +542,43 @@ pub fn summarize_input(name: &str, input: &Value) -> String {
     one_line(&text, 140)
 }
 
+/// Lines added / removed by an edit tool call (common leading and trailing lines ignored).
+pub fn edit_delta(name: &str, input: &Value) -> Option<(u32, u32)> {
+    let name = name.to_lowercase();
+    let pair = |old: &str, new: &str| -> (u32, u32) {
+        let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+        let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+        let tail = o[head..].iter().rev().zip(n[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+        ((n.len() - head - tail) as u32, (o.len() - head - tail) as u32)
+    };
+    let get = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    if name.contains("multiedit") {
+        let edits = input.get("edits")?.as_array()?;
+        return Some(edits.iter().fold((0, 0), |acc, e| {
+            let (a, d) = pair(&get(e, "old_string").unwrap_or_default(), &get(e, "new_string").unwrap_or_default());
+            (acc.0 + a, acc.1 + d)
+        }));
+    }
+    if name.contains("edit") && !name.contains("notebook") {
+        let new = get(input, "new_string")?;
+        return Some(pair(&get(input, "old_string").unwrap_or_default(), &new));
+    }
+    if name == "write" {
+        return Some((get(input, "content")?.lines().count() as u32, 0));
+    }
+    None
+}
+
+pub const MAX_TOOL_OUTPUT_CHARS: usize = 4000;
+
+pub fn visible_tool_output(full: &str, show_all: bool) -> (String, bool) {
+    if show_all || full.chars().count() <= MAX_TOOL_OUTPUT_CHARS {
+        (full.to_string(), false)
+    } else {
+        (full.chars().take(MAX_TOOL_OUTPUT_CHARS).collect(), true)
+    }
+}
+
 pub fn one_line(text: &str, max: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max {
@@ -247,6 +594,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncate_from_drops_the_edited_turn_and_later_items() {
+        let mut t = Transcript::default();
+        t.push_user("keep".into());
+        t.apply(AgentEvent::AssistantMessage { text: "kept reply".into() });
+        t.push_user("edit me\nsecond line".into());
+        t.apply(AgentEvent::AssistantMessage { text: "later".into() });
+        t.streaming = "partial".into();
+        t.truncate_from(2);
+        assert_eq!(t.items.len(), 2);
+        match &t.items[0] {
+            Item::User(text) => assert_eq!(text, "keep"),
+            other => panic!("expected kept user turn, got {other:?}"),
+        }
+        assert!(t.streaming.is_empty());
+        assert_eq!(t.status, Status::Idle);
+    }
+
+    #[test]
+    fn edit_delta_ignores_unchanged_lines() {
+        let input = serde_json::json!({"old_string": "a\nb\nc", "new_string": "a\nB\nB2\nc"});
+        assert_eq!(edit_delta("Edit", &input), Some((2, 1)));
+        assert_eq!(edit_delta("Read", &input), None);
+    }
+
+    #[test]
     fn final_message_replaces_stream() {
         let mut t = Transcript::default();
         t.apply(AgentEvent::TextDelta { text: "po".into() });
@@ -254,5 +626,224 @@ mod tests {
         t.apply(AgentEvent::AssistantMessage { text: "pong".into() });
         assert!(t.streaming.is_empty());
         assert_eq!(t.items.len(), 1);
+    }
+
+    #[test]
+    fn subagent_running_count_tracks_start_progress_and_finish() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::TurnStarted);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "a".into(),
+            label: "Scan".into(),
+            subagent_type: "Explore".into(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        t.apply(AgentEvent::SubagentStarted {
+            id: "b".into(),
+            label: "Tests".into(),
+            subagent_type: "Task".into(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        assert_eq!(t.running_subagent_count(), 2);
+        t.apply(AgentEvent::SubagentProgress { id: "a".into() });
+        assert_eq!(t.running_subagent_count(), 2);
+        t.apply(AgentEvent::SubagentFinished { id: "a".into(), failed: false });
+        assert_eq!(t.running_subagent_count(), 1);
+        t.apply(AgentEvent::ToolResult { id: "b".into(), output: "nope".into(), is_error: true });
+        assert_eq!(t.running_subagent_count(), 0);
+        assert_eq!(t.subagents[1].status, SubagentStatus::Failed);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "c".into(),
+            label: " leftover".into(),
+            subagent_type: String::new(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        t.apply(AgentEvent::TurnCompleted { is_error: false, error: None });
+        assert_eq!(t.running_subagent_count(), 0);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "d".into(),
+            label: "cancel me".into(),
+            subagent_type: String::new(),
+            parent_id: None,
+            backgrounded: false,
+        });
+        t.cancel_running_subagents();
+        assert_eq!(t.running_subagent_count(), 0);
+        assert_eq!(t.subagents.iter().find(|s| s.id == "d").unwrap().status, SubagentStatus::Failed);
+    }
+
+    #[test]
+    fn background_subagent_survives_tool_result_and_turn_end() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::TurnStarted);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "bg".into(),
+            label: "Scan api".into(),
+            subagent_type: "Explore".into(),
+            parent_id: None,
+            backgrounded: true,
+        });
+        t.apply(AgentEvent::ToolResult {
+            id: "bg".into(),
+            output: "Async agent launched".into(),
+            is_error: false,
+        });
+        assert_eq!(t.running_subagent_count(), 1);
+        t.apply(AgentEvent::TurnCompleted { is_error: false, error: None });
+        assert_eq!(t.running_subagent_count(), 1);
+        assert_eq!(t.status, Status::Working);
+        t.apply(AgentEvent::SubagentFinished { id: "bg".into(), failed: false });
+        assert_eq!(t.running_subagent_count(), 0);
+        assert_eq!(t.status, Status::Idle);
+        t.apply(AgentEvent::SubagentStarted {
+            id: "bg2".into(),
+            label: "Write tests".into(),
+            subagent_type: "Explore".into(),
+            parent_id: None,
+            backgrounded: true,
+        });
+        t.cancel_running_subagents();
+        assert_eq!(t.running_subagent_count(), 0);
+    }
+
+    #[test]
+    fn prepend_history_keeps_live_tail() {
+        let mut t = Transcript::default();
+        t.push_user("live follow-up".into());
+        t.prepend_history(vec![
+            TranscriptEntry::User("hello".into()),
+            TranscriptEntry::Assistant("hi".into()),
+        ]);
+        assert_eq!(t.items.len(), 3);
+        assert!(matches!(&t.items[0], Item::User(s) if s == "hello"));
+        assert!(matches!(&t.items[1], Item::Assistant(s) if s == "hi"));
+        assert!(matches!(&t.items[2], Item::User(s) if s == "live follow-up"));
+    }
+
+    #[test]
+    fn starting_becomes_idle_on_session_or_handshake() {
+        let mut t = Transcript::default();
+        t.status = Status::Starting;
+        t.apply(AgentEvent::AvailableModels { models: vec![] });
+        assert_eq!(t.status, Status::Idle);
+
+        t.status = Status::Starting;
+        t.apply(AgentEvent::SessionStarted { session_id: "s1".into(), model: None });
+        assert_eq!(t.status, Status::Idle);
+        assert_eq!(t.session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn merge_bash_runs_after_cli_history() {
+        let history = vec![
+            Item::User("hello".into()),
+            Item::Assistant("hi".into()),
+            Item::User("again".into()),
+        ];
+        let run = BashRun {
+            id: "b1".into(),
+            command: "pwd".into(),
+            stdout: "/proj\n".into(),
+            stderr: String::new(),
+            started_at_ms: 1,
+            duration_ms: 2,
+            status: BashStatus::Exited { code: 0 },
+            after_cli_items: 2,
+        };
+        let merged = merge_bash_runs(history, vec![run]);
+        assert_eq!(merged.len(), 4);
+        assert!(matches!(&merged[2], Item::Bash(r) if r.command == "pwd" && r.after_cli_items == 2));
+        assert!(matches!(&merged[3], Item::User(s) if s == "again"));
+    }
+
+    #[test]
+    fn tool_output_appends_then_result_replaces() {
+        let mut t = Transcript::default();
+        t.apply(AgentEvent::ToolCall {
+            id: "c1".into(),
+            name: "commandExecution".into(),
+            input: serde_json::json!({"command": "echo"}),
+        });
+        t.apply(AgentEvent::ToolOutput { id: "c1".into(), chunk: "LIVE1\n".into() });
+        t.apply(AgentEvent::ToolOutput { id: "c1".into(), chunk: "LIVE2\n".into() });
+        match &t.items[0] {
+            Item::Tool { output, state, .. } => {
+                assert_eq!(output.as_deref(), Some("LIVE1\nLIVE2\n"));
+                assert_eq!(*state, ToolState::Running);
+            }
+            other => panic!("expected tool, got {other:?}"),
+        }
+        t.apply(AgentEvent::ToolResult {
+            id: "c1".into(),
+            output: "LIVE1\nLIVE2\nLIVE3\n".into(),
+            is_error: false,
+        });
+        match &t.items[0] {
+            Item::Tool { output, state, .. } => {
+                assert_eq!(output.as_deref(), Some("LIVE1\nLIVE2\nLIVE3\n"));
+                assert_eq!(*state, ToolState::Ok);
+            }
+            other => panic!("expected tool, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn visible_tool_output_truncates_until_show_all() {
+        let (visible, voir_tout) = visible_tool_output("hello", false);
+        assert_eq!(visible, "hello");
+        assert!(!voir_tout);
+
+        let long: String = "a".repeat(MAX_TOOL_OUTPUT_CHARS + 10);
+        let (visible, voir_tout) = visible_tool_output(&long, false);
+        assert_eq!(visible.chars().count(), MAX_TOOL_OUTPUT_CHARS);
+        assert_eq!(visible, "a".repeat(MAX_TOOL_OUTPUT_CHARS));
+        assert!(voir_tout);
+
+        let (visible, voir_tout) = visible_tool_output(&long, true);
+        assert_eq!(visible, long);
+        assert!(!voir_tout);
+    }
+
+    #[test]
+    fn push_bash_does_not_mark_working() {
+        let mut t = Transcript::default();
+        t.status = Status::Idle;
+        t.push_bash(BashRun {
+            id: "b1".into(),
+            command: "pwd".into(),
+            stdout: String::new(),
+            stderr: String::new(),
+            started_at_ms: 1,
+            duration_ms: 0,
+            status: BashStatus::Running,
+            after_cli_items: 0,
+        });
+        assert_eq!(t.status, Status::Idle);
+        assert!(matches!(&t.items[0], Item::Bash(_)));
+    }
+
+    #[test]
+    fn transcript_tracks_context_usage_and_percent_thresholds() {
+        let mut t = Transcript::default();
+        assert!(t.context.is_none());
+        t.apply(AgentEvent::ContextUsage(ContextUsage { used_tokens: 42_457, context_window: 1_000_000 }));
+        let c = t.context.expect("context recorded");
+        assert_eq!(c.used_tokens, 42_457);
+        assert_eq!(c.percent(), 4);
+        // latest report wins
+        t.apply(AgentEvent::ContextUsage(ContextUsage { used_tokens: 150_000, context_window: 200_000 }));
+        assert_eq!(t.context.unwrap().percent(), 75);
+        // clamp to 100
+        assert_eq!(ContextUsage { used_tokens: 500_000, context_window: 200_000 }.percent(), 100);
+        assert_eq!(ContextUsage { used_tokens: 0, context_window: 200_000 }.percent(), 0);
+        // window 0 falls back to 200k
+        let fallback = ContextUsage { used_tokens: 180_000, context_window: 0 };
+        assert_eq!(fallback.window(), 200_000);
+        assert_eq!(fallback.percent(), 90);
+        // a new session starts without context
+        assert!(Transcript::default().context.is_none());
     }
 }

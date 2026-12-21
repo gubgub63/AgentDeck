@@ -7,9 +7,11 @@ mod usage;
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use agentdeck_core::{
-    AgentBackend, AgentEvent, AgentKind, Command, PermissionLevel, SessionConfig, SessionHandle,
+    AgentBackend, AgentEvent, AgentKind, ApprovalDecision, Command, PermissionLevel, SessionConfig,
+    SessionHandle,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as Proc;
@@ -24,7 +26,7 @@ pub struct ClaudeBackend {
 }
 
 impl ClaudeBackend {
-    fn bin(&self) -> PathBuf {
+    pub fn bin(&self) -> PathBuf {
         self.claude_bin
             .clone()
             .or_else(|| std::env::var_os("AGENTDECK_CLAUDE_BIN").map(PathBuf::from))
@@ -32,11 +34,44 @@ impl ClaudeBackend {
     }
 }
 
+/// Largest image file sent to Claude.
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Read an attached image off the async runtime, refusing files over [`MAX_IMAGE_BYTES`].
+async fn read_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let name = path.display();
+        let len = std::fs::metadata(&path)
+            .map_err(|e| format!("cannot read image {name}: {e}"))?
+            .len();
+        if len > MAX_IMAGE_BYTES {
+            return Err(format!("image {name} is larger than 20 MB, skipped"));
+        }
+        std::fs::read(&path).map_err(|e| format!("cannot read image {name}: {e}"))
+    })
+    .await
+    .map_err(|e| format!("image read task failed: {e}"))?
+}
+
 fn permission_mode(p: PermissionLevel) -> &'static str {
     match p {
         PermissionLevel::Ask => "default",
         PermissionLevel::AcceptEdits => "acceptEdits",
         PermissionLevel::Plan => "plan",
+        PermissionLevel::AllowAll => "bypassPermissions",
+    }
+}
+
+/// Whether a `can_use_tool` request for `tool` is already covered by the current mode,
+/// so it can be answered without asking the user.
+pub fn should_auto_approve(level: PermissionLevel, tool: &str) -> bool {
+    match level {
+        PermissionLevel::AllowAll => true,
+        PermissionLevel::AcceptEdits => {
+            matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+        }
+        PermissionLevel::Ask | PermissionLevel::Plan => false,
     }
 }
 
@@ -59,6 +94,9 @@ fn build_args(config: &SessionConfig) -> Vec<String> {
     .to_vec();
     if let Some(m) = &config.model {
         a.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(e) = &config.effort {
+        a.extend(["--effort".into(), e.clone()]);
     }
     if let Some(r) = &config.resume {
         a.extend(["--resume".into(), r.clone()]);
@@ -91,10 +129,14 @@ impl AgentBackend for ClaudeBackend {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let pending: PendingMap = Default::default();
+        let current_perm = Arc::new(Mutex::new(config.permission));
+        // Weak: the stdout reader must not keep stdin open once the UI drops the handle.
+        let cmd_auto = cmd_tx.downgrade();
 
         // stdin writer
         let ev_w = ev_tx.clone();
         let pending_w = pending.clone();
+        let perm_w = current_perm.clone();
         tokio::spawn(async move {
             // Autocomplete data: free control requests, answered before any user message.
             for (id, sub) in [
@@ -115,6 +157,26 @@ impl AgentBackend for ClaudeBackend {
                         let _ = ev_w.send(AgentEvent::TurnStarted);
                         parse::user_message_line(&text)
                     }
+                    Command::SendMessageWithImages { text, images } => {
+                        let _ = ev_w.send(AgentEvent::TurnStarted);
+                        let mut blocks = Vec::with_capacity(images.len());
+                        for img in &images {
+                            match read_image(&img.path).await {
+                                Ok(bytes) => blocks.push((img.media_type.clone(), bytes)),
+                                Err(message) => {
+                                    let _ = ev_w.send(AgentEvent::Error { message });
+                                }
+                            }
+                        }
+                        if blocks.is_empty() && text.is_empty() {
+                            let _ = ev_w.send(AgentEvent::TurnCompleted {
+                                is_error: true,
+                                error: Some("no readable image to send".into()),
+                            });
+                            continue;
+                        }
+                        parse::user_message_with_images_line(&text, &blocks)
+                    }
                     Command::Approve {
                         request_id,
                         decision,
@@ -123,6 +185,32 @@ impl AgentBackend for ClaudeBackend {
                         parse::approval_line(&request_id, &decision, p.as_ref())
                     }
                     Command::Interrupt => parse::interrupt_line(&uuid::Uuid::new_v4().to_string()),
+                    Command::SetModel { model, effort } => {
+                        let id = format!("agentdeck-model-{}", uuid::Uuid::new_v4());
+                        let mut req = serde_json::json!({"subtype":"set_model","model": model});
+                        if let Some(e) = &effort {
+                            req["effort"] = serde_json::json!(e);
+                        }
+                        let mut line = parse::control_request_with(&id, req);
+                        if let Some(e) = effort {
+                            line.push('\n');
+                            line.push_str(&parse::control_request_with(
+                                &format!("agentdeck-effort-{}", uuid::Uuid::new_v4()),
+                                serde_json::json!({"subtype":"set_effort","effort": e}),
+                            ));
+                        }
+                        line
+                    }
+                    Command::SetPermission { permission } => {
+                        *perm_w.lock().unwrap() = permission;
+                        parse::control_request_with(
+                            &format!("agentdeck-perm-{}", uuid::Uuid::new_v4()),
+                            serde_json::json!({
+                                "subtype":"set_permission_mode",
+                                "mode": permission_mode(permission)
+                            }),
+                        )
+                    }
                     Command::Shutdown => break,
                 };
                 if stdin.write_all(line.as_bytes()).await.is_err()
@@ -166,6 +254,18 @@ impl AgentBackend for ClaudeBackend {
                 match lines.next_line().await {
                     Ok(Some(l)) => {
                         for ev in mapper.map_line(&l) {
+                            if let AgentEvent::ApprovalRequested(req) = &ev
+                                && should_auto_approve(*current_perm.lock().unwrap(), &req.tool)
+                                && let Some(tx) = cmd_auto.upgrade()
+                                && tx
+                                    .send(Command::Approve {
+                                        request_id: req.request_id.clone(),
+                                        decision: ApprovalDecision::Allow,
+                                    })
+                                    .is_ok()
+                            {
+                                continue;
+                            }
                             let _ = ev_tx.send(ev);
                         }
                     }
@@ -212,6 +312,8 @@ impl AgentBackend for ClaudeBackend {
 
 /// Spawn `claude` without any prompt, ask `get_usage`, kill it. Spends no quota.
 async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapshot> {
+    // Stamp before spawn so a slow poll cannot overwrite a fresher push event.
+    let fetched_at_ms = usage::now_ms();
     let cwd = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -255,7 +357,7 @@ async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapsh
                 v["response"]["error"]
             ));
         }
-        break usage::from_get_usage(&v["response"]["response"], usage::now_ms()).ok_or_else(
+        break usage::from_get_usage(&v["response"]["response"], fetched_at_ms).ok_or_else(
             || anyhow::anyhow!("get_usage: no rate limits available (not a subscription login?)"),
         );
     };
@@ -274,9 +376,45 @@ mod tests {
         c.model = Some("haiku".into());
         c.resume = Some("abc".into());
         c.permission = PermissionLevel::AcceptEdits;
+        c.effort = Some("high".into());
         let a = build_args(&c).join(" ");
+        assert!(a.contains("--effort high"));
         assert!(a.contains("--permission-prompt-tool stdio"));
         assert!(a.contains("--permission-mode acceptEdits"));
-        assert!(a.ends_with("--model haiku --resume abc"));
+        assert!(a.contains("--model haiku"));
+        assert!(a.ends_with("--resume abc"));
+        assert!(!a.contains("--append-system-prompt"));
+        assert!(!a.contains("--system-prompt"));
+        assert!(!a.contains("--system-prompt-file"));
+    }
+
+    #[test]
+    fn dynamic_permission_auto_approves_edits_and_allow_all() {
+        use PermissionLevel::*;
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+            assert!(!should_auto_approve(Ask, tool));
+            assert!(!should_auto_approve(Plan, tool));
+        }
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(should_auto_approve(AcceptEdits, tool));
+        }
+        assert!(!should_auto_approve(AcceptEdits, "Bash"));
+        assert!(should_auto_approve(AllowAll, "Bash"));
+        assert!(should_auto_approve(AllowAll, "Edit"));
+        assert_eq!(permission_mode(AllowAll), "bypassPermissions");
+    }
+
+    #[test]
+    fn pure_cli_wrapper_user_message_is_verbatim() {
+        let line = parse::user_message_line("hello /compact");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["message"]["content"], "hello /compact");
+        assert!(v.get("system").is_none());
+        let usage = parse::control_request_line("agentdeck-usage", "get_usage");
+        assert!(!usage.contains("prompt"));
+        let init = parse::control_request_line(parse::INIT_REQUEST_ID, "initialize");
+        assert!(!init.contains("system"));
+        let args = build_args(&SessionConfig::new("/tmp")).join(" ");
+        assert!(!args.contains("system-prompt"));
     }
 }

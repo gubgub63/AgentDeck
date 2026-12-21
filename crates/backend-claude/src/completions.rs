@@ -10,7 +10,7 @@
 //! - `agents` -> Agent, insert `Use the <name> agent to ` (`@agent` is not available with `-p`).
 //! - `mcp_status.mcpServers` -> McpServer (informational, empty insert, status as reported).
 
-use agentdeck_core::{CompletionItem, CompletionKind};
+use agentdeck_core::{CompletionItem, CompletionKind, ModelInfo};
 use serde_json::Value;
 
 const MAX_DESC: usize = 120;
@@ -35,6 +35,35 @@ fn non_empty(v: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
+}
+
+/// `initialize.models[]` -> switcher entries. Empty when the CLI reports none.
+pub fn models_from_initialize(resp: &Value) -> Vec<ModelInfo> {
+    let Some(arr) = resp.get("models").and_then(Value::as_array) else {
+        return vec![];
+    };
+    arr.iter()
+        .filter_map(|m| {
+            let id = m
+                .get("value")
+                .or_else(|| m.get("id"))
+                .or_else(|| m.get("model"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let display = m
+                .get("displayName")
+                .or_else(|| m.get("display_name"))
+                .or_else(|| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            Some(ModelInfo {
+                id: id.to_string(),
+                display_name: display.to_string(),
+                is_default: m.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+                efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            })
+        })
+        .collect()
 }
 
 /// `initialize` response (`response.response`) -> commands, skills, MCP prompts, agents.
@@ -120,6 +149,16 @@ pub fn from_mcp_status(resp: &Value) -> Vec<CompletionItem> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn models_from_initialize_reads_catalog() {
+        let r = json!({"models":[{"value":"opus","displayName":"Opus"},{"id":"sonnet","name":"Sonnet"}]});
+        let m = models_from_initialize(&r);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].id, "opus");
+        assert_eq!(m[1].display_name, "Sonnet");
+        assert!(models_from_initialize(&json!({})).is_empty());
+    }
 
     #[test]
     fn initialize_items() {

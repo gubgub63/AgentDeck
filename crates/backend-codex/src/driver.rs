@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use agentdeck_core::{
-    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, PermissionLevel,
+    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, ModelInfo, PermissionLevel,
     SessionConfig, SessionHandle,
 };
 use anyhow::Context;
@@ -34,6 +34,46 @@ fn sandbox_for(p: PermissionLevel) -> &'static str {
     match p {
         PermissionLevel::Ask | PermissionLevel::Plan => "read-only",
         PermissionLevel::AcceptEdits => "workspace-write",
+        PermissionLevel::AllowAll => "danger-full-access",
+    }
+}
+
+fn approval_policy_for(p: PermissionLevel) -> &'static str {
+    match p {
+        PermissionLevel::AllowAll => "never",
+        _ => "on-request",
+    }
+}
+
+/// Whether an approval of this kind is already covered by the current permission level.
+fn should_auto_approve(level: PermissionLevel, kind: &ApprovalKind) -> bool {
+    match level {
+        PermissionLevel::AllowAll => true,
+        PermissionLevel::AcceptEdits => {
+            matches!(kind, ApprovalKind::FileChange | ApprovalKind::LegacyPatch)
+        }
+        PermissionLevel::Ask | PermissionLevel::Plan => false,
+    }
+}
+
+/// `app-server` request for a Codex slash command typed in the composer, if it has one.
+fn slash_rpc(text: &str, thread: &str) -> Option<(&'static str, Value)> {
+    let rest = text.trim().strip_prefix('/')?;
+    let (word, args) = match rest.find(char::is_whitespace) {
+        Some(i) => (&rest[..i], rest[i..].trim()),
+        None => (rest, ""),
+    };
+    match word.to_lowercase().as_str() {
+        "compact" => Some(("thread/compact/start", json!({"threadId": thread}))),
+        "review" => {
+            let target = if args.is_empty() {
+                json!({"type": "uncommittedChanges"})
+            } else {
+                json!({"type": "custom", "instructions": args})
+            };
+            Some(("review/start", json!({"threadId": thread, "target": target})))
+        }
+        _ => None,
     }
 }
 
@@ -96,6 +136,8 @@ struct Driver {
     reqs: Requests<Pending>,
     config: SessionConfig,
     model: Option<String>,
+    effort: Option<String>,
+    models: Vec<ModelInfo>,
     thread_id: Option<String>,
     turn_id: Option<String>,
     queue: VecDeque<Command>,
@@ -121,6 +163,8 @@ async fn run(
         events,
         reqs: Requests::default(),
         model: config.model.clone(),
+        effort: config.effort.clone(),
+        models: Vec::new(),
         config,
         thread_id: None,
         turn_id: None,
@@ -191,8 +235,23 @@ impl Driver {
         self.thread_id.is_some()
     }
 
+    async fn start_turn(&mut self, thread: String, input: Value) {
+        let mut params = json!({
+            "threadId": thread,
+            "input": input,
+            "approvalPolicy": approval_policy_for(self.config.permission),
+        });
+        if let Some(m) = &self.model {
+            params["model"] = json!(m);
+        }
+        if let Some(e) = &self.effort {
+            params["effort"] = json!(e);
+        }
+        self.send_request(Pending::TurnStart, "turn/start", params).await;
+    }
+
     async fn handle_command(&mut self, cmd: Command) {
-        if !self.ready() && !matches!(cmd, Command::Approve { .. }) {
+        if !self.ready() && !matches!(cmd, Command::Approve { .. } | Command::SetModel { .. } | Command::SetPermission { .. }) {
             self.queue.push_back(cmd);
             return;
         }
@@ -201,12 +260,39 @@ impl Driver {
                 let Some(thread) = self.thread_id.clone() else {
                     return;
                 };
-                self.send_request(
-                    Pending::TurnStart,
-                    "turn/start",
-                    json!({"threadId": thread, "input": extras::turn_input(&text, &self.skills)}),
-                )
-                .await;
+                // `/compact` and `/review` have dedicated RPCs; never send them as a prompt.
+                if let Some((method, params)) = slash_rpc(&text, &thread) {
+                    self.send_request(Pending::TurnStart, method, params).await;
+                    return;
+                }
+                let input = extras::turn_input(&text, &self.skills);
+                self.start_turn(thread, input).await;
+            }
+            Command::SendMessageWithImages { text, images } => {
+                let Some(thread) = self.thread_id.clone() else {
+                    return;
+                };
+                let input = extras::turn_input_with_images(&text, &self.skills, &images);
+                self.start_turn(thread, input).await;
+            }
+            Command::SetModel { model, effort } => {
+                self.model = Some(model.clone());
+                if effort.is_some() {
+                    self.effort = effort.clone();
+                }
+                self.emit(AgentEvent::ModelChanged { model, effort: self.effort.clone() });
+            }
+            Command::SetPermission { permission } => {
+                self.config.permission = permission;
+                let covered: Vec<String> = self
+                    .approvals
+                    .iter()
+                    .filter(|(_, (_, kind, _))| should_auto_approve(permission, kind))
+                    .map(|(rid, _)| rid.clone())
+                    .collect();
+                for rid in covered {
+                    self.approve(&rid, &ApprovalDecision::Allow).await;
+                }
             }
             Command::Interrupt => {
                 if let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) {
@@ -249,6 +335,13 @@ impl Driver {
             Some(Incoming::Response { id, result }) => self.handle_response(id, result).await,
             Some(Incoming::ServerRequest { id, method, params }) => {
                 match mapping::map_server_request(&id, &method, &params) {
+                    Some((kind, _)) if should_auto_approve(self.config.permission, &kind) => {
+                        let line = rpc::response(
+                            &id,
+                            mapping::approval_result(&kind, &ApprovalDecision::Allow, &params),
+                        );
+                        self.write(&line).await;
+                    }
                     Some((kind, req)) => {
                         self.approvals
                             .insert(req.request_id.clone(), (id, kind, params));
@@ -294,6 +387,9 @@ impl Driver {
                         error: Some(e.message),
                     });
                 }
+                if matches!(kind, Pending::ModelList) {
+                    self.open_thread().await;
+                }
                 return;
             }
         };
@@ -301,25 +397,24 @@ impl Driver {
             Pending::Initialize => {
                 let n = rpc::notification("initialized", None);
                 self.write(&n).await;
-                match self.model.clone() {
-                    Some(_) => self.open_thread().await,
-                    None => {
-                        self.send_request(Pending::ModelList, "model/list", json!({}))
-                            .await
-                    }
-                }
+                // Always list models so the switcher has the live catalog, even when a
+                // model was already chosen. No extra prompt is sent.
+                self.send_request(Pending::ModelList, "model/list", json!({}))
+                    .await;
             }
             Pending::ModelList => {
-                let models = result.get("data").and_then(Value::as_array);
-                let pick = models.and_then(|m| {
-                    m.iter()
-                        .find(|x| x.get("isDefault").and_then(Value::as_bool) == Some(true))
-                        .or(m.first())
-                });
-                self.model = pick
-                    .and_then(|m| m.get("model").or(m.get("id")))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                self.models = extras::models_from_list(&result);
+                if !self.models.is_empty() {
+                    self.emit(AgentEvent::AvailableModels { models: self.models.clone() });
+                }
+                if self.model.is_none() {
+                    self.model = self
+                        .models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .or(self.models.first())
+                        .map(|m| m.id.clone());
+                }
                 if self.model.is_none() {
                     self.emit(AgentEvent::Error {
                         message: "model/list returned no model".into(),
@@ -374,7 +469,7 @@ impl Driver {
     async fn open_thread(&mut self) {
         let mut params = json!({
             "cwd": self.config.cwd,
-            "approvalPolicy": "on-request",
+            "approvalPolicy": approval_policy_for(self.config.permission),
             "sandbox": sandbox_for(self.config.permission),
         });
         if let Some(m) = &self.model {
@@ -391,5 +486,41 @@ impl Driver {
                     .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_permission_updates_turn_policy_and_auto_approves() {
+        use PermissionLevel::*;
+        assert_eq!(approval_policy_for(Ask), "on-request");
+        assert_eq!(approval_policy_for(AcceptEdits), "on-request");
+        assert_eq!(approval_policy_for(Plan), "on-request");
+        assert_eq!(approval_policy_for(AllowAll), "never");
+        assert_eq!(sandbox_for(Ask), "read-only");
+        assert_eq!(sandbox_for(Plan), "read-only");
+        assert_eq!(sandbox_for(AcceptEdits), "workspace-write");
+        assert_eq!(sandbox_for(AllowAll), "danger-full-access");
+
+        let all = [
+            ApprovalKind::Command,
+            ApprovalKind::FileChange,
+            ApprovalKind::Permissions,
+            ApprovalKind::LegacyExec,
+            ApprovalKind::LegacyPatch,
+        ];
+        for k in &all {
+            assert!(should_auto_approve(AllowAll, k));
+            assert!(!should_auto_approve(Ask, k));
+            assert!(!should_auto_approve(Plan, k));
+        }
+        assert!(should_auto_approve(AcceptEdits, &ApprovalKind::FileChange));
+        assert!(should_auto_approve(AcceptEdits, &ApprovalKind::LegacyPatch));
+        assert!(!should_auto_approve(AcceptEdits, &ApprovalKind::Command));
+        assert!(!should_auto_approve(AcceptEdits, &ApprovalKind::LegacyExec));
+        assert!(!should_auto_approve(AcceptEdits, &ApprovalKind::Permissions));
     }
 }

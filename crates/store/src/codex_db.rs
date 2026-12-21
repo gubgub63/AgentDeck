@@ -4,6 +4,7 @@
 //! with a single stderr line.
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Once;
 use std::time::Duration;
 
@@ -11,9 +12,13 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::util;
-use crate::{ConversationSummary, TranscriptEntry};
+#[cfg(test)]
+use crate::ConversationSummary;
+use crate::TranscriptEntry;
+#[cfg(test)]
 use agentdeck_core::AgentKind;
 
+#[cfg(test)]
 fn warn_once(msg: &str) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| eprintln!("agentdeck-store: codex sqlite history unavailable: {msg}"));
@@ -47,6 +52,7 @@ fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
 }
 
 /// Non-archived, non-subagent threads, one query.
+#[cfg(test)]
 pub(crate) fn list_all(codex_home: &Path) -> Vec<ConversationSummary> {
     let Some(db) = find_db(codex_home, "state") else { return Vec::new() };
     let run = || -> rusqlite::Result<Vec<ConversationSummary>> {
@@ -78,6 +84,15 @@ pub(crate) fn list_all(codex_home: &Path) -> Vec<ConversationSummary> {
             Vec::new()
         }
     }
+}
+
+/// State database path when `id` is a known thread. Read-only.
+pub(crate) fn db_if_thread(codex_home: &Path, id: &str) -> Option<PathBuf> {
+    let db = find_db(codex_home, "state")?;
+    let c = open_ro(&db).ok()?;
+    c.query_row("SELECT 1 FROM threads WHERE id = ?1", [id], |_| Ok(()))
+        .ok()
+        .map(|_| db)
 }
 
 /// Rollout file recorded for a thread, if any.

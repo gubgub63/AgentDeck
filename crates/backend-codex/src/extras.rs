@@ -4,7 +4,8 @@
 //! Skills are invoked with `$name`; MCP servers are informational.
 
 use agentdeck_core::{
-    AgentKind, CompletionItem, CompletionKind, Severity, UsageSnapshot, UsageWindow,
+    AgentKind, CompletionItem, CompletionKind, ImageAttachment, ModelInfo, Severity,
+    UsageSnapshot, UsageWindow,
 };
 use serde_json::{Value, json};
 
@@ -17,8 +18,8 @@ pub fn now_ms() -> i64 {
 
 fn window_label(mins: i64) -> String {
     match mins {
-        300 => "Session".into(),
-        10080 => "Weekly".into(),
+        300 => "5h".into(),
+        10080 => "7d".into(),
         43200 => "Monthly".into(),
         m if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
         m if m > 0 && m % 60 == 0 => format!("{}h", m / 60),
@@ -205,11 +206,66 @@ pub fn detect_skill_tokens<'a>(text: &str, known: &'a [Skill]) -> Vec<&'a Skill>
     found
 }
 
+/// `model/list` `data[]` -> switcher entries. Hidden models are skipped.
+pub fn models_from_list(result: &Value) -> Vec<ModelInfo> {
+    let Some(arr) = result.get("data").and_then(Value::as_array) else {
+        return vec![];
+    };
+    arr.iter()
+        .filter(|m| m.get("hidden").and_then(Value::as_bool) != Some(true))
+        .filter_map(|m| {
+            let id = m
+                .get("model")
+                .or_else(|| m.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let display = m.get("displayName").and_then(Value::as_str).unwrap_or(id);
+            let efforts = m
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|xs| {
+                    xs.iter()
+                        .filter_map(|e| {
+                            e.get("reasoningEffort")
+                                .or_else(|| e.get("effort"))
+                                .and_then(Value::as_str)
+                                .or_else(|| e.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]);
+            Some(ModelInfo {
+                id: id.to_string(),
+                display_name: display.to_string(),
+                is_default: m.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+                efforts,
+            })
+        })
+        .collect()
+}
+
 /// `turn/start` input items: the text item unchanged, then one `skill` item per detected token.
 pub fn turn_input(text: &str, known: &[Skill]) -> Value {
     let mut items = vec![json!({"type": "text", "text": text})];
     for s in detect_skill_tokens(text, known) {
         items.push(json!({"type": "skill", "name": s.name, "path": s.path}));
+    }
+    Value::Array(items)
+}
+
+/// [`turn_input`] plus one `localImage` item per attached image. An empty text item is
+/// dropped when images carry the message.
+pub fn turn_input_with_images(text: &str, known: &[Skill], images: &[ImageAttachment]) -> Value {
+    let mut items = match turn_input(text, known) {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+    if text.is_empty() && !images.is_empty() {
+        items.retain(|i| i["type"] != "text");
+    }
+    for img in images {
+        items.push(json!({"type": "localImage", "path": img.path.to_string_lossy()}));
     }
     Value::Array(items)
 }
@@ -232,15 +288,30 @@ mod tests {
     }
 
     #[test]
+    fn models_from_list_reads_catalog() {
+        let v = json!({"data":[
+            {"id":"o3","model":"o3","displayName":"o3","isDefault":true,"hidden":false,
+             "supportedReasoningEfforts":[{"reasoningEffort":"low","description":""},{"reasoningEffort":"high","description":""}]},
+            {"id":"hidden","model":"hidden","displayName":"Hidden","isDefault":false,"hidden":true,
+             "supportedReasoningEfforts":[]}
+        ]});
+        let m = models_from_list(&v);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].id, "o3");
+        assert_eq!(m[0].efforts, vec!["low", "high"]);
+        assert!(m[0].is_default);
+    }
+
+    #[test]
     fn usage() {
         let rl = json!({"primary":{"usedPercent":92,"windowDurationMins":300,"resetsAt":1800000000},
             "secondary":{"usedPercent":80.5,"windowDurationMins":10080,"resetsAt":1800500000},"planType":"plus"});
         let s = usage_from_rate_limits(&rl, 1).unwrap();
         assert_eq!(s.plan.as_deref(), Some("plus"));
-        assert_eq!(s.windows[0].label, "Session");
+        assert_eq!(s.windows[0].label, "5h");
         assert_eq!(s.windows[0].severity, Severity::Critical);
         assert_eq!(s.windows[0].resets_at_ms, Some(1800000000000));
-        assert_eq!(s.windows[1].label, "Weekly");
+        assert_eq!(s.windows[1].label, "7d");
         assert_eq!(s.windows[1].severity, Severity::Warning);
         let free = json!({"primary":{"usedPercent":0,"windowDurationMins":43200,"resetsAt":1},"secondary":null,"planType":"free"});
         let s = usage_from_rate_limits(&free, 1).unwrap();
@@ -327,5 +398,31 @@ mod tests {
             json!({"type":"skill","name":"impeccable","path":"/s/impeccable/SKILL.md"})
         );
         assert_eq!(turn_input("plain", &known()).as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn turn_input_with_images_appends_local_image_items() {
+        let images = vec![
+            ImageAttachment {
+                path: "/tmp/shot.png".into(),
+                media_type: "image/png".into(),
+            },
+            ImageAttachment {
+                path: "/tmp/photo.jpg".into(),
+                media_type: "image/jpeg".into(),
+            },
+        ];
+        let v = turn_input_with_images("look $impeccable", &known(), &images);
+        let items = v.as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0], json!({"type":"text","text":"look $impeccable"}));
+        assert_eq!(items[1]["type"], "skill");
+        assert_eq!(items[2], json!({"type":"localImage","path":"/tmp/shot.png"}));
+        assert_eq!(items[3], json!({"type":"localImage","path":"/tmp/photo.jpg"}));
+
+        let only = turn_input_with_images("", &known(), &images[..1]);
+        assert_eq!(only, json!([{"type":"localImage","path":"/tmp/shot.png"}]));
+
+        assert_eq!(turn_input_with_images("plain", &known(), &[]), turn_input("plain", &known()));
     }
 }

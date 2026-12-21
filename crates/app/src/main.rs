@@ -1,24 +1,60 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
 
+mod activity;
+mod attention;
+mod auth;
+mod avatar;
+mod bash;
+mod changes;
 mod chat_pane;
+mod checkpoint;
 mod completion;
+mod composer_menu;
 mod data;
+mod dictation;
+mod diff_notes;
+mod env;
+mod git;
+mod history;
 mod logos;
+mod master;
+mod master_panel;
 mod messages;
+mod mission;
+mod notify;
+mod palette;
+mod running;
 mod session;
+mod settings;
+#[cfg(not(target_os = "macos"))]
+mod speech_stub;
 mod sidebar;
+mod slash;
 mod theme;
+mod transcript;
+mod user_message;
+mod working;
+mod pstack;
 mod tiles;
 mod ui;
 mod usage;
+mod usage_sync;
+mod verify;
+mod voice;
 mod workspace;
 
 use gpui_kit::*;
 
-use workspace::{FocusPane1, FocusPane2, FocusPane3, FocusPane4, Quit, ToggleSidebar, Workspace};
+use workspace::{
+    CycleEffort, FocusPane1, FocusPane2, FocusPane3, FocusPane4, JumpAttention, NewClaude, NewCodex, OpenModelSwitcher,
+    OpenSettings, Quit, ToggleChanges, ToggleMaster, ToggleMissionControl, TogglePalette, ToggleSidebar, Workspace,
+};
 
 fn main() {
+    // First: later threads and child processes must see the login shell's PATH.
+    env::hydrate();
     logos::init();
+    settings::load_startup();
     // Create the runtime up front: backends need it, and a failure should be immediate.
     session::runtime();
 
@@ -32,6 +68,16 @@ fn main() {
             KeyBinding::new("cmd-3", FocusPane3, None),
             KeyBinding::new("cmd-4", FocusPane4, None),
             KeyBinding::new("cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-shift-d", ToggleChanges, None),
+            KeyBinding::new("cmd-k", TogglePalette, None),
+            KeyBinding::new("cmd-j", JumpAttention, None),
+            KeyBinding::new("cmd-shift-j", ToggleMissionControl, None),
+            KeyBinding::new("cmd-shift-m", ToggleMaster, None),
+            KeyBinding::new("cmd-n", NewClaude, None),
+            KeyBinding::new("cmd-shift-n", NewCodex, None),
+            KeyBinding::new("cmd-/", OpenModelSwitcher, None),
+            KeyBinding::new("cmd-.", CycleEffort, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -47,13 +93,15 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(600.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("AgentDeck".into()),
+                title: None,
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(18.), px(15.))),
+                traffic_light_position: Some(point(px(16.), px(15.))),
             }),
+            window_background: WindowBackgroundAppearance::Blurred,
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
             let view = cx.new(|cx| Workspace::new(window, cx));
             cx.activate(true);
             view

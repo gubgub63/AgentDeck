@@ -15,4 +15,9 @@ agentdeck-codex.workspace = true
 agentdeck-store.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+speech = "0.10"

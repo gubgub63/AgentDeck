@@ -54,6 +54,7 @@ Notifications ←: `turn/started`, `item/started`, `item/agentMessage/delta` (`d
 `reasoning` | `commandExecution` | `fileChange` | …), `turn/diff/updated`, `turn/plan/updated`,
 `thread/tokenUsage/updated`, `account/rateLimits/updated` (subscription quota: `primary.usedPercent`,
 `resetsAt`), `error`, `turn/completed` (`turn.status`: completed | failed).
+Codex `item/commandExecution/outputDelta` (`itemId`, `delta`) is mapped to `ToolOutput`.
 
 Server requests ← (reply with JSON-RPC `result`):
 - `item/commandExecution/requestApproval` → `{"decision":"accept"|"acceptForSession"|"decline"|...}`
@@ -87,11 +88,11 @@ with the first user message).
 - `mcp_status` -> `mcpServers[]` (`name`, `status` connected|needs-auth|failed|..., `transport`, `scope`).
 - `get_usage` (~1 s) -> `subscription_type`, `rate_limits.limits[]` (`kind` session|weekly_all|..., `group`,
   `percent`, `percent_precise`, `resets_at` RFC 3339, `severity` normal|warning|critical, `scope`).
-  Labels: session -> "Session", `weekly_all` -> "Weekly", other weekly kinds -> "Weekly · <Kind>".
+  Labels: session -> "5h", `weekly_all` -> "7d", other weekly kinds -> "7d · <Kind>".
   `fetch_usage` runs `claude -p --input-format stream-json --output-format stream-json --verbose` with no prompt.
 - In turns, `rate_limit_event.rate_limit_info.unifiedWindows.{five_hour,seven_day}` (`utilization` 0..1,
   `resetsAt` unix s, `status` allowed|allowed_warning|rejected). Mapped to `Usage` (Session/Weekly,
-  allowed_warning or a `surpassedThreshold` -> Warning, rejected -> Critical); `RateLimit` is still emitted.
+  allowed_warning or a `surpassedThreshold` -> Warning, rejected -> Critical); labels `5h` / `7d`. `RateLimit` is still emitted.
 
 Completion rules (`backend-claude/src/completions.rs`): names starting `__` hidden; `mcp__*` -> McpPrompt;
 `builtin` -> Command; `source` user/synced or `plugin:name` -> Skill; else Command; all insert `/name `
@@ -104,9 +105,10 @@ as reported). Descriptions: `menuDescription` else `description`, first line, 12
 
 - `account/rateLimits/read` `{}` -> `result.rateLimits` `{primary, secondary|null, planType}`, each window
   `{usedPercent, windowDurationMins, resetsAt (unix s)}`; the same shape arrives in the
-  `account/rateLimits/updated` notification (`params.rateLimits`). Labels from the duration: 300 -> Session,
-  10080 -> Weekly, 43200 -> Monthly, else `<n>d`/`<n>h`/`<n>m`. Severity: >= 90 Critical, >= 75 Warning.
-  `fetch_usage`: `initialize` -> `initialized` -> `account/rateLimits/read`, no thread.
+  `account/rateLimits/updated` notification (`params.rateLimits`). Labels from the duration: 300 -> 5h,
+  10080 -> 7d, 43200 -> Monthly, else `<n>d`/`<n>h`/`<n>m`. Severity: >= 90 Critical, >= 75 Warning.
+  `fetch_usage` stamps `fetched_at_ms` before spawn, waits for the `initialize` response, then sends
+  `initialized` + `account/rateLimits/read`. No thread.
 - After `thread/start|resume`: `skills/list` `{cwds:[cwd]}` -> `data[].skills[]` (`name`, `description`,
   `shortDescription`, `path`, `enabled`) -> enabled skills as Skill (insert `$name `);
   `mcpServerStatus/list` `{}` -> `data[]` (`name`, `authStatus`, `runtimeStatus`) -> McpServer. Status =

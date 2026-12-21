@@ -1,7 +1,7 @@
 //! Headless test client: drives one agent session from the terminal.
 //!
 //! agentdeck-cli --agent claude|codex [--model M] [--cwd DIR] [--resume ID]
-//!               [--permission ask|accept-edits|plan] [--auto-approve]
+//!               [--permission ask|accept-edits|plan|allow-all] [--auto-approve]
 //!               [--prompt TEXT ...] [--usage] [--list-completions]
 //!
 //! With one or more --prompt, sends them one turn after another and exits.
@@ -44,6 +44,7 @@ fn parse_args() -> Result<Args> {
                     "ask" => PermissionLevel::Ask,
                     "accept-edits" => PermissionLevel::AcceptEdits,
                     "plan" => PermissionLevel::Plan,
+                    "allow-all" => PermissionLevel::AllowAll,
                     other => bail!("unknown permission level {other}"),
                 }
             }

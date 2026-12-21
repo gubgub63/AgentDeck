@@ -1,6 +1,8 @@
 //! Pure mapping from app-server messages to [`AgentEvent`]s. No IO.
 
-use agentdeck_core::{AgentEvent, ApprovalDecision, ApprovalRequest};
+use agentdeck_core::{
+    AgentEvent, ApprovalDecision, ApprovalRequest, ContextUsage, DEFAULT_CONTEXT_WINDOW,
+};
 use serde_json::{Value, json};
 
 /// Item types that are shown as tool calls.
@@ -38,6 +40,13 @@ pub fn map_notification(method: &str, params: &Value) -> Vec<AgentEvent> {
             _ => vec![],
         },
         "item/started" => map_item_started(params.get("item")),
+        "item/commandExecution/outputDelta" => match (str_at(params, &["itemId"]), str_at(params, &["delta"])) {
+            (Some(id), Some(delta)) if !delta.is_empty() => vec![AgentEvent::ToolOutput {
+                id: id.to_string(),
+                chunk: delta.to_string(),
+            }],
+            _ => vec![],
+        },
         "item/completed" => map_item_completed(params.get("item")),
         "account/rateLimits/updated" => {
             let mut v = vec![AgentEvent::RateLimit {
@@ -51,6 +60,7 @@ pub fn map_notification(method: &str, params: &Value) -> Vec<AgentEvent> {
             }
             v
         }
+        "thread/tokenUsage/updated" => context_usage(params).into_iter().collect(),
         "error" => {
             // `willRetry: true` errors are transient (the agent retries); still surface them.
             let msg = str_at(params, &["error", "message"]).unwrap_or("unknown error");
@@ -68,6 +78,25 @@ pub fn map_notification(method: &str, params: &Value) -> Vec<AgentEvent> {
         }
         _ => vec![],
     }
+}
+
+/// Context fill from `thread/tokenUsage/updated`: the last request's tokens over the
+/// model window. `total` is the cumulative session count and is never used.
+fn context_usage(params: &Value) -> Option<AgentEvent> {
+    let tu = params.get("tokenUsage")?;
+    let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
+    let last = tu.get("last")?;
+    let used = num(last, "totalTokens").or_else(|| match (num(last, "inputTokens"), num(last, "outputTokens")) {
+        (None, None) => None,
+        (i, o) => Some(i.unwrap_or(0) + o.unwrap_or(0)),
+    })?;
+    let window = num(tu, "modelContextWindow")
+        .filter(|w| *w > 0)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    Some(AgentEvent::ContextUsage(ContextUsage {
+        used_tokens: used,
+        context_window: window,
+    }))
 }
 
 fn map_item_started(item: Option<&Value>) -> Vec<AgentEvent> {
@@ -418,6 +447,25 @@ mod tests {
     }
 
     #[test]
+    fn command_output_delta_maps_to_tool_output() {
+        let ev = map_notification(
+            "item/commandExecution/outputDelta",
+            &json!({"itemId": "c1", "delta": "LIVE2\n"}),
+        );
+        assert!(matches!(
+            &ev[..],
+            [AgentEvent::ToolOutput { id, chunk }] if id == "c1" && chunk == "LIVE2\n"
+        ));
+        assert!(
+            map_notification(
+                "item/commandExecution/outputDelta",
+                &json!({"itemId": "c1", "delta": ""}),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn tool_result_error_status() {
         let ev = map_notification(
             "item/completed",
@@ -427,5 +475,47 @@ mod tests {
             &ev[0],
             AgentEvent::ToolResult { is_error: true, .. }
         ));
+    }
+
+    #[test]
+    fn maps_thread_token_usage_updated_to_context_usage() {
+        let (evs, _) = events("codex-text-turn.jsonl");
+        let ctx = evs
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ContextUsage(c) => Some(*c),
+                _ => None,
+            })
+            .expect("context usage event");
+        assert_eq!(ctx.used_tokens, 21289);
+        assert_eq!(ctx.context_window, 258_400);
+
+        // fallbacks: input + output, then total; default window
+        let evs = map_notification(
+            "thread/tokenUsage/updated",
+            &json!({"tokenUsage": {"last": {"inputTokens": 100, "outputTokens": 20}}}),
+        );
+        assert!(matches!(
+            evs.as_slice(),
+            [AgentEvent::ContextUsage(ContextUsage { used_tokens: 120, context_window: 200_000 })]
+        ));
+        // Cumulative `total` is session billing, not the current window.
+        let evs = map_notification(
+            "thread/tokenUsage/updated",
+            &json!({"tokenUsage": {"total": {"totalTokens": 7}, "modelContextWindow": 1000}}),
+        );
+        assert!(evs.is_empty());
+        let (approval, _) = events("codex-approval-turn.jsonl");
+        let last = approval
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                AgentEvent::ContextUsage(c) => Some(*c),
+                _ => None,
+            })
+            .expect("context usage event");
+        assert_eq!(last.used_tokens, 20_677);
+        assert_ne!(last.used_tokens, 41_313);
+        assert!(map_notification("thread/tokenUsage/updated", &json!({})).is_empty());
     }
 }

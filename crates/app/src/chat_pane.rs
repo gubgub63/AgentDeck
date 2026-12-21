@@ -1,35 +1,88 @@
-//! One chat pane: state and behaviour, plus the pane chrome (header, empty state, composer).
+//! One chat pane: state and behaviour, plus the pane chrome (title chip, empty state, composer).
 //! Transcript rendering lives in `messages.rs`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
+use agentdeck_core::worktree::{self, DiffStat, Worktree};
 use agentdeck_core::{
-    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, SessionConfig, UsageSnapshot,
+    AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, CompletionKind, ImageAttachment, ModelInfo,
+    PermissionLevel, SessionConfig, UsageSnapshot, image_media_type,
 };
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
+use std::time::Duration;
+use gpui_kit::component::button::*;
 use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
-use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tokio::sync::mpsc::UnboundedSender;
+use crate::dictation::{LiveRecognition, LiveUpdate};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
+use crate::bash::{self, BashControl, BashEvent, ComposerLine};
 use crate::completion::{self, Popup, Token};
-use crate::session::{ApprovalState, Item, Status, Transcript};
+use crate::composer_menu::{
+    self, choose_permission, next_permission, overlay_after_escape, overlay_after_outside_click, shift_tab_cycles,
+    toggle_overlay, ComposerOverlay,
+};
+use crate::dictation::{self, Dictation};
+use crate::messages::TranscriptView;
+use crate::session::{ApprovalState, BashRun, BashStatus, Item, Status, Transcript};
+use crate::slash::{self, NativeCommand, SlashRoute};
+use crate::usage_sync::UnavailableKind;
+use crate::usage::UsageModel;
 use crate::ui::{self, icon};
-use crate::{session, theme};
+use crate::working::WorkingIndicator;
+use crate::{session, settings, theme};
+
+const FOLLOW_UP: &str = "Send a follow-up";
 
 /// What a pane tells the workspace.
 pub enum PaneEvent {
     /// The user clicked inside the pane.
     Focus,
-    /// "Start a session" card of the empty pane.
+    /// Agent choice of the empty pane.
     Start(AgentKind),
-    /// Quick-resume link of the empty pane.
-    Resume(ConversationSummary),
     /// The conversation list of this project may have changed.
     Activity(String),
     /// Fresh subscription limits reported by this session.
     Usage(UsageSnapshot),
+    /// User clicked a changed file in the transcript card.
+    OpenChanges(String),
+    /// Git-relevant events: tool results, turn completed, Codex diffs.
+    GitDirty,
+    /// `/login` or the inline "Se connecter" button.
+    Login(AgentKind),
+    /// `/logout`.
+    Logout(AgentKind),
+    /// `/usage`: refresh the limits, then show them in this pane.
+    ShowUsage(AgentKind),
+    /// `/settings`, `/theme`.
+    OpenSettings,
+    /// `/diff`.
+    ToggleChanges,
+    /// A user turn was just sent; workspace arms the post-turn verify gate.
+    UserTurn,
+    /// The agent finished a turn.
+    TurnCompleted,
+    /// A user turn started (send or backend `TurnStarted`).
+    TurnBegan,
+    /// The turn ended. `is_error` mirrors `TurnCompleted`.
+    TurnFinished { is_error: bool },
+    /// The agent is waiting for Allow / Deny.
+    ApprovalNeeded { tool: String },
+    /// The session entered `Error`.
+    SessionFailed,
+    /// Start this pane in an isolated ephemeral worktree.
+    StartIsolated(AgentKind),
+    /// Apply the pane worktree onto the working branch.
+    ApplyWorktree,
+    /// Remove the pane worktree.
+    CleanupWorktree,
+    /// Open the Arena setup overlay.
+    OpenArena,
 }
 
 impl EventEmitter<PaneEvent> for ChatPane {}
@@ -41,36 +94,95 @@ pub struct ChatPane {
     pub multi: bool,
     pub(crate) kind: Option<AgentKind>,
     pub(crate) project: Option<Project>,
+    /// Isolated checkout this session runs in, if any.
+    pub(crate) worktree: Option<Worktree>,
+    pub(crate) worktree_stat: DiffStat,
+    /// Empty-pane toggle: next start uses an isolated worktree.
+    pub isolate_next: bool,
     /// Project the empty pane offers to start a session in (the sidebar selection).
     pub suggested: Option<Project>,
-    /// Most recent conversations of that project (quick-resume links).
-    pub recent: Vec<ConversationSummary>,
+    /// Subscription limits and login state of both agents.
+    pub(crate) usage: Entity<UsageModel>,
+    _ticker: Option<Task<()>>,
     /// Conversation resumed in this pane, if any.
     conv_id: Option<String>,
+    /// When the conversation last produced output (drives "20 min ago" under the last reply).
+    pub(crate) last_activity_ms: Option<i64>,
     pub(crate) transcript: Transcript,
+    /// Generation of the conversation shown here; markdown cache keys include it.
+    pub(crate) conv_gen: u64,
+    pub(crate) transcript_view: Entity<TranscriptView>,
+    pub(crate) working: Entity<WorkingIndicator>,
     commands: Option<UnboundedSender<Command>>,
     pub(crate) input: Entity<TextareaState>,
+    #[allow(dead_code)]
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<usize>,
+    pub(crate) tool_output_show_all: HashSet<usize>,
     pump: Option<Task<()>>,
+    /// Coalesced `TextDelta` bytes waiting for the ~16 ms flush.
+    pending_delta: String,
+    coalesce: Option<Task<()>>,
     /// Latest slash commands / skills / agents / MCP of the session (`None` until received).
     completions: Option<Vec<CompletionItem>>,
+    /// Custom commands and skills found on disk (home and project), read at `begin`.
+    local_completions: Vec<CompletionItem>,
+    /// Files of the project offered to `@` mentions (scanned in the background at `begin`).
+    project_files: Vec<CompletionItem>,
+    /// Root `project_files` was scanned from.
+    project_files_root: Option<PathBuf>,
+    _files_scan: Option<Task<()>>,
+    /// Images dropped on the pane, sent with the next message.
+    pending_images: Vec<ImageAttachment>,
     /// Highlighted row of the autocomplete popup.
     menu_sel: usize,
     /// Token whose popup was closed with Esc (stays closed until the token changes).
     menu_dismissed: Option<(usize, String)>,
     menu_scroll: ScrollHandle,
     _input_sub: Subscription,
+    pub(crate) models: Vec<ModelInfo>,
+    pub(crate) effort: String,
+    pub(crate) permission: PermissionLevel,
+    pub(crate) overlay: ComposerOverlay,
+    pub(crate) model_filter: String,
+    /// Tool-group starts the user expanded after auto-collapse.
+    pub(crate) expanded_groups: HashSet<usize>,
+    pub(crate) approval_expanded: bool,
+    pub(crate) deny_note: bool,
+    bash_handles: HashMap<String, BashControl>,
+    bash_tasks: Vec<Task<()>>,
+    bash_seq: u64,
+    bash_ticker: Option<Task<()>>,
+    history_ready: bool,
+    dictation: Dictation,
+    dictation_prefix: String,
+    dictation_live: Option<LiveRecognition>,
+    dictation_gen: u64,
+    dictation_pump: Option<Task<()>>,
+    /// Working-tree snapshots taken immediately before each live user turn.
+    pub(crate) checkpoints: HashMap<usize, crate::checkpoint::Checkpoint>,
+    /// Inline editor for a sent user message (`None` when idle).
+    pub(crate) user_edit: Option<crate::user_message::UserEdit>,
+    pub(crate) edit_input: Entity<TextareaState>,
+    _edit_sub: Subscription,
+    /// User-message index whose copy button is showing the confirmation state.
+    pub(crate) copied_user: Option<usize>,
+    copy_flash_gen: u64,
+    /// Edited prompt waiting for the active turn to stop before it is sent.
+    pub(crate) pending_edit: Option<crate::user_message::UserEdit>,
 }
 
 impl ChatPane {
-    pub fn new(index: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(index: usize, usage: Entity<UsageModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 8)
+                .auto_grow(1, 10)
                 .submit_on_enter(true)
                 .placeholder("Message…")
         });
+        let working = cx.new(|_| WorkingIndicator::new());
+        let pane = cx.entity().downgrade();
+        let transcript_view = cx.new(|cx| TranscriptView::new(pane, cx));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => {
                 // Enter allows a pending approval when the composer is empty.
@@ -88,26 +200,85 @@ impl ChatPane {
             }
             _ => {}
         });
+        let edit_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 12)
+                .submit_on_enter(true)
+                .placeholder("Edit message…")
+        });
+        let edit_sub = cx.subscribe_in(&edit_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { shift: false, .. } => this.submit_user_edit(window, cx),
+            InputEvent::Change => {
+                let draft = this.edit_input.read(cx).value().to_string();
+                if let Some(edit) = &mut this.user_edit {
+                    edit.set_draft(draft);
+                }
+                this.remeasure_transcript(cx);
+                cx.notify();
+            }
+            _ => {}
+        });
         Self {
             index,
             focused: false,
             multi: false,
             kind: None,
             project: None,
+            worktree: None,
+            worktree_stat: DiffStat::default(),
+            isolate_next: false,
             suggested: None,
-            recent: Vec::new(),
+            usage,
+            _ticker: None,
             conv_id: None,
+            last_activity_ms: None,
             transcript: Transcript::default(),
+            conv_gen: 0,
+            transcript_view,
+            working,
             commands: None,
             input,
             scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
+            tool_output_show_all: HashSet::new(),
             pump: None,
+            pending_delta: String::new(),
+            coalesce: None,
             completions: None,
+            local_completions: Vec::new(),
+            project_files: Vec::new(),
+            project_files_root: None,
+            _files_scan: None,
+            pending_images: Vec::new(),
             menu_sel: 0,
             menu_dismissed: None,
             menu_scroll: ScrollHandle::new(),
             _input_sub: sub,
+            models: Vec::new(),
+            effort: "high".into(),
+            permission: PermissionLevel::Ask,
+            overlay: ComposerOverlay::Closed,
+            model_filter: String::new(),
+            expanded_groups: HashSet::new(),
+            approval_expanded: false,
+            deny_note: false,
+            bash_handles: HashMap::new(),
+            bash_tasks: Vec::new(),
+            bash_seq: 0,
+            bash_ticker: None,
+            history_ready: true,
+            dictation: Dictation::Idle,
+            dictation_prefix: String::new(),
+            dictation_live: None,
+            dictation_gen: 0,
+            dictation_pump: None,
+            checkpoints: HashMap::new(),
+            user_edit: None,
+            edit_input,
+            _edit_sub: edit_sub,
+            copied_user: None,
+            copy_flash_gen: 0,
+            pending_edit: None,
         }
     }
 
@@ -126,7 +297,47 @@ impl ChatPane {
             .items
             .iter()
             .find_map(|i| if let Item::User(t) = i { Some(session::one_line(t, 80)) } else { None })
-            .unwrap_or_else(|| "New conversation".into())
+            .unwrap_or_else(|| "New chat".into())
+    }
+
+    /// Snapshot of this pane's conversation for AgentDeck's own history store.
+    pub fn conversation_record(&self) -> Option<ConversationSummary> {
+        let id = self.session_id()?;
+        let kind = self.kind?;
+        let project = self.project.as_ref()?;
+        Some(ConversationSummary {
+            agent: kind,
+            id,
+            cwd: project.path.clone(),
+            title: self.title(),
+            updated_at_ms: self.last_activity_ms.unwrap_or_else(crate::usage::now_ms),
+            source: PathBuf::new(),
+        })
+    }
+
+    /// Last visible line of this session, for Mission Control and notifications.
+    pub fn last_snippet(&self) -> String {
+        if !self.transcript.streaming.trim().is_empty() {
+            return session::one_line(&self.transcript.streaming, 90);
+        }
+        self.transcript
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Item::Assistant(t) | Item::User(t) | Item::Error(t) => Some(session::one_line(t, 90)),
+                Item::Approval { tool, description, state: ApprovalState::Pending, .. } => {
+                    Some(session::one_line(&format!("{tool}: {description}"), 90))
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn can_interrogate(&self) -> bool {
+        self.kind.is_some()
+            && matches!(self.transcript.status, Status::Idle | Status::Exited | Status::Error)
+            && self.transcript.items.iter().any(|i| matches!(i, Item::User(_) | Item::Assistant(_)))
     }
 
     /// The approval the user can answer with the keyboard (the latest pending one).
@@ -141,6 +352,32 @@ impl ChatPane {
         matches!(self.transcript.status, Status::Working | Status::WaitingApproval)
     }
 
+    /// Working directory of the live session: worktree checkout or the project folder.
+    pub fn session_cwd(&self) -> Option<PathBuf> {
+        self.worktree.as_ref().map(|w| w.path.clone()).or_else(|| self.project.as_ref().map(|p| p.path.clone()))
+    }
+
+    pub fn refresh_worktree_stat(&mut self) {
+        if let Some(wt) = &self.worktree {
+            if let Ok(stat) = worktree::diff_stat(wt) {
+                self.worktree_stat = stat;
+            }
+        } else {
+            self.worktree_stat = DiffStat::default();
+        }
+    }
+
+    /// Put `text` in the composer without sending it.
+    pub fn prefill(&mut self, text: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.into();
+        let end = text.len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        cx.notify();
+    }
+
     /// Start (or resume, when `conversation` is given) a session in this pane.
     pub fn begin(
         &mut self,
@@ -150,23 +387,71 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_with(kind, project, conversation, None, None, window, cx);
+    }
+
+    /// Start a session, optionally inside `worktree` and with an explicit model.
+    pub fn begin_with(
+        &mut self,
+        kind: AgentKind,
+        project: Project,
+        conversation: Option<ConversationSummary>,
+        worktree: Option<Worktree>,
+        model: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_dictation(cx);
         self.shutdown();
         self.transcript = Transcript::default();
+        self.worktree = worktree;
+        self.refresh_worktree_stat();
+        self.transcript.model = settings::resolve_session_model(kind, model.as_deref(), conversation.is_some());
+        self.conv_gen = self.conv_gen.wrapping_add(1);
+        self.pending_delta.clear();
+        self.coalesce = None;
+        self.sync_timer(cx);
         self.expanded.clear();
+        self.tool_output_show_all.clear();
+        self.user_edit = None;
+        self.pending_edit = None;
+        self.copied_user = None;
+        let conv_gen = self.conv_gen;
+        self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
         self.kind = Some(kind);
         self.project = Some(project.clone());
         self.conv_id = conversation.as_ref().map(|c| c.id.clone());
+        self.last_activity_ms = conversation.as_ref().map(|c| c.updated_at_ms);
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let cwd = self.session_cwd().unwrap_or_else(|| project.path.clone());
+        self.local_completions = slash::discover_local_commands(kind, home.as_deref(), Some(&cwd));
+        self.scan_project_files(cwd.clone(), cx);
+        self.pending_images.clear();
+        self.models = default_models(kind);
+        self.overlay = ComposerOverlay::Closed;
+        self.expanded_groups.clear();
+        self.approval_expanded = false;
+        self.deny_note = false;
+        self.history_ready = conversation.is_none();
         self.menu_sel = 0;
         self.menu_dismissed = None;
-        let placeholder = format!("Message {}…  ( / for commands )", theme::agent_name(kind));
+        let placeholder = if conversation.is_some() {
+            FOLLOW_UP.to_string()
+        } else {
+            format!("Message {}…  ( / for commands )", theme::agent_name(kind))
+        };
         self.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
 
-        let mut config = SessionConfig::new(project.path.clone());
+        let mut config = SessionConfig::new(cwd);
         config.resume = conversation.as_ref().map(|c| c.id.clone());
+        config.permission = self.permission;
+        config.effort = Some(self.effort.clone());
+        config.model = self.transcript.model.clone();
         match session::start_backend(kind, config) {
             Ok(handle) => {
                 self.transcript.status = Status::Starting;
+                self.sync_timer(cx);
                 self.commands = Some(handle.commands);
                 let mut events = handle.events;
                 self.pump = Some(cx.spawn(async move |this, cx| {
@@ -176,6 +461,18 @@ impl ChatPane {
                         }
                     }
                 }));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(1800)).await;
+                    this.update(cx, |this, cx| {
+                        if this.transcript.status == Status::Starting {
+                            this.transcript.status = Status::Idle;
+                            this.sync_timer(cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
             }
             Err(e) => {
                 self.transcript.apply(AgentEvent::Error { message: format!("could not start {kind}: {e:#}") });
@@ -183,10 +480,15 @@ impl ChatPane {
         }
 
         if let Some(conv) = conversation {
-            let load = cx.background_spawn(async move { crate::data::transcript(&conv) });
+            let conv_id = conv.id.clone();
+            let load = cx.background_spawn(async move {
+                let entries = crate::data::transcript(&conv);
+                let bash = crate::data::load_bash_runs(&conv_id);
+                (entries, bash)
+            });
             cx.spawn(async move |this, cx| {
-                let entries = load.await;
-                this.update(cx, |this, cx| this.prepend_history(entries, cx)).ok();
+                let (entries, bash) = load.await;
+                this.update(cx, |this, cx| this.prepend_history(entries, bash, cx)).ok();
             })
             .detach();
         }
@@ -202,36 +504,135 @@ impl ChatPane {
         cx.notify();
     }
 
-    fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, cx: &mut Context<Self>) {
-        let mut history = Transcript::default();
-        history.load_history(entries);
-        let live = std::mem::take(&mut self.transcript.items);
-        self.transcript.items = history.items;
-        self.transcript.items.extend(live);
-        self.scroll.scroll_to_bottom();
+    fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, bash: Vec<BashRun>, cx: &mut Context<Self>) {
+        let before = self.transcript.items.len();
+        self.transcript.prepend_history_with_bash(entries, bash);
+        let added = self.transcript.items.len().saturating_sub(before);
+        if added > 0 && !self.checkpoints.is_empty() {
+            self.checkpoints = self.checkpoints.drain().map(|(ix, ckpt)| (ix + added, ckpt)).collect();
+        }
+        self.history_ready = true;
+        if added > 0 {
+            self.user_edit = None;
+            self.pending_edit = None;
+        }
+        self.persist_bash();
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
         cx.notify();
     }
 
-    fn near_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        let off = self.scroll.offset().y;
-        f32::from(max) <= 1.0 || f32::from(-off) >= f32::from(max) - 48.0
+    /// Push the current transcript into the virtualized view without leasing
+    /// `ChatPane` a second time. The snapshot is borrowed from `self`.
+    pub(crate) fn sync_transcript_view(&mut self, cx: &mut Context<Self>) {
+        let conv_gen = self.conv_gen;
+        let snapshot = crate::transcript::TranscriptSnapshot::from_transcript(&self.transcript, conv_gen);
+        self.transcript_view.update(cx, |t, cx| t.sync_from_pane(snapshot, cx));
+    }
+
+    fn near_bottom(&self, cx: &App) -> bool {
+        self.transcript_view.read(cx).is_following()
+    }
+
+    fn schedule_delta_flush(&mut self, cx: &mut Context<Self>) {
+        if self.coalesce.is_some() {
+            return;
+        }
+        self.coalesce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            this.update(cx, |pane, cx| pane.flush_delta(cx)).ok();
+        }));
+    }
+
+    fn flush_delta(&mut self, cx: &mut Context<Self>) {
+        self.coalesce = None;
+        if self.pending_delta.is_empty() {
+            return;
+        }
+        let chunk = std::mem::take(&mut self.pending_delta);
+        let stick = self.near_bottom(cx);
+        self.transcript.apply(AgentEvent::TextDelta { text: chunk });
+        self.sync_transcript_view(cx);
+        self.sync_timer(cx);
+        if stick {
+            self.transcript_view.update(cx, |t, _| t.follow_tail());
+        }
+        cx.notify();
     }
 
     fn on_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
         if std::env::var_os("AGENTDECK_DEBUG").is_some() {
             eprintln!("[pane {}] {event:?}", self.index);
         }
+        if let AgentEvent::TextDelta { text } = event {
+            self.pending_delta.push_str(&text);
+            self.schedule_delta_flush(cx);
+            return;
+        }
+        self.flush_delta(cx);
         match &event {
             AgentEvent::Usage(snap) => cx.emit(PaneEvent::Usage(snap.clone())),
             AgentEvent::Completions { items } => self.completions = Some(items.clone()),
+            AgentEvent::AvailableModels { models } => self.models = models.clone(),
+            AgentEvent::ModelChanged { model, effort } => {
+                self.transcript.model = Some(model.clone());
+                if let Some(e) = effort {
+                    self.effort = e.clone();
+                }
+            }
+            AgentEvent::ToolResult { .. } => {
+                self.refresh_worktree_stat();
+                cx.emit(PaneEvent::GitDirty);
+            }
+            AgentEvent::TurnCompleted { .. } => {
+                self.refresh_worktree_stat();
+                cx.emit(PaneEvent::GitDirty);
+                cx.emit(PaneEvent::TurnCompleted);
+            }
             _ => {}
         }
-        let stick = self.near_bottom();
+        if matches!(event, AgentEvent::AssistantMessage { .. } | AgentEvent::TurnCompleted { .. }) {
+            self.last_activity_ms = Some(crate::usage::now_ms());
+        }
+        match &event {
+            AgentEvent::TurnStarted => cx.emit(PaneEvent::TurnBegan),
+            AgentEvent::TurnCompleted { is_error, .. } => cx.emit(PaneEvent::TurnFinished { is_error: *is_error }),
+            AgentEvent::ApprovalRequested(req) => cx.emit(PaneEvent::ApprovalNeeded { tool: req.tool.clone() }),
+            AgentEvent::Error { .. } => cx.emit(PaneEvent::SessionFailed),
+            _ => {}
+        }
+        let stick = self.near_bottom(cx);
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
+        if let AgentEvent::ModelChanged { model, effort } = &event {
+            let effort = effort.clone().unwrap_or_else(|| self.effort.clone());
+            let kind = self.kind.map(theme::agent_name).unwrap_or("Agent");
+            self.transcript.items.push(Item::SystemNotice(format!(
+                "Switched to {kind} · {} ({})",
+                short_model(model),
+                effort
+            )));
+        }
+        let started = matches!(event, AgentEvent::SessionStarted { .. });
+        let open_tool_id = match &event {
+            AgentEvent::ToolOutput { id, chunk } if !chunk.is_empty() => Some(id.clone()),
+            AgentEvent::ToolResult { id, output, .. } if !output.trim().is_empty() => Some(id.clone()),
+            _ => None,
+        };
         self.transcript.apply(event);
+        if let Some(id) = open_tool_id
+            && let Some(ix) = self.transcript.items.iter().rposition(|item| {
+                matches!(item, Item::Tool { id: tid, output, .. } if tid == &id && output.as_ref().is_some_and(|o| !o.is_empty()))
+            })
+        {
+            self.expanded.insert(ix);
+        }
+        if started {
+            self.persist_bash();
+        }
+        self.sync_timer(cx);
+        self.sync_transcript_view(cx);
         if stick {
-            self.scroll.scroll_to_bottom();
+            self.transcript_view.update(cx, |t, _| t.follow_tail());
         }
         if activity && let Some(p) = &self.project {
             cx.emit(PaneEvent::Activity(p.path.display().to_string()));
@@ -246,36 +647,600 @@ impl ChatPane {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kind.is_none() || self.is_busy() {
-            return;
+        self.stop_dictation(cx);
+        if self.user_edit.is_some() {
+            self.cancel_user_edit(window, cx);
         }
         let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        match bash::parse_composer(&text) {
+            ComposerLine::Empty if !self.pending_images.is_empty() => self.send_with_images(String::new(), window, cx),
+            ComposerLine::Empty => {}
+            ComposerLine::Bash { command } => {
+                if self.project.is_none() {
+                    return;
+                }
+                self.input.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.set_placeholder(FOLLOW_UP, window, cx);
+                });
+                if !command.is_empty() {
+                    self.start_bash(command, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ComposerLine::Agent(text) => {
+                let Some(kind) = self.kind else { return };
+                if text.trim().is_empty() {
+                    if !self.pending_images.is_empty() {
+                        self.send_with_images(String::new(), window, cx);
+                    }
+                    return;
+                }
+                if !self.pending_images.is_empty() {
+                    self.send_with_images(text, window, cx);
+                    return;
+                }
+                // AgentDeck commands and TUI-only ones never reach the CLI.
+                match slash::parse_slash_command(&text, kind) {
+                    SlashRoute::Native(cmd) => {
+                        self.clear_input(window, cx);
+                        self.run_native(cmd, kind, window, cx);
+                        return;
+                    }
+                    SlashRoute::UnsupportedInteractive { hint, .. } => {
+                        self.clear_input(window, cx);
+                        self.push_notice(hint, cx);
+                        return;
+                    }
+                    SlashRoute::ForwardToCli | SlashRoute::NotSlash => {}
+                }
+                if self.is_busy() {
+                    return;
+                }
+                self.clear_input(window, cx);
+                self.send_command(Command::SendMessage(text.clone()));
+                self.record_user_turn(text, cx);
+                cx.emit(PaneEvent::TurnBegan);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Send `text` with the dropped images (consumes them).
+    fn send_with_images(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind.is_none() || self.is_busy() || self.pending_images.is_empty() {
             return;
         }
-        self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.send_command(Command::SendMessage(text.clone()));
-        self.transcript.push_user(text);
-        self.scroll.scroll_to_bottom();
+        self.clear_input(window, cx);
+        let images = std::mem::take(&mut self.pending_images);
+        let label = images_label(&text, &images);
+        self.send_command(Command::SendMessageWithImages { text, images });
+        self.record_user_turn(label, cx);
+        cx.emit(PaneEvent::TurnBegan);
         cx.notify();
+    }
+
+    /// Keep the dropped files that are supported images (deduplicated).
+    fn handle_external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if self.kind.is_none() {
+            return;
+        }
+        let mut added = false;
+        for path in paths.paths() {
+            let Some(media_type) = image_media_type(path) else { continue };
+            if self.pending_images.iter().any(|i| i.path == *path) {
+                continue;
+            }
+            self.pending_images.push(ImageAttachment { path: path.clone(), media_type: media_type.to_string() });
+            added = true;
+        }
+        if added {
+            cx.notify();
+        }
+    }
+
+    fn remove_pending_image(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.pending_images.len() {
+            self.pending_images.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// Index the project's files for `@` mentions without blocking the UI.
+    fn scan_project_files(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.project_files_root.as_ref() == Some(&root) {
+            return;
+        }
+        self.project_files.clear();
+        self.project_files_root = Some(root.clone());
+        let scan_root = root.clone();
+        let task = cx.background_spawn(async move { completion::scan_project_files(&scan_root, completion::MAX_PROJECT_FILES) });
+        self._files_scan = Some(cx.spawn(async move |this, cx| {
+            let files = task.await;
+            this.update(cx, |this, cx| {
+                if this.project_files_root.as_ref() == Some(&root) {
+                    this.project_files = files.into_iter().map(completion::file_item).collect();
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(FOLLOW_UP, window, cx);
+        });
+    }
+
+    fn record_user_turn(&mut self, text: String, cx: &mut Context<Self>) {
+        let ckpt = self.session_cwd().and_then(|cwd| crate::checkpoint::capture(&cwd));
+        self.transcript.push_user(text);
+        if let Some(ckpt) = ckpt {
+            let ix = self.transcript.items.len().saturating_sub(1);
+            self.checkpoints.insert(ix, ckpt);
+            const KEEP: usize = 12;
+            if self.checkpoints.len() > KEEP {
+                if let Some(oldest) = self.checkpoints.keys().copied().min() {
+                    self.checkpoints.remove(&oldest);
+                }
+            }
+        }
+        self.last_activity_ms = Some(crate::usage::now_ms());
+        self.sync_timer(cx);
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
+        if let Some(p) = &self.project {
+            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+        }
+        cx.emit(PaneEvent::UserTurn);
+    }
+
+    pub fn has_checkpoint(&self, ix: usize) -> bool {
+        self.checkpoints.contains_key(&ix)
+    }
+
+    /// Restore the working tree to the snapshot taken before this user turn.
+    pub fn rewind_turn(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(cwd) = self.session_cwd() else { return };
+        let Some(ckpt) = self.checkpoints.get(&ix).cloned() else { return };
+        match crate::checkpoint::restore(&cwd, &ckpt) {
+            Ok(()) => {
+                self.push_notice("Rewound working tree to before this turn.".into(), cx);
+                cx.emit(PaneEvent::GitDirty);
+            }
+            Err(err) => self.push_notice(format!("Rewind failed: {err}"), cx),
+        }
+    }
+
+    fn remeasure_transcript(&mut self, cx: &mut Context<Self>) {
+        self.transcript_view.update(cx, |t, cx| t.remeasure(cx));
+    }
+
+    /// Copy the exact stored text of a sent user message and flash confirmation.
+    pub(crate) fn copy_user_message(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(text) = crate::user_message::copy_text(&self.transcript.items, ix) else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_user = Some(ix);
+        self.copy_flash_gen = self.copy_flash_gen.wrapping_add(1);
+        let flash_gen = self.copy_flash_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1600)).await;
+            this.update(cx, |this, cx| {
+                if this.copy_flash_gen == flash_gen {
+                    this.copied_user = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open the inline editor on a sent user message, prefilled with the exact text.
+    pub(crate) fn begin_user_edit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = crate::user_message::UserEdit::begin(&self.transcript.items, ix) else { return };
+        let draft = edit.original.clone();
+        let end = draft.len();
+        self.pending_edit = None;
+        self.user_edit = Some(edit);
+        self.edit_input.update(cx, |s, cx| {
+            s.set_value(draft, window, cx);
+            s.set_selected_range(end..end, cx);
+            s.focus(window, cx);
+        });
+        self.remeasure_transcript(cx);
+        cx.notify();
+    }
+
+    /// Leave edit mode. The original user message stays untouched.
+    pub(crate) fn cancel_user_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.user_edit.is_none() && self.pending_edit.is_none() {
+            return;
+        }
+        if let Some(edit) = self.user_edit.take() {
+            let _original = edit.cancel();
+        }
+        self.pending_edit = None;
+        self.edit_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_input(window, cx);
+        self.remeasure_transcript(cx);
+        cx.notify();
+    }
+
+    /// Submit the inline editor. Empty drafts stay in edit mode.
+    pub(crate) fn submit_user_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.user_edit.clone() else { return };
+        edit.set_draft(self.edit_input.read(cx).value().to_string());
+        if crate::user_message::prepare_submit(&self.transcript.items, &edit).is_none() {
+            self.user_edit = Some(edit);
+            cx.notify();
+            return;
+        }
+        if self.is_busy() {
+            self.pending_edit = Some(edit);
+            self.interrupt(cx);
+            cx.notify();
+            return;
+        }
+        self.apply_user_edit(edit, window, cx);
+    }
+
+    fn apply_user_edit(&mut self, edit: crate::user_message::UserEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prepared) = crate::user_message::prepare_submit(&self.transcript.items, &edit) else {
+            self.user_edit = Some(edit);
+            cx.notify();
+            return;
+        };
+        let restore_err = if self.has_checkpoint(prepared.ix) {
+            match (self.session_cwd(), self.checkpoints.get(&prepared.ix).cloned()) {
+                (Some(cwd), Some(ckpt)) => match crate::checkpoint::restore(&cwd, &ckpt) {
+                    Ok(()) => {
+                        cx.emit(PaneEvent::GitDirty);
+                        None
+                    }
+                    Err(err) => Some(err),
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        crate::user_message::drop_checkpoints_from(&mut self.checkpoints, prepared.ix);
+        self.transcript.truncate_from(prepared.ix);
+        self.expanded.retain(|i| *i < prepared.ix);
+        self.expanded_groups.retain(|i| *i < prepared.ix);
+        self.tool_output_show_all.retain(|i| *i < prepared.ix);
+        self.user_edit = None;
+        self.pending_edit = None;
+        self.copied_user = None;
+        self.edit_input.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(err) = restore_err {
+            self.transcript.items.push(Item::SystemNotice(format!(
+                "Could not restore the working tree before editing: {err}"
+            )));
+        }
+        self.send_command(prepared.command);
+        self.record_user_turn(prepared.prompt, cx);
+        cx.emit(PaneEvent::TurnBegan);
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// Put `text` in the visible composer. The user still has to press Send.
+    pub fn prefill_composer(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.input.read(cx).value().to_string();
+        let next = crate::verify::append_prefill(&current, &text);
+        let end = next.len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// Centered notice in this pane's transcript.
+    pub fn push_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.transcript.items.push(Item::SystemNotice(text));
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
+        cx.notify();
+    }
+
+    fn run_native(&mut self, cmd: NativeCommand, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            NativeCommand::Login => cx.emit(PaneEvent::Login(kind)),
+            NativeCommand::Logout => cx.emit(PaneEvent::Logout(kind)),
+            NativeCommand::Usage => cx.emit(PaneEvent::ShowUsage(kind)),
+            NativeCommand::Status => {
+                let text = self.status_text(kind, cx);
+                self.push_notice(text, cx);
+            }
+            NativeCommand::NewChat => {
+                if let Some(project) = self.project.clone() {
+                    self.begin(kind, project, None, window, cx);
+                }
+            }
+            NativeCommand::Model(None) => {
+                self.overlay = ComposerOverlay::Model;
+                cx.notify();
+            }
+            NativeCommand::Model(Some(name)) => match self.find_model(&name) {
+                Some(id) => self.pick_model(id, cx),
+                None => {
+                    let list = self.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>().join(", ");
+                    self.push_notice(format!("Modèle « {name} » inconnu. Disponibles : {list}"), cx);
+                }
+            },
+            NativeCommand::Permissions(None) => {
+                self.overlay = ComposerOverlay::Permission;
+                cx.notify();
+            }
+            NativeCommand::Permissions(Some(arg)) => match slash::permission_arg(&arg) {
+                Some(level) => {
+                    self.set_permission(level, cx);
+                    self.push_notice(format!("Permission : {}", composer_menu::permission_choice(level).label), cx);
+                }
+                None => self.push_notice(format!("Mode « {arg} » inconnu. Choix : ask, auto-edit, plan, allow-all"), cx),
+            },
+            NativeCommand::Plan => {
+                self.set_permission(PermissionLevel::Plan, cx);
+                self.push_notice("Permission : Plan".into(), cx);
+            }
+            NativeCommand::AllowAll | NativeCommand::AutoEdit => {
+                let level = if cmd == NativeCommand::AllowAll { PermissionLevel::AllowAll } else { PermissionLevel::AcceptEdits };
+                self.set_permission(level, cx);
+                self.push_notice(format!("Permission : {}", composer_menu::permission_choice(level).label), cx);
+            }
+            NativeCommand::Settings => cx.emit(PaneEvent::OpenSettings),
+            NativeCommand::Diff => cx.emit(PaneEvent::ToggleChanges),
+            NativeCommand::Help => {
+                let text = slash::help_text(kind, self.completions.as_deref(), &self.local_completions);
+                self.push_notice(text, cx);
+            }
+        }
+    }
+
+    /// Model id matching what the user typed after `/model` (id, display name or short name).
+    fn find_model(&self, name: &str) -> Option<String> {
+        let q = name.trim().to_lowercase();
+        let exact = self.models.iter().find(|m| {
+            m.id.to_lowercase() == q || m.display_name.to_lowercase() == q || short_model(&m.id).to_lowercase() == q
+        });
+        exact
+            .or_else(|| self.models.iter().find(|m| m.id.to_lowercase().contains(&q) || m.display_name.to_lowercase().contains(&q)))
+            .map(|m| m.id.clone())
+    }
+
+    /// `/status` line: provider, auth, model / effort, permission, session, folder.
+    fn status_text(&self, kind: AgentKind, cx: &App) -> String {
+        let u = self.usage.read(cx).get(kind);
+        let auth = match u.unavailable_kind() {
+            _ if u.snapshot.is_some() => "connecté",
+            Some(UnavailableKind::NotLoggedIn) => "non connecté (/login)",
+            Some(UnavailableKind::BinaryNotFound) => "CLI introuvable",
+            _ if u.loading => "vérification…",
+            _ => "statut inconnu",
+        };
+        let model = self.transcript.model.as_deref().map(short_model).unwrap_or_else(|| "défaut".into());
+        let session = self.session_id().unwrap_or_else(|| "—".into());
+        let folder = self.project.as_ref().map(|p| p.path.display().to_string()).unwrap_or_else(|| "—".into());
+        format!(
+            "{} · {auth} · modèle {model} ({}) · permission {} · session {session} · {folder}",
+            theme::agent_name(kind),
+            self.effort,
+            composer_menu::permission_choice(self.permission).label
+        )
+    }
+
+    /// The pane failed on auth (or never got its session info): worth restarting after a login.
+    pub fn needs_restart_after_login(&self, kind: AgentKind) -> bool {
+        self.kind == Some(kind) && !self.is_busy() && (self.has_auth_error() || self.completions.is_none())
+    }
+
+    fn has_auth_error(&self) -> bool {
+        self.transcript
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Error(e) if crate::usage::classify_usage_error(e) == UnavailableKind::NotLoggedIn))
+    }
+
+    /// Restart the session so `initialize` (models, commands) runs with the new login. A
+    /// conversation that failed on auth restarts fresh; a healthy one is resumed.
+    pub fn restart_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(kind), Some(project)) = (self.kind, self.project.clone()) else { return };
+        let has_user = self.transcript.items.iter().any(|i| matches!(i, Item::User(_)));
+        let conv = (has_user && !self.has_auth_error()).then(|| self.conversation_record()).flatten();
+        let wt = self.worktree.clone();
+        let model = self.transcript.model.clone();
+        self.begin_with(kind, project, conv, wt, model, window, cx);
     }
 
     /// Debug hook (AGENTDECK_AUTOSEND): send a message without the UI.
     pub fn autosend(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send_command(Command::SendMessage(text.clone()));
-        self.transcript.push_user(text);
+        match bash::parse_composer(&text) {
+            ComposerLine::Empty => {}
+            ComposerLine::Bash { command } => {
+                if !command.is_empty() {
+                    self.start_bash(command, cx);
+                }
+            }
+            ComposerLine::Agent(text) => {
+                self.send_command(Command::SendMessage(text.clone()));
+                self.record_user_turn(text, cx);
+                cx.emit(PaneEvent::TurnBegan);
+                cx.notify();
+            }
+        }
+    }
+
+    fn start_bash(&mut self, command: String, cx: &mut Context<Self>) {
+        let Some(project) = self.project.clone() else { return };
+        self.bash_seq = self.bash_seq.wrapping_add(1);
+        let id = format!("bash-{}-{}", crate::usage::now_ms(), self.bash_seq);
+        let run = BashRun {
+            id: id.clone(),
+            command: command.clone(),
+            stdout: String::new(),
+            stderr: String::new(),
+            started_at_ms: crate::usage::now_ms(),
+            duration_ms: 0,
+            status: BashStatus::Running,
+            after_cli_items: 0,
+        };
+        self.transcript.push_bash(run);
+        let cwd = self.session_cwd().unwrap_or(project.path);
+        let (control, mut rx) = bash::spawn(id.clone(), cwd, command);
+        self.bash_handles.insert(id, control);
+        self.sync_bash_ticker(cx);
+        self.bash_tasks.push(cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.recv().await {
+                if this.update(cx, |this, cx| this.on_bash_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.last_activity_ms = Some(crate::usage::now_ms());
+        self.sync_transcript_view(cx);
+        self.transcript_view.update(cx, |t, _| t.follow_tail());
+        if let Some(p) = &self.project {
+            cx.emit(PaneEvent::Activity(p.path.display().to_string()));
+        }
         cx.notify();
+    }
+
+    fn on_bash_event(&mut self, event: BashEvent, cx: &mut Context<Self>) {
+        let stick = self.near_bottom(cx);
+        match event {
+            BashEvent::Stdout { id, chunk } => {
+                if let Some(run) = self.transcript.bash_mut(&id) {
+                    run.stdout.push_str(&chunk);
+                }
+            }
+            BashEvent::Stderr { id, chunk } => {
+                if let Some(run) = self.transcript.bash_mut(&id) {
+                    run.stderr.push_str(&chunk);
+                }
+            }
+            BashEvent::Finished { id, status, duration_ms } => {
+                if let Some(run) = self.transcript.bash_mut(&id) {
+                    run.status = status;
+                    run.duration_ms = duration_ms;
+                }
+                self.bash_handles.remove(&id);
+                self.persist_bash();
+                self.sync_bash_ticker(cx);
+            }
+        }
+        self.sync_transcript_view(cx);
+        if stick {
+            self.transcript_view.update(cx, |t, _| t.follow_tail());
+        }
+        cx.notify();
+    }
+
+    fn persist_bash(&mut self) {
+        if !self.history_ready {
+            return;
+        }
+        crate::session::recompute_after_cli_items(&mut self.transcript.items);
+        let Some(id) = self.session_id() else { return };
+        let runs = self.transcript.finished_bash_runs();
+        crate::data::save_bash_runs(&id, &runs);
+    }
+
+    fn sync_bash_ticker(&mut self, cx: &mut Context<Self>) {
+        let running = self.transcript.items.iter().any(|i| matches!(i, Item::Bash(run) if run.status == BashStatus::Running));
+        if !running {
+            self.bash_ticker = None;
+            return;
+        }
+        if self.bash_ticker.is_some() {
+            return;
+        }
+        self.bash_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let keep = this
+                    .update(cx, |pane, cx| {
+                        let running = pane
+                            .transcript
+                            .items
+                            .iter()
+                            .any(|i| matches!(i, Item::Bash(run) if run.status == BashStatus::Running));
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn stop_bash(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(handle) = self.bash_handles.get(id) {
+            handle.stop();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_bash(&self, id: &str, cx: &mut Context<Self>) {
+        if let Some(run) = self.transcript.bash(id) {
+            cx.write_to_clipboard(ClipboardItem::new_string(bash::run_output(run)));
+        }
+    }
+
+    pub(crate) fn rerun_bash(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(command) = self.transcript.bash(id).map(|r| r.command.clone()) else { return };
+        self.start_bash(command, cx);
+    }
+
+    pub(crate) fn send_bash_to_agent(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(run) = self.transcript.bash(id) else { return };
+        let draft = bash::agent_draft(run);
+        let end = draft.len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(draft, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// Drive the isolated live-activity row; ChatPane itself is not ticked.
+    fn sync_timer(&mut self, cx: &mut Context<Self>) {
+        if self.transcript.status != Status::Working && self.transcript.status != Status::WaitingApproval {
+            self._ticker = None;
+        }
+        let status = self.transcript.status;
+        let activity = crate::activity::activity_for(&self.transcript);
+        let avatar_key = self
+            .project
+            .as_ref()
+            .map(|p| crate::avatar::project_avatar_key(&p.path.to_string_lossy(), &p.name))
+            .unwrap_or_else(|| "agentdeck".into());
+        self.working.update(cx, |w, cx| w.sync(status, activity, avatar_key, cx));
     }
 
     pub(crate) fn approve(&mut self, request_id: String, decision: ApprovalDecision, cx: &mut Context<Self>) {
         let allowed = !matches!(decision, ApprovalDecision::Deny { .. });
         self.transcript.resolve_approval(&request_id, allowed);
         self.send_command(Command::Approve { request_id, decision });
+        self.sync_transcript_view(cx);
         cx.notify();
     }
 
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.send_command(Command::Interrupt);
+        self.transcript.cancel_running_subagents();
         cx.notify();
     }
 
@@ -284,24 +1249,160 @@ impl ChatPane {
         self.shutdown();
         self.kind = None;
         self.project = None;
+        self.worktree = None;
+        self.worktree_stat = DiffStat::default();
         self.conv_id = None;
+        self.last_activity_ms = None;
         self.completions = None;
+        self.pending_images.clear();
+        self.user_edit = None;
+        self.pending_edit = None;
+        self.copied_user = None;
         self.transcript = Transcript::default();
+        self.conv_gen = self.conv_gen.wrapping_add(1);
+        let conv_gen = self.conv_gen;
+        self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
+        self.sync_timer(cx);
         cx.notify();
     }
 
     pub fn shutdown(&mut self) {
+        self.dictation_live = None;
+        self.dictation_pump = None;
+        self.dictation_gen = self.dictation_gen.wrapping_add(1);
+        self.dictation = Dictation::Idle;
         if let Some(tx) = self.commands.take() {
             let _ = tx.send(Command::Shutdown);
         }
         self.pump = None;
+        for handle in self.bash_handles.values() {
+            handle.stop();
+        }
+        self.bash_handles.clear();
+        self.bash_tasks.clear();
+        self.bash_ticker = None;
+    }
+
+    fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match dictation::click(self.dictation.clone()) {
+            Dictation::Starting => self.start_dictation(window, cx),
+            _ => self.stop_dictation(cx),
+        }
+    }
+
+    fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation_prefix = self.input.read(cx).value().to_string();
+        self.dictation = Dictation::Starting;
+        self.dictation_gen = self.dictation_gen.wrapping_add(1);
+        let session = self.dictation_gen;
+        cx.notify();
+
+        let (tx, mut rx) = unbounded_channel::<LiveUpdate>();
+        self.dictation_pump = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(update) = rx.recv().await {
+                if this
+                    .update_in(cx, |pane, window, cx| pane.apply_dictation_update(session, update, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+
+        let auth = cx.background_spawn(async move { dictation::authorize() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = auth.await;
+            this.update_in(cx, |pane, _, cx| pane.finish_dictation_auth(session, result, tx, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn finish_dictation_auth(
+        &mut self,
+        session: u64,
+        result: Result<(), String>,
+        tx: UnboundedSender<LiveUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        if session != self.dictation_gen || !matches!(self.dictation, Dictation::Starting) {
+            return;
+        }
+        match result {
+            Err(message) => {
+                self.dictation_live = None;
+                self.dictation_pump = None;
+                self.dictation = Dictation::Blocked { message };
+                cx.notify();
+            }
+            Ok(()) => match dictation::start_live(tx) {
+                Ok(live) => {
+                    self.dictation_live = Some(live);
+                    self.dictation = Dictation::Listening;
+                    cx.notify();
+                }
+                Err(message) => {
+                    self.dictation_live = None;
+                    self.dictation_pump = None;
+                    self.dictation = Dictation::Blocked { message };
+                    cx.notify();
+                }
+            },
+        }
+    }
+
+    fn apply_dictation_update(
+        &mut self,
+        session: u64,
+        update: LiveUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if session != self.dictation_gen {
+            return;
+        }
+        if !matches!(self.dictation, Dictation::Starting | Dictation::Listening) {
+            return;
+        }
+        match dictation::spoken_update(&update.transcript) {
+            Err(message) => {
+                self.dictation_live = None;
+                self.dictation_pump = None;
+                self.dictation_gen = self.dictation_gen.wrapping_add(1);
+                self.dictation = Dictation::Blocked { message };
+                cx.notify();
+            }
+            Ok(spoken) => {
+                let text = dictation::composed(&self.dictation_prefix, spoken);
+                let end = text.len();
+                self.input.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                    s.set_selected_range(end..end, cx);
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn stop_dictation(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.dictation, Dictation::Idle) && self.dictation_live.is_none() && self.dictation_pump.is_none()
+        {
+            return;
+        }
+        self.dictation_live = None;
+        self.dictation_pump = None;
+        self.dictation_gen = self.dictation_gen.wrapping_add(1);
+        if !matches!(self.dictation, Dictation::Blocked { .. }) {
+            self.dictation = Dictation::Idle;
+        }
+        cx.notify();
     }
 
     // ---- autocomplete ----------------------------------------------------------------
 
     /// The popup to show right now, with the token it completes.
     fn menu(&self, window: &Window, cx: &App) -> Option<(Token, Popup)> {
-        self.kind?;
+        let kind = self.kind?;
         let input = self.input.read(cx);
         if !input.focus_handle(cx).is_focused(window) {
             return None;
@@ -311,15 +1412,18 @@ impl ChatPane {
         if self.menu_dismissed.as_ref().is_some_and(|(s, q)| *s == token.start && *q == token.query) {
             return None;
         }
-        let popup = match &self.completions {
-            None => Popup::Loading,
-            Some(all) => {
-                let items = completion::filter(all, &token);
-                let selected = self.menu_sel.min(items.len().saturating_sub(1));
-                Popup::Items { items, selected }
-            }
+        let items = if token.trigger == '@' {
+            // Files only; an empty list (scan still running) just shows "No match".
+            let mut files = completion::filter(&self.project_files, &token);
+            files.truncate(MAX_FILE_ROWS);
+            files
+        } else {
+            // Natives and headless commands are listed at once, before the CLI answered.
+            let all = slash::merge_completions(kind, self.completions.as_deref(), &self.local_completions);
+            completion::filter(&all, &token)
         };
-        Some((token, popup))
+        let selected = self.menu_sel.min(items.len().saturating_sub(1));
+        Some((token, Popup::Items { items, selected }))
     }
 
     /// Items the keyboard can act on (menu open and non-empty).
@@ -368,197 +1472,672 @@ impl ChatPane {
         }
     }
 
+    pub fn toggle_model_popover(&mut self, cx: &mut Context<Self>) {
+        if self.kind.is_some() {
+            self.overlay = toggle_overlay(self.overlay, ComposerOverlay::Model);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_permission_popover(&mut self, cx: &mut Context<Self>) {
+        self.overlay = toggle_overlay(self.overlay, ComposerOverlay::Permission);
+        cx.notify();
+    }
+
+    pub fn close_overlay_from_pointer(&mut self, cx: &mut Context<Self>) {
+        let next = overlay_after_outside_click(self.overlay);
+        if next != self.overlay {
+            self.overlay = next;
+            cx.notify();
+        }
+    }
+
+    pub fn set_permission(&mut self, level: PermissionLevel, cx: &mut Context<Self>) {
+        let (level, overlay) = choose_permission(level);
+        // Pending approvals the new level already covers are answered first, so the backend
+        // never sees them twice.
+        let covered: Vec<String> = self
+            .transcript
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Approval { request_id, tool, state: ApprovalState::Pending, .. }
+                    if approval_covered(level, tool) =>
+                {
+                    Some(request_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for id in covered {
+            self.approve(id, ApprovalDecision::Allow, cx);
+        }
+        self.permission = level;
+        self.overlay = overlay;
+        self.send_command(Command::SetPermission { permission: self.permission });
+        cx.notify();
+    }
+
+    pub fn cycle_effort(&mut self, cx: &mut Context<Self>) {
+        let efforts = self.current_efforts();
+        if efforts.is_empty() {
+            return;
+        }
+        let ix = efforts.iter().position(|e| e == &self.effort).unwrap_or(0);
+        self.effort = efforts[(ix + 1) % efforts.len()].clone();
+        self.apply_model(cx);
+    }
+
+    pub fn cycle_permission(&mut self, cx: &mut Context<Self>) {
+        if !shift_tab_cycles(self.overlay) {
+            return;
+        }
+        self.permission = next_permission(self.permission);
+        self.send_command(Command::SetPermission { permission: self.permission });
+        cx.notify();
+    }
+
+    fn current_efforts(&self) -> Vec<String> {
+        let id = self.transcript.model.clone().unwrap_or_default();
+        self.models
+            .iter()
+            .find(|m| m.id == id || short_model(&m.id) == short_model(&id))
+            .map(|m| m.efforts.clone())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| match self.kind {
+                Some(AgentKind::Codex) => vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                _ => vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            })
+    }
+
+    pub(crate) fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
+        self.transcript.model = Some(model);
+        self.overlay = ComposerOverlay::Closed;
+        self.apply_model(cx);
+    }
+
+    fn apply_model(&mut self, cx: &mut Context<Self>) {
+        if let Some(model) = self.transcript.model.clone() {
+            self.send_command(Command::SetModel { model, effort: Some(self.effort.clone()) });
+        }
+        cx.notify();
+    }
+
     // ---- rendering -------------------------------------------------------------------
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Title chip (agent logo or spinner + conversation title) and the "…" menu. Used as the
+    /// pane header when several panes are shown, and inside the top bar for a single pane.
+    pub fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let status = self.transcript.status;
         let dim = self.multi && !self.focused;
-        let mut left = div().h_flex().gap_2().items_center().min_w_0().flex_1();
-        if let Some(kind) = self.kind {
-            left = left
-                .child(ui::monogram(kind, 20.))
+        let lead: Option<AnyElement> = self.kind.map(|kind| match status {
+            Status::Working => div()
+                .flex_none()
+                .size(px(12.))
+                .child(Spinner::new().xsmall().color(theme::text_muted()))
+                .into_any_element(),
+            Status::Starting => ui::agent_logo(kind, 14.),
+            Status::WaitingApproval => ui::dot(theme::amber(), 8.).into_any_element(),
+            Status::Error => ui::dot(theme::red(), 8.).into_any_element(),
+            _ => ui::agent_logo(kind, 14.),
+        });
+        let has_session = self.kind.is_some();
+        let chip = div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .px_2p5()
+            .min_w_0()
+            .max_w(px(420.))
+            .rounded(px(theme::RADIUS_CONTROL))
+            .text_size(px(theme::TEXT_UI))
+            .text_color(if dim || !has_session { theme::text_faint() } else { theme::text() })
+            .when(has_session && !dim, |d| d.bg(theme::bg_raised()).border_1().border_color(theme::border_faint()))
+            .children(lead)
+            .child(div().min_w_0().truncate().child(self.title()));
+
+        let worktree_pill = self.worktree.as_ref().map(|wt| {
+            let label = format!("{}  {}", wt.branch, self.worktree_stat.pill());
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1()
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if dim { theme::text_muted() } else { theme::text() })
-                        .child(self.title()),
+                        .id(("wt-pill", self.index))
+                        .h(px(22.))
+                        .px_1p5()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(theme::bg_raised())
+                        .border_1()
+                        .border_color(theme::border_faint())
+                        .text_size(px(theme::TEXT_TINY))
+                        .font_family(theme::MONO)
+                        .text_color(theme::text_muted())
+                        .h_flex()
+                        .items_center()
+                        .child(label),
                 )
                 .child(
-                    div()
-                        .flex_none()
-                        .max_w(px(160.))
-                        .truncate()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_faint())
-                        .child(self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
-                );
-        } else {
-            left = left.child(
-                div().text_color(theme::text_faint()).child(format!("Pane {}", self.index + 1)),
-            );
-        }
+                    ui::pill_button(("wt-apply", self.index), false)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ApplyWorktree)))
+                        .child("Apply"),
+                )
+                .child(
+                    ui::pill_button(("wt-clean", self.index), false)
+                        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::CleanupWorktree)))
+                        .child("Clean up"),
+                )
+        });
 
-        let group = format!("pane-{}", self.index);
+        let menu = has_session.then(|| {
+            let this = cx.entity().downgrade();
+            Button::new(("pane-menu", self.index))
+                .ghost()
+                .xsmall()
+                .icon(icon("ellipsis"))
+                .tooltip("More")
+                .dropdown_menu(move |menu, _, _| {
+                    let this = this.clone();
+                    menu.item(PopupMenuItem::new("End session").on_click(move |_, _, cx| {
+                        this.update(cx, |p, cx| p.close_session(cx)).ok();
+                    }))
+                })
+        });
         div()
             .h_flex()
             .items_center()
-            .gap_3()
-            .h(px(40.))
-            .px_3()
-            .flex_none()
-            .border_b_1()
-            .border_color(theme::border())
-            .child(left)
-            .when(self.kind.is_some(), |d| {
-                d.child(ui::status_badge(status)).child(
-                    div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(
-                        ui::icon_button(("close", self.index), "x", "End session")
-                            .size(px(24.))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_session(cx))),
-                    ),
-                )
-            })
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .child(div().h_flex().items_center().gap_2().min_w_0().child(chip).children(worktree_pill))
+            .children(menu)
+            .into_any_element()
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let project = self.suggested.clone();
         let enabled = project.is_some();
-        let card = |kind: AgentKind, cx: &mut Context<Self>| {
-            let color = theme::agent_color(kind);
+        let choice = |kind: AgentKind, cx: &mut Context<Self>| {
             div()
                 .id(("start", self.index * 2 + kind as usize))
-                .w(px(224.))
-                .v_flex()
-                .gap_3()
-                .p_4()
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(theme::bg_raised())
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .h(px(34.))
+                .px_3()
+                .rounded_full()
                 .border_1()
-                .border_color(theme::border())
+                .border_color(theme::border_faint())
+                .text_color(theme::text_muted())
                 .when(enabled, |d| {
                     d.cursor_pointer()
-                        .hover(move |d| d.bg(theme::bg_raised_hover()).border_color(color.opacity(0.55)))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Start(kind))))
+                        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.isolate_next {
+                                cx.emit(PaneEvent::StartIsolated(kind));
+                            } else {
+                                cx.emit(PaneEvent::Start(kind));
+                            }
+                        }))
                 })
-                .when(!enabled, |d| d.opacity(0.5))
-                .child(ui::agent_logo(kind, 32.))
+                .when(!enabled, |d| d.opacity(0.45))
+                .child(ui::agent_logo(kind, 16.))
+                .child(theme::agent_name(kind))
+        };
+        let line = match &project {
+            Some(p) => div()
+                .h_flex()
+                .gap_1p5()
+                .text_size(px(15.))
+                .text_color(theme::text_muted())
+                .child("Start a chat in")
+                .child(div().text_color(theme::text()).child(p.name.clone())),
+            None => div().text_size(px(15.)).text_color(theme::text_muted()).child("Add a project to begin"),
+        };
+        let git_ok = project.as_ref().is_some_and(|p| worktree::is_git_repo(&p.path));
+        let isolate = self.isolate_next;
+        div().flex_1().min_h_0().v_flex().items_center().justify_center().gap_4().pb_10().child(line).child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .child(choice(AgentKind::Claude, cx))
+                .child(choice(AgentKind::Codex, cx)),
+        )
+        .when(git_ok, |d| {
+            d.child(
+                div()
+                    .id(("isolate-toggle", self.index))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(if isolate { theme::text() } else { theme::text_muted() })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.isolate_next = !this.isolate_next;
+                        cx.notify();
+                    }))
+                    .child(icon(if isolate { "check" } else { "git-compare" }).size_3p5())
+                    .child("Start in isolated worktree"),
+            )
+        })
+        .when(enabled, |d| {
+            d.child(
+                div()
+                    .h_flex()
+                    .gap_2()
+                    .child(
+                        ui::pill_button(("empty-arena", self.index), false)
+                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::OpenArena)))
+                            .child("Arena"),
+                    ),
+            )
+        })
+    }
+
+    fn render_approval_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending: Vec<_> = self
+            .transcript
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Approval { request_id, tool, description, state: ApprovalState::Pending } => {
+                    Some((request_id.clone(), tool.clone(), description.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let (request_id, tool, description) = pending.last()?.clone();
+        let n = pending.len();
+        let agent = self.kind.map(theme::agent_name).unwrap_or("Agent");
+        let preview = if self.approval_expanded {
+            description.clone()
+        } else {
+            description.lines().take(3).collect::<Vec<_>>().join("\n")
+        };
+        let (a, b, c) = (request_id.clone(), request_id.clone(), request_id);
+        Some(
+            div()
+                .w_full()
+                .flex_none()
+                .h_flex()
+                .justify_center()
+                .px_4()
                 .child(
                     div()
                         .v_flex()
-                        .gap_0p5()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(theme::agent_name(kind)))
+                        .w_full()
+                        .max_w(px(theme::CONTENT_MAX_W))
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(theme::RADIUS_CARD))
+                        .bg(theme::bg_raised())
+                        .border_1()
+                        .border_color(theme::amber().opacity(0.45))
+                        .shadow_md()
                         .child(
                             div()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .text_color(theme::text_muted())
-                                .child(theme::agent_tagline(kind)),
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
+                                .child(format!("{agent} wants to run {tool}"))
+                                .when(n > 1, |d| {
+                                    d.child(div().text_color(theme::text_faint()).child(format!("1 / {n}")))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .bg(theme::bg_field())
+                                .font_family(theme::MONO)
+                                .text_size(px(12.5))
+                                .child(preview),
+                        )
+                        .when(description.lines().count() > 3, |d| {
+                            d.child(
+                                div()
+                                    .id(("approval-expand", self.index))
+                                    .text_size(px(theme::TEXT_TINY))
+                                    .text_color(theme::text_muted())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.approval_expanded = !this.approval_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.approval_expanded { "Collapse" } else { "Expand" }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(("allow-bar", self.index))
+                                        .h_flex()
+                                        .gap_1()
+                                        .px_2()
+                                        .h(px(28.))
+                                        .rounded(px(8.))
+                                        .bg(theme::primary())
+                                        .text_color(theme::on_primary())
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.approve(a.clone(), ApprovalDecision::Allow, cx)
+                                        }))
+                                        .child("Allow")
+                                        .child(ui::kbd("↵")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("session-bar", self.index))
+                                        .h_flex()
+                                        .gap_1()
+                                        .px_2()
+                                        .h(px(28.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(theme::border_strong())
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.approve(b.clone(), ApprovalDecision::AllowForSession, cx)
+                                        }))
+                                        .child("Allow for session")
+                                        .child(ui::kbd("⇧↵")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("deny-bar", self.index))
+                                        .h_flex()
+                                        .gap_1()
+                                        .px_2()
+                                        .h(px(28.))
+                                        .rounded(px(8.))
+                                        .text_color(theme::red())
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.approve(c.clone(), ApprovalDecision::Deny { message: None }, cx)
+                                        }))
+                                        .child("Deny")
+                                        .child(ui::kbd("Esc")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("deny-note", self.index))
+                                        .text_size(px(theme::TEXT_TINY))
+                                        .text_color(theme::text_faint())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.deny_note = true;
+                                            this.focus_input(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Deny with note…"),
+                                ),
                         ),
                 )
-        };
+                .into_any_element(),
+        )
+    }
 
-        let mut col = div()
-            .v_flex()
-            .items_center()
-            .gap_5()
-            .max_w(px(520.))
-            .px_4()
-            .child(
+    fn render_model_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.overlay != ComposerOverlay::Model {
+            return None;
+        }
+        let kind = self.kind?;
+        let current = self.transcript.model.clone().unwrap_or_default();
+        let filter = self.model_filter.to_lowercase();
+        let mut list = div().id("model-list").v_flex().gap_0p5().max_h(px(220.)).overflow_y_scroll();
+        list = list.child(
+            div()
+                .px_2()
+                .pt_1()
+                .text_size(px(theme::TEXT_TINY))
+                .text_color(theme::text_faint())
+                .child(theme::agent_name(kind).to_uppercase()),
+        );
+        for (i, m) in self.models.iter().enumerate() {
+            if !filter.is_empty()
+                && !m.display_name.to_lowercase().contains(&filter)
+                && !m.id.to_lowercase().contains(&filter)
+            {
+                continue;
+            }
+            let active = m.id == current || short_model(&m.id) == short_model(&current);
+            let id = m.id.clone();
+            list = list.child(
                 div()
-                    .v_flex()
+                    .id(("model-row", i))
+                    .h_flex()
                     .items_center()
-                    .gap_1()
-                    .child(icon("sparkles").size_6().text_color(theme::text_faint()))
+                    .justify_between()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme::bg_selected()))
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_model(id.clone(), cx)))
+                    .child(m.display_name.clone())
+                    .when(active, |d| d.child(icon("check").size_3p5())),
+            );
+        }
+        let efforts = self.current_efforts();
+        let segs = efforts
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ui::TextSegment {
+                id: effort_seg_id(i),
+                label: effort_label(e),
+                active: e == &self.effort,
+            })
+            .collect();
+        let pane = cx.entity().downgrade();
+        let effort_vals = efforts.clone();
+        Some(
+            div()
+                .id(("model-popover", self.index))
+                .absolute()
+                .right_0()
+                .bottom(relative(1.))
+                .mb_2()
+                .w(px(320.))
+                .max_w_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .v_flex()
+                .gap_2()
+                .p_2()
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(theme::bg_raised())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .child(list)
+                .child(div().h(px(1.)).bg(theme::border()))
+                .child(ui::segmented_text(segs, move |ix, _, cx| {
+                    pane.update(cx, |this, cx| {
+                        if let Some(e) = effort_vals.get(ix) {
+                            this.effort = e.clone();
+                            this.apply_model(cx);
+                        }
+                    })
+                    .ok();
+                }))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_TINY))
+                        .text_color(theme::text_faint())
+                        .child("⌘/ Model  ·  ⇧Tab Mode"),
+                )
+                .into_any_element(),
+        )
+    }
+
+
+    fn render_permission_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.overlay != ComposerOverlay::Permission {
+            return None;
+        }
+        let mut list = div().id(("perm-list", self.index)).v_flex().gap_0p5();
+        for (i, choice) in composer_menu::permission_choices().iter().enumerate() {
+            let level = choice.level;
+            let active = level == self.permission;
+            list = list.child(
+                div()
+                    .id(("perm-row", self.index * 8 + i))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .min_h(px(36.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme::bg_selected()))
+                    .hover(|d| d.bg(theme::bg_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_permission(level, cx)))
+                    .child(icon(choice.icon).size_3p5().text_color(permission_tint(level)))
                     .child(
                         div()
-                            .mt_2()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(project.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "No project selected".into())),
+                            .min_w_0()
+                            .flex_1()
+                            .v_flex()
+                            .child(choice.label)
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_TINY))
+                                    .text_color(theme::text_faint())
+                                    .child(choice.hint),
+                            ),
                     )
-                    .child(div().text_color(theme::text_muted()).child(if enabled {
-                        "Start a new session"
-                    } else {
-                        "Select or add a project in the sidebar"
-                    })),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_3()
-                    .child(card(AgentKind::Claude, cx))
-                    .child(card(AgentKind::Codex, cx)),
+                    .when(active, |d| d.child(icon("check").size_3p5())),
             );
-
-        if enabled && !self.recent.is_empty() {
-            let mut recent = div().v_flex().gap_px().w_full().child(
-                div()
-                    .px_2()
-                    .pb_1()
-                    .text_size(px(theme::TEXT_TINY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_faint())
-                    .child("Recent"),
-            );
-            for (ri, conv) in self.recent.iter().take(5).enumerate() {
-                let c = conv.clone();
-                recent = recent.child(
-                    div()
-                        .id(("recent", self.index * 10 + ri))
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(30.))
-                        .px_2()
-                        .rounded(px(theme::RADIUS_CONTROL))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::bg_hover()))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaneEvent::Resume(c.clone()))))
-                        .child(ui::dot(theme::agent_color(conv.agent), 6.))
-                        .child(div().flex_1().min_w_0().truncate().text_color(theme::text_muted()).child(conv.title.clone()))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(theme::TEXT_TINY))
-                                .text_color(theme::text_faint())
-                                .child(crate::data::relative_time(conv.updated_at_ms)),
-                        ),
-                );
-            }
-            col = col.child(recent);
         }
-
-        div().flex_1().min_h_0().v_flex().items_center().justify_center().child(col)
+        Some(
+            div()
+                .id(("perm-popover", self.index))
+                .absolute()
+                .right_0()
+                .bottom(relative(1.))
+                .mb_2()
+                .w(px(260.))
+                .max_w_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .v_flex()
+                .gap_0p5()
+                .p_1()
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(theme::bg_raised())
+                .border_1()
+                .border_color(theme::border_strong())
+                .shadow_lg()
+                .child(list)
+                .into_any_element(),
+        )
     }
 
     fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
-        let has_text = !self.input.read(cx).value().trim().is_empty();
+        let input_value = self.input.read(cx).value();
+        let has_text = !input_value.trim().is_empty() || !self.pending_images.is_empty();
+        let bash_line = matches!(bash::parse_composer(&input_value), ComposerLine::Bash { .. }) && self.project.is_some();
         let kind = self.kind;
-        let model = self.transcript.model.clone();
+        let model_name = self
+            .transcript
+            .model
+            .as_deref()
+            .map(short_model)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Model".into());
+        let effort = effort_label(&self.effort);
 
-        let chip = div()
-            .h_flex()
-            .items_center()
-            .gap_1p5()
-            .h(px(24.))
-            .px_2()
-            .rounded_full()
-            .bg(theme::white(0.05))
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(theme::text_muted())
-            .when_some(kind, |d, k| d.child(ui::dot(theme::agent_color(k), 6.)))
-            .child(
+        let model_pill = kind.map(|k| {
+            ui::pill_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model)
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.toggle_model_popover(cx);
+                    cx.stop_propagation();
+                }))
+                .child(ui::agent_logo(k, 14.))
+                .child(format!("{model_name} · {effort}"))
+        });
+        let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
+            let label = c.token_label();
+            let tip = format!("{} tokens", c.used_tokens);
+            div()
+                .id(("context-pill", self.index))
+                .flex_none()
+                .px_1p5()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .child(label)
+        });
+        let image_chips = (!self.pending_images.is_empty()).then(|| {
+            div().w_full().h_flex().flex_wrap().gap_1().children(self.pending_images.iter().enumerate().map(|(i, img)| {
+                let name = img.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
                     .max_w(px(220.))
-                    .truncate()
-                    .child(model.unwrap_or_else(|| kind.map(|k| theme::agent_name(k).to_string()).unwrap_or_default())),
-            );
+                    .h(px(22.))
+                    .pl_1p5()
+                    .pr_0p5()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::white(0.06))
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(theme::text_muted())
+                    .child(icon("image").size_3().flex_none())
+                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .id(("image-chip-remove", self.index * 1_000 + i))
+                            .flex_none()
+                            .size(px(16.))
+                            .rounded_full()
+                            .h_flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme::bg_hover()))
+                            .tooltip(ui::tip("Remove image"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_pending_image(i, cx)))
+                            .child(icon("x").size_3()),
+                    )
+            }))
+        });
+        let perm = composer_menu::permission_choice(self.permission);
+        let perm_pill = ui::pill_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission)
+            .text_color(permission_tint(self.permission))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.toggle_permission_popover(cx);
+                cx.stop_propagation();
+            }))
+            .child(icon(perm.icon).size_3p5())
+            .child(perm.label);
 
-        let button = if busy {
+        let button = if bash_line {
+            div()
+                .id(("send", self.index))
+                .tooltip(ui::tip("Send"))
+                .cursor_pointer()
+                .bg(theme::primary())
+                .hover(|d| d.opacity(0.85))
+                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                .child(icon("arrow-up").size_3p5().text_color(theme::on_primary()))
+        } else if busy {
             div()
                 .id(("stop", self.index))
                 .tooltip(ui::tip("Stop"))
@@ -566,81 +2145,122 @@ impl ChatPane {
                 .bg(theme::primary())
                 .hover(|d| d.opacity(0.85))
                 .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
-                .child(icon("square").size_3p5().text_color(theme::on_primary()))
+                .child(icon("square").size_3().text_color(theme::on_primary()))
         } else if has_text {
             div()
                 .id(("send", self.index))
-                .tooltip(ui::tip("Send  ⏎"))
+                .tooltip(ui::tip("Send"))
                 .cursor_pointer()
                 .bg(theme::primary())
                 .hover(|d| d.opacity(0.85))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                .child(icon("arrow-up").size_4().text_color(theme::on_primary()))
+                .child(icon("arrow-up").size_3p5().text_color(theme::on_primary()))
         } else {
             div()
                 .id(("send", self.index))
-                .bg(theme::white(0.08))
-                .child(icon("arrow-up").size_4().text_color(theme::text_faint()))
+                .bg(theme::white(0.05))
+                .child(icon("arrow-up").size_3p5().text_color(theme::text_faint()))
         }
-        .size(px(30.))
+        .size(px(24.))
         .flex_none()
-        .rounded_full()
+        .rounded(px(theme::RADIUS_CONTROL))
         .h_flex()
         .items_center()
         .justify_center();
 
-        let card = div()
+        let listening = matches!(self.dictation, Dictation::Starting | Dictation::Listening);
+        let mic = div()
+            .id(("mic", self.index))
+            .tooltip(ui::tip(if listening { "Stop dictation" } else { "Dictate" }))
+            .cursor_pointer()
+            .size(px(24.))
+            .flex_none()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .h_flex()
+            .items_center()
+            .justify_center()
+            .text_color(if listening { theme::on_primary() } else { theme::text_faint() })
+            .when(listening, |d| d.bg(theme::red()))
+            .when(!listening, |d| d.hover(|d| d.bg(theme::bg_hover()).text_color(theme::text())))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)))
+            .child(icon("mic").size_3p5());
+
+        let blocked = match &self.dictation {
+            Dictation::Blocked { message } => Some(message.clone()),
+            _ => None,
+        };
+
+        let project_name = self
+            .worktree
+            .as_ref()
+            .map(|w| w.branch.clone())
+            .or_else(|| self.project.as_ref().map(|p| p.name.clone()))
+            .unwrap_or_default();
+        let field = div()
             .w_full()
             .v_flex()
-            .gap_1()
-            .pt_2()
-            .pb_2()
-            .px_3()
+            .gap_0p5()
+            .pl(px(12.))
+            .pr(px(6.))
+            .pt(px(7.))
+            .pb(px(5.))
             .rounded(px(theme::RADIUS_COMPOSER))
-            .bg(theme::bg_raised())
+            .bg(theme::composer_fill())
             .border_1()
             .border_color(if self.focused { theme::border_strong() } else { theme::border() })
-            .child(Textarea::new(&self.input).appearance(false).bordered(false))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
+            .children(image_chips)
+            .child(div().w_full().min_h(px(22.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
+            .when_some(blocked, |d, message| {
+                d.child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::red())
+                        .child(message),
+                )
+            })
             .child(
                 div()
                     .h_flex()
                     .items_center()
                     .justify_between()
-                    .child(div().h_flex().gap_2().items_center().child(chip))
+                    .gap_2()
+                    .h(px(24.))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .h_flex()
                             .items_center()
-                            .gap_3()
-                            .when(!has_text && !busy, |d| {
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_faint())
+                            .child(icon("folder").size_3().flex_none())
+                            .child(div().min_w_0().truncate().child(project_name)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .children(context_pill)
+                            .children(model_pill)
+                            .child(perm_pill)
+                            .when(listening, |d| {
                                 d.child(
                                     div()
-                                        .h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_size(px(theme::TEXT_TINY))
-                                        .text_color(theme::text_faint())
-                                        .child(ui::kbd("/"))
-                                        .child("for commands"),
+                                        .text_size(px(11.5))
+                                        .text_color(theme::red())
+                                        .child("Listening"),
                                 )
                             })
-                            .when(has_text && !busy, |d| {
-                                d.child(
-                                    div()
-                                        .h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_size(px(theme::TEXT_TINY))
-                                        .text_color(theme::text_faint())
-                                        .child(ui::kbd("⏎"))
-                                        .child("send")
-                                        .child(ui::kbd("⇧⏎"))
-                                        .child("new line"),
-                                )
-                            })
+                            .child(mic)
                             .child(button),
                     ),
             );
+
         let menu = self.menu(window, cx).map(|(token, state)| {
             let pane = cx.entity().downgrade();
             let (p1, p2) = (pane.clone(), pane);
@@ -664,30 +2284,86 @@ impl ChatPane {
                 .pb_1()
                 .child(completion::popup(state, token.trigger, &self.menu_scroll, self.index, pick, hover))
         });
-        div()
-            .w_full()
-            .flex_none()
-            .h_flex()
-            .justify_center()
-            .px_4()
-            .pb_4()
-            .pt_1()
-            .child(div().relative().w_full().max_w(px(theme::CONTENT_MAX_W)).child(card).children(menu))
+        div().w_full().flex_none().h_flex().justify_center().px_4().pb_2().pt_1().child(
+            div()
+                .v_flex()
+                .w_full()
+                .max_w(px(theme::CONTENT_MAX_W))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(field)
+                        .children(menu)
+                        .children(self.render_model_popover(cx))
+                        .children(self.render_permission_popover(cx)),
+                ),
+        )
+    }
+}
+
+
+fn permission_tint(level: PermissionLevel) -> Hsla {
+    match level {
+        PermissionLevel::Ask => theme::text_muted(),
+        PermissionLevel::AcceptEdits => theme::green(),
+        PermissionLevel::Plan => theme::blue(),
+        PermissionLevel::AllowAll => theme::amber(),
+    }
+}
+
+/// Whether a pending approval for `tool` (Claude tool name or Codex `fileChange` /
+/// `commandExecution`...) no longer needs the user at `level`.
+fn approval_covered(level: PermissionLevel, tool: &str) -> bool {
+    agentdeck_claude::should_auto_approve(level, tool)
+        || (level == PermissionLevel::AcceptEdits && tool == "fileChange")
+}
+
+pub(crate) fn default_models(kind: AgentKind) -> Vec<ModelInfo> {
+    match kind {
+        AgentKind::Claude => vec![
+            ModelInfo { id: "opus".into(), display_name: "Opus".into(), is_default: true, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
+            ModelInfo { id: "sonnet".into(), display_name: "Sonnet".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
+            ModelInfo { id: "haiku".into(), display_name: "Haiku".into(), is_default: false, efforts: vec!["low".into(), "medium".into(), "high".into(), "max".into()] },
+        ],
+        AgentKind::Codex => vec![
+            ModelInfo { id: "gpt-5.3-codex".into(), display_name: "gpt-5.3-codex".into(), is_default: true, efforts: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()] },
+        ],
+    }
+}
+
+fn effort_seg_id(i: usize) -> &'static str {
+    ["eff-0", "eff-1", "eff-2", "eff-3", "eff-4"].get(i).copied().unwrap_or("eff-x")
+}
+
+fn effort_label(e: &str) -> &'static str {
+    match e {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "xHigh",
+        "max" => "Max",
+        _ => "High",
+    }
+}
+
+/// "claude-opus-4-1-20250805" -> "opus-4-1".
+fn short_model(model: &str) -> String {
+    let m = model.strip_prefix("claude-").unwrap_or(model);
+    match m.rsplit_once('-') {
+        Some((head, tail)) if tail.len() == 8 && tail.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
+        _ => m.to_string(),
     }
 }
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_session = self.kind.is_some();
-        let ring = if self.multi {
-            if self.focused {
-                self.kind.map(|k| theme::agent_color(k).opacity(0.6)).unwrap_or(theme::border_strong())
-            } else {
-                theme::border()
+        if self.pending_edit.is_some() && !self.is_busy() {
+            if let Some(edit) = self.pending_edit.take() {
+                self.apply_user_edit(edit, window, cx);
             }
-        } else {
-            gpui_kit::transparent_black()
-        };
+        }
+        let has_session = self.kind.is_some();
         div()
             .id(("pane", self.index))
             .group(format!("pane-{}", self.index))
@@ -696,19 +2372,32 @@ impl Render for ChatPane {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(theme::bg_pane())
-            .when(self.multi, |d| d.rounded(px(theme::RADIUS_CARD)).border_1().border_color(ring))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Focus)))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                // Enter allows the pending approval when the composer is empty.
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "tab" && ev.keystroke.modifiers.shift {
+                    if shift_tab_cycles(this.overlay) {
+                        this.cycle_permission(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if ev.keystroke.key == "enter"
-                    && !ev.keystroke.modifiers.shift
                     && let Some(id) = this.pending_approval()
                     && this.input.read(cx).value().trim().is_empty()
                 {
-                    this.approve(id, ApprovalDecision::Allow, cx);
+                    if this.deny_note {
+                        let note = this.input.read(cx).value().to_string();
+                        this.approve(id, ApprovalDecision::Deny { message: Some(note) }, cx);
+                    } else if ev.keystroke.modifiers.shift {
+                        this.approve(id, ApprovalDecision::AllowForSession, cx);
+                    } else {
+                        this.approve(id, ApprovalDecision::Allow, cx);
+                    }
                     cx.stop_propagation();
                 }
+                let _ = window;
             }))
             // Autocomplete keys run in the capture phase, before the input handles them.
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
@@ -739,6 +2428,17 @@ impl Render for ChatPane {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.user_edit.is_some() || this.pending_edit.is_some() {
+                    this.cancel_user_edit(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if let Some(next) = overlay_after_escape(this.overlay) {
+                    this.overlay = next;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.dismiss_menu(window, cx) {
                     cx.stop_propagation();
                 }
@@ -750,13 +2450,25 @@ impl Render for ChatPane {
                     cx.propagate();
                 }
             }))
-            .child(self.render_header(cx))
+            .when(self.multi, |d| {
+                d.child(div().h_flex().items_center().h(px(40.)).px_3().flex_none().child(self.header(cx)))
+            })
+            .when(self.multi && self.focused, |d| {
+                d.child(
+                    div()
+                        .h(px(2.))
+                        .w_full()
+                        .flex_none()
+                        .bg(self.kind.map(|k| theme::agent_color(k).opacity(0.65)).unwrap_or(theme::border_strong())),
+                )
+            })
             .child(if has_session {
                 div()
                     .flex_1()
                     .min_h_0()
                     .v_flex()
                     .child(self.render_messages(cx))
+                    .children(self.render_approval_bar(cx))
                     .child(self.render_composer(window, cx))
                     .into_any_element()
             } else {
@@ -766,6 +2478,19 @@ impl Render for ChatPane {
 }
 
 /// Fake autocomplete list for visual tests (`AGENTDECK_FAKE_USAGE=1`).
+/// Most `@` file rows rendered at once.
+const MAX_FILE_ROWS: usize = 100;
+
+/// Transcript line of a message sent with images.
+fn images_label(text: &str, images: &[ImageAttachment]) -> String {
+    let names: Vec<String> = images
+        .iter()
+        .map(|i| i.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| i.path.display().to_string()))
+        .collect();
+    let head = format!("[{} image{}: {}]", images.len(), if images.len() == 1 { "" } else { "s" }, names.join(", "));
+    if text.trim().is_empty() { head } else { format!("{head}\n{text}") }
+}
+
 fn fake_completions(kind: AgentKind) -> Vec<CompletionItem> {
     let item = |ck: CompletionKind, name: &str, hint: Option<&str>, desc: &str, status: Option<&str>| CompletionItem {
         kind: ck,

@@ -19,7 +19,7 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let y: i64 = d.next()?.parse().ok()?;
     let mo: i64 = d.next()?.parse().ok()?;
     let da: i64 = d.next()?.parse().ok()?;
-    if d.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&da) {
+    if d.next().is_some() || !(1..=12).contains(&mo) || !valid_day(y, mo, da) {
         return None;
     }
     // split time and zone
@@ -52,8 +52,21 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
         z => {
             let sign = if z.starts_with('-') { -1 } else { 1 };
             let body = &z[1..];
-            let (oh, om) = body.split_once(':').unwrap_or((body, "0"));
-            sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60)
+            let (oh, om) = if let Some((h, m)) = body.split_once(':') {
+                (h, m)
+            } else if body.len() == 4 && body.bytes().all(|b| b.is_ascii_digit()) {
+                (&body[..2], &body[2..])
+            } else if body.len() == 2 && body.bytes().all(|b| b.is_ascii_digit()) {
+                (body, "0")
+            } else {
+                return None;
+            };
+            let oh: i64 = oh.parse().ok()?;
+            let om: i64 = om.parse().ok()?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            sign * (oh * 3600 + om * 60)
         }
     };
     // days from civil (Howard Hinnant)
@@ -82,12 +95,24 @@ fn title(s: &str) -> String {
     }
 }
 
-/// Human label for a `get_usage` limit entry.
+fn valid_day(y: i64, mo: i64, da: i64) -> bool {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let dim = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=dim).contains(&da)
+}
+
+/// Human label for a `get_usage` limit entry. Session and weekly stay distinct (`5h` / `7d`).
 pub fn limit_label(kind: &str, group: &str, scope: Option<&str>) -> String {
     let base = match (kind, group) {
-        ("session" | "five_hour", _) | (_, "session") => return "Session".into(),
-        ("weekly_all" | "seven_day", _) => return "Weekly".into(),
-        (_, "weekly") => "Weekly",
+        ("session" | "five_hour", _) | (_, "session") => return "5h".into(),
+        ("weekly_all" | "seven_day", _) => return "7d".into(),
+        (_, "weekly") => "7d",
         _ => "",
     };
     // Scoped limit: prefer the kind suffix ("weekly_opus" -> "Opus"), else the scope.
@@ -131,7 +156,10 @@ pub fn from_get_usage(resp: &Value, fetched_at_ms: i64) -> Option<UsageSnapshot>
                     .unwrap_or_default(),
             })
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if windows.is_empty() {
+        return None;
+    }
     Some(UsageSnapshot {
         agent: AgentKind::Claude,
         plan: resp
@@ -147,7 +175,7 @@ pub fn from_get_usage(resp: &Value, fetched_at_ms: i64) -> Option<UsageSnapshot>
 pub fn from_rate_limit_info(info: &Value, fetched_at_ms: i64) -> Option<UsageSnapshot> {
     let uw = info.get("unifiedWindows")?.as_object()?;
     let mut windows = Vec::new();
-    for (key, label) in [("five_hour", "Session"), ("seven_day", "Weekly")] {
+    for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
         let Some(w) = uw.get(key) else { continue };
         let Some(u) = w.get("utilization").and_then(Value::as_f64) else {
             continue;
@@ -199,19 +227,28 @@ mod tests {
             parse_rfc3339_ms("2024-02-29T00:00:00-01:30"),
             Some(1709170200000)
         );
+        // Compact offsets without a colon (`+0200`) must not be parsed as 200 hours.
+        assert_eq!(
+            parse_rfc3339_ms("2026-12-18T22:00:00+0200"),
+            Some(1797624000000)
+        );
         assert_eq!(parse_rfc3339_ms("garbage"), None);
         assert_eq!(parse_rfc3339_ms("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-04-31T00:00:00Z"), None);
     }
 
     #[test]
     fn labels() {
-        assert_eq!(limit_label("session", "session", None), "Session");
-        assert_eq!(limit_label("weekly_all", "weekly", None), "Weekly");
-        assert_eq!(limit_label("weekly_opus", "weekly", None), "Weekly · Opus");
+        assert_eq!(limit_label("session", "session", None), "5h");
+        assert_eq!(limit_label("weekly_all", "weekly", None), "7d");
+        assert_eq!(limit_label("weekly_opus", "weekly", None), "7d · Opus");
         assert_eq!(
             limit_label("x", "weekly", Some("sonnet")),
-            "Weekly · Sonnet"
+            "7d · Sonnet"
         );
+        assert_ne!(limit_label("session", "session", None), limit_label("weekly_all", "weekly", None));
     }
 
     #[test]
@@ -222,11 +259,13 @@ mod tests {
         let s = from_get_usage(&r, 5).unwrap();
         assert_eq!(s.plan.as_deref(), Some("pro"));
         assert_eq!(s.windows.len(), 2);
-        assert_eq!(s.windows[0].label, "Session");
+        assert_eq!(s.windows[0].label, "5h");
         assert!((s.windows[0].used_percent - 43.4).abs() < 1e-3);
         assert_eq!(s.windows[0].resets_at_ms, Some(1797624000000));
+        assert_eq!(s.windows[1].label, "7d");
         assert_eq!(s.windows[1].severity, Severity::Warning);
         assert!(from_get_usage(&json!({}), 0).is_none());
+        assert!(from_get_usage(&json!({"rate_limits":{"limits":[]}}), 0).is_none());
     }
 
     #[test]
@@ -236,7 +275,8 @@ mod tests {
                 .unwrap();
         let s = from_get_usage(&v["response"]["response"], 0).unwrap();
         assert_eq!(s.windows.len(), 2);
-        assert_eq!(s.windows[1].label, "Weekly");
+        assert_eq!(s.windows[0].label, "5h");
+        assert_eq!(s.windows[1].label, "7d");
     }
 
     #[test]
@@ -247,8 +287,8 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_str(l).unwrap();
         let s = from_rate_limit_info(&v["rate_limit_info"], 0).unwrap();
-        assert_eq!(s.windows[0].label, "Session");
-        assert_eq!(s.windows[1].label, "Weekly");
+        assert_eq!(s.windows[0].label, "5h");
+        assert_eq!(s.windows[1].label, "7d");
         assert_eq!(s.windows[1].severity, Severity::Warning);
         assert_eq!(s.windows[0].severity, Severity::Normal);
         assert_eq!(s.windows[0].resets_at_ms.unwrap() % 1000, 0);
