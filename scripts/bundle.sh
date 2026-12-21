@@ -20,8 +20,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AgentDeck</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>NSMicrophoneUsageDescription</key><string>AgentDeck uses the microphone so dictation can fill the chat input.</string>
-  <key>NSSpeechRecognitionUsageDescription</key><string>AgentDeck uses speech recognition so dictation can fill the chat input.</string>
+  <key>NSMicrophoneUsageDescription</key><string>AgentDeck utilise le micro pour la dictée et les appels vocaux avec le Master.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>AgentDeck transcrit ta voix pour la dictée et les appels vocaux avec le Master.</string>
 </dict></plist>
 PLIST
+# A stable signature keeps the microphone permission across rebuilds. AGENTDECK_SIGN_ID picks
+# the identity; else the first Apple Development one; else ad hoc (macOS may ask again).
+SIGN_ID="${AGENTDECK_SIGN_ID:-$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2; exit}')}"
+codesign --force --sign "${SIGN_ID:--}" --identifier dev.agentdeck.app "$APP"
 echo "$APP"

@@ -102,6 +102,10 @@ impl<R: Recognizer> Listener<R> {
         }
     }
 
+    pub fn set_voice_processing(&mut self, on: bool) {
+        self.detector.set_voice_processing(on);
+    }
+
     /// Forget the turn in progress (mute, phase change).
     pub fn reset(&mut self) {
         self.drop_task();
@@ -238,18 +242,28 @@ impl<R: Recognizer> Listener<R> {
     }
 }
 
+/// The user talks to the Master in French, whatever the language of the system.
+const LOCALE: &str = "fr-FR";
+
+/// The recognizer of the call; the system's own when French is not available.
+pub fn french_recognizer() -> SpeechRecognizer {
+    SpeechRecognizer::with_locale(LOCALE).ok().filter(|r| r.is_available()).unwrap_or_else(SpeechRecognizer::new)
+}
+
 /// Apple's recognizer, fed with our own buffers.
 pub struct AppleRecognizer<M: Send + 'static> {
     recognizer: SpeechRecognizer,
+    /// Words to expect (project names): speech would write them any other way.
+    vocabulary: Vec<String>,
     tx: Sender<M>,
     wrap: fn(u64, Heard) -> M,
 }
 
 impl<M: Send + 'static> AppleRecognizer<M> {
     /// Reports of the tasks are sent on `tx`, wrapped by `wrap`.
-    pub fn new(tx: Sender<M>, wrap: fn(u64, Heard) -> M) -> Self {
-        let recognizer = SpeechRecognizer::new().with_callback_queue(CallbackQueue::background());
-        Self { recognizer, tx, wrap }
+    pub fn new(vocabulary: Vec<String>, tx: Sender<M>, wrap: fn(u64, Heard) -> M) -> Self {
+        let recognizer = french_recognizer().with_callback_queue(CallbackQueue::background());
+        Self { recognizer, vocabulary, tx, wrap }
     }
 }
 
@@ -261,7 +275,8 @@ impl<M: Send + 'static> Recognizer for AppleRecognizer<M> {
             RecognitionRequestOptions::new()
                 .with_should_report_partial_results(true)
                 .with_task_hint(TaskHint::Dictation)
-                .with_adds_punctuation(true),
+                .with_adds_punctuation(true)
+                .with_contextual_strings(self.vocabulary.iter().cloned()),
         );
         let (tx, wrap) = (self.tx.clone(), self.wrap);
         self.recognizer

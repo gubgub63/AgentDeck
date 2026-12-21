@@ -1,8 +1,8 @@
 //! Master voice call glue: starts and ends the call, drives `call::step`, owns the mic loop
-//! and renders the call bar and the transcript drawer.
+//! and renders the call page.
 //!
-//! The call is separate from the chat: spoken turns go to the drawer (`call.transcript`),
-//! only chips, approvals and errors reach the feed.
+//! The call is separate from the chat: spoken turns go to `call.transcript`, jobs, approvals
+//! and errors to the feed. A card with the transcript stays there after the call.
 //!
 //! Audio of a call goes through one engine (`call_audio`): the Master's voice (`say` rendered
 //! to a WAV by `tts`) and the chimes play there, its levels feed the `CallMeter` and its mic
@@ -12,11 +12,13 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::input::Textarea;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::activity::Phase;
 use crate::audio_dsp::{self, LevelRing};
 use crate::avatar;
 use crate::call::{resume_window, CallEffect, CallInput, CallPhase, CallSession, Speaker, Turn};
@@ -24,20 +26,26 @@ use crate::call_audio::{AudioEvent, CallAudio, CallLevels};
 use crate::chime;
 use crate::dictation;
 use crate::listen::Ear;
-use crate::master::{self, CallHandle, Route};
-use crate::master_panel::{EventKind, FeedItem, MasterStatus, AVATAR_KIND};
+use crate::master::{self, CallHandle, Exchange, Route};
+use crate::master_jobs::JobId;
+use crate::master_panel::{self, FeedItem, MasterStatus, AVATAR_KIND};
+use crate::master_run::KnownProject;
 use crate::settings;
 use crate::theme;
 use crate::tts;
 use crate::turn::{merge_resume, spoken_prefix};
 use crate::ui::{self, icon};
 use crate::voice;
+use crate::working::face_pose;
 use crate::workspace::Workspace;
 
 /// A chime that never reports its end (dead engine) releases the call after this.
 const CHIME_TIMEOUT_MS: u64 = 2_000;
-/// The meter takes one level every 50 ms.
-const METER_STEP: Duration = Duration::from_millis(50);
+/// The meter takes one level this often.
+const METER_STEP: Duration = Duration::from_millis(25);
+
+/// The call goes on without the voice: typing still works.
+const MIC_SILENT: &str = "Le micro ne donne aucun son. Vérifie l'entrée choisie dans Réglages Système > Son. Tu peux continuer par écrit.";
 
 /// Fade of the voice when the user talks over it.
 const BARGE_FADE_MS: u32 = 100;
@@ -59,8 +67,11 @@ pub(crate) struct VoicePlay {
 pub(crate) struct Ask {
     pub request: String,
     pub handle: CallHandle,
-    /// `MasterState::last_exchange` before this request.
-    pub previous: Option<(String, String, bool)>,
+    /// The memory before this request.
+    pub previous: Vec<Exchange>,
+    /// The projects as the model was told about them.
+    pub projects: Vec<KnownProject>,
+    pub selected: Option<usize>,
     /// The reply is read aloud (spoken request).
     pub speak: bool,
     /// Its reply answers the latest turn of the call: talking over it can take the request back.
@@ -74,6 +85,8 @@ pub(crate) struct Ask {
     pub turn: Option<usize>,
     /// Feed item of its proposal.
     pub proposal: Option<usize>,
+    /// Jobs it launched.
+    pub launched: Vec<JobId>,
 }
 
 /// Voice and chime bookkeeping of the engine path.
@@ -96,6 +109,8 @@ pub(crate) struct CallVoice {
     said: String,
     /// Agent announcements waiting for a quiet moment.
     announcements: VecDeque<String>,
+    /// Feed items older than this are not news for the call page.
+    feed_from: usize,
 }
 
 impl CallVoice {
@@ -147,7 +162,11 @@ impl Workspace {
         self.master_stop_speaking(cx);
         self.master_stop_listening(cx);
         self.master.blocked = None;
-        self.master.transcript_hidden = false;
+        self.master.cv.feed_from = self.master.feed.len();
+        self.master.transcript_open = false;
+        self.master_open = true;
+        self.master_discover(cx);
+        self.master_tick(cx);
         self.master.call_seq = self.master.call_seq.wrapping_add(1);
         let mut call = CallSession::new();
         call.generation = self.master.call_seq;
@@ -161,10 +180,11 @@ impl Workspace {
     fn master_start_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(generation) = self.master.call.as_ref().map(|c| c.generation) else { return };
         self.master.audio_starting = true;
+        let vocabulary = self.master_vocabulary();
         let task = cx.background_spawn(async move {
             dictation::authorize()?;
             // Echo cancellation on; the engine runs without it when the device refuses.
-            CallAudio::start(true)
+            CallAudio::start(true, vocabulary)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -286,11 +306,14 @@ impl Workspace {
     }
 
     /// Show or hide the transcript drawer during a call.
-    pub fn toggle_master_call_transcript(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_master_call_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.master.in_call() {
             return;
         }
-        self.master.transcript_hidden = !self.master.transcript_hidden;
+        self.master.transcript_open = !self.master.transcript_open;
+        if self.master.transcript_open {
+            self.master_input.update(cx, |s, cx| s.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -326,6 +349,7 @@ impl Workspace {
         }
         // A typed turn replaces whatever was waiting to be merged.
         call.pending_merge = None;
+        self.master.cv.feed_from = self.master.feed.len();
         let effects = self.master_call_apply(CallInput::TurnEnded, cx);
         for effect in effects {
             match effect {
@@ -346,8 +370,10 @@ impl Workspace {
             // The text of the turn travels with `master_call_turn`.
             CallEffect::Submit => {}
             CallEffect::PushRecap => {
-                let text = self.master.call.as_ref().map(CallSession::recap).unwrap_or_default();
-                self.master_push(FeedItem::Event { kind: EventKind::CallEnded, pane: None, project: None, text }, cx);
+                if let Some(call) = self.master.call.as_ref() {
+                    let item = FeedItem::Call { recap: call.recap(), transcript: call.transcript.clone(), open: false };
+                    self.master_push(item, cx);
+                }
             }
             CallEffect::Close => {
                 self.master_drop_call(cx);
@@ -438,6 +464,19 @@ impl Workspace {
                 self.master_on_ear(ear, window, cx);
                 return true;
             }
+            AudioEvent::InputChanged { voice_processing } => {
+                let interrupt = settings::current().master_interrupt;
+                if let Some(audio) = self.master.audio.as_ref() {
+                    audio.set_barge_allowed(interrupt.barge_allowed(voice_processing));
+                    audio.set_voice_processing_active(voice_processing);
+                }
+                return true;
+            }
+            AudioEvent::InputDead => {
+                self.master.blocked = Some(MIC_SILENT.into());
+                cx.notify();
+                return true;
+            }
         };
         if self.master.cv.chime_wait.as_ref().is_some_and(|w| w.id == id) {
             self.master_chime_finished(window, cx);
@@ -501,6 +540,26 @@ impl Workspace {
         self.master_call_turn(text, window, cx);
     }
 
+    /// A message typed during the call: it counts as a turn, whatever the call is doing.
+    pub(crate) fn master_typed_turn(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.master.call_phase() {
+            Some(CallPhase::Ringing) => {
+                self.master.cv.pending_chime = None;
+                self.master.cv.chime_wait = None;
+                self.master_call_input(CallInput::ChimeDone, window, cx);
+            }
+            Some(CallPhase::Speaking) => self.master_barge_in(window, cx),
+            Some(CallPhase::Thinking) => {
+                if self.master.ask.as_ref().is_some_and(|a| a.live) {
+                    self.master_take_back_ask(cx);
+                }
+                self.master_call_input(CallInput::Resume, window, cx);
+            }
+            _ => {}
+        }
+        self.master_heard_turn(text, window, cx);
+    }
+
     /// The user goes on while the model thinks: the request is taken back to be completed.
     fn master_speech_started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.master.call_phase() != Some(CallPhase::Thinking) || !self.master.ask.as_ref().is_some_and(|a| a.live) {
@@ -555,7 +614,8 @@ impl Workspace {
             }
             call.pending_merge = Some(ask.request);
         }
-        self.master.last_exchange = ask.previous;
+        self.master_undo_launches(ask.launched, cx);
+        self.master.memory = ask.previous;
     }
 
     /// Mark the reply as cut after `prefix`; the model is told on the next request.
@@ -580,7 +640,12 @@ impl Workspace {
         }
         ask.hushed = true;
         ask.live = false;
-        self.master.last_exchange = Some((ask.request.clone(), prefix, true));
+        let (request, done) = (ask.request.clone(), ask.done);
+        if done {
+            // Already remembered as if it had been heard to its end.
+            self.master.memory.pop();
+        }
+        self.master.remember((request, prefix, true));
     }
 
     /// Kill the model call in flight and drop its reply.
@@ -781,34 +846,27 @@ impl Workspace {
 
 // ---- rendering --------------------------------------------------------------------------
 
-fn call_icon_button(id: &'static str, glyph: &'static str, tip_text: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .tooltip(ui::tip(tip_text))
-        .cursor_pointer()
-        .size(px(28.))
-        .flex_none()
-        .rounded(px(theme::RADIUS_CONTROL))
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .hover(|d| d.bg(theme::bg_hover()))
-        .child(icon(glyph).size_3p5().text_color(theme::text_muted()))
-}
+const AVATAR_BIG: f32 = 128.;
+/// Room for the avatar and its halo at full voice, so nothing moves around it.
+const STAGE: f32 = 220.;
+const WAVE_H: f32 = 64.;
+/// Under reduced motion the meter only refreshes this often.
+const CALM_REFRESH: Duration = Duration::from_millis(250);
 
-/// The call bar's live part: level bars that follow the voice and the timer. Its own entity,
-/// so the 60 Hz animation re-renders only this and never the whole workspace.
+/// The live part of the call page: the Master's face and the waves, driven by the real sound
+/// levels. Its own entity, so the animation re-renders only this and never the whole workspace.
 pub struct CallMeter {
     /// Start of the call while one is up.
     started: Option<Instant>,
     levels: Option<Arc<CallLevels>>,
     ring: LevelRing,
     last_push: Instant,
+    calm_tick: Option<Task<()>>,
 }
 
 impl CallMeter {
     pub fn new() -> Self {
-        Self { started: None, levels: None, ring: LevelRing::new(), last_push: Instant::now() }
+        Self { started: None, levels: None, ring: LevelRing::new(), last_push: Instant::now(), calm_tick: None }
     }
 
     /// `started` is `None` once the call is over: the animation stops.
@@ -824,17 +882,30 @@ impl CallMeter {
     }
 
     /// Level to show and whether it is the Master's voice (else the user's mic).
-    fn current(&self) -> (f32, bool, bool) {
-        let Some(levels) = self.levels.as_ref() else { return (0.0, false, false) };
+    fn current(&self) -> (f32, bool) {
+        let Some(levels) = self.levels.as_ref() else { return (0.0, false) };
         let (out, mic) = (levels.out(), levels.mic());
-        if levels.muted() {
-            return (0.0, false, true);
-        }
         match levels.phase() {
-            CallPhase::Ringing | CallPhase::Speaking => (out, true, false),
-            CallPhase::Listening if out > 0.02 => (out, true, false),
-            CallPhase::Listening => (mic, false, false),
-            _ => (0.0, false, false),
+            CallPhase::Ringing | CallPhase::Speaking => (out, true),
+            CallPhase::Listening if out > 0.02 => (out, true),
+            CallPhase::Listening if !levels.muted() => (mic, false),
+            _ => (0.0, false),
+        }
+    }
+
+    fn face(&self, level: f32, secs: f32) -> avatar::AvatarPose {
+        let phase = self.levels.as_ref().map(|l| l.phase());
+        match phase {
+            Some(CallPhase::Thinking) => face_pose(Phase::Thinking, secs / 2.4),
+            Some(CallPhase::Speaking) => {
+                let pose = face_pose(Phase::Writing, secs / 3.2);
+                avatar::AvatarPose { pitch: pose.pitch - 0.16 * level, ..pose }
+            }
+            // Listening: faces the user, nods with the voice.
+            _ => {
+                let pose = face_pose(Phase::Waiting, secs / 4.0);
+                avatar::AvatarPose { pitch: pose.pitch + 0.12 * level, ..pose }
+            }
         }
     }
 }
@@ -846,164 +917,343 @@ impl Default for CallMeter {
 }
 
 impl Render for CallMeter {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(started) = self.started else { return div().into_any_element() };
-        window.request_animation_frame();
-        let (level, master, muted) = self.current();
+        let calm = cx.reduce_motion();
+        if !calm {
+            window.request_animation_frame();
+        } else {
+            self.calm_tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(CALM_REFRESH).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            }));
+        }
+        let (level, master) = self.current();
         let now = Instant::now();
         let mut steps = 0;
-        while now.duration_since(self.last_push) >= METER_STEP && steps < 4 {
+        while now.duration_since(self.last_push) >= METER_STEP && steps < audio_dsp::BARS {
             self.ring.push(level);
             self.last_push += METER_STEP;
             steps += 1;
         }
-        if steps == 4 {
+        if steps == audio_dsp::BARS {
             self.last_push = now;
         }
-        let color = if muted {
-            theme::white(0.18)
-        } else if master {
-            theme::primary()
-        } else {
-            theme::amber().opacity(0.85)
-        };
-        let mut bars = div().flex_1().min_w_0().h(px(22.)).h_flex().items_center().gap(px(3.)).overflow_hidden();
-        for lvl in self.ring.bars() {
-            let lvl = if muted { 0.0 } else { lvl };
-            let bar_color = if lvl < 0.03 { theme::white(0.18) } else { color };
-            bars = bars.child(div().flex_none().w(px(3.)).h(px(4. + 18. * lvl)).rounded_full().bg(bar_color));
-        }
+        let color = if master { theme::primary() } else { theme::amber() };
+        // Newest in the middle: the voice spreads to both sides.
+        let half: Vec<f32> = self.ring.bars().collect();
+        let newest = half.last().copied().unwrap_or(0.0);
+        let bars = half.iter().chain(half.iter().rev().skip(1)).enumerate().map(|(i, lvl)| {
+            let lvl = if calm { newest } else { *lvl };
+            // Tapers off towards the ends.
+            let edge = 1.0 - (i as f32 - (audio_dsp::BARS - 1) as f32).abs() / audio_dsp::BARS as f32;
+            let h = 4. + (WAVE_H - 4.) * lvl * (0.35 + 0.65 * edge);
+            let tint = if lvl < 0.03 { theme::text_faint().opacity(0.45) } else { color.opacity(0.4 + 0.6 * edge) };
+            div().flex_none().w(px(4.)).h(px(h)).rounded_full().bg(tint)
+        });
+        let halo = AVATAR_BIG + 24. + (STAGE - AVATAR_BIG - 24.) * newest;
+        let secs = if calm { 0.0 } else { started.elapsed().as_secs_f32() };
         div()
-            .flex_1()
-            .min_w_0()
-            .h_flex()
+            .v_flex()
             .items_center()
-            .gap_2()
-            .child(bars)
+            .gap_4()
             .child(
                 div()
-                    .flex_none()
-                    .h(px(22.))
-                    .px_2()
-                    .rounded_full()
-                    .bg(theme::amber().opacity(0.18))
+                    .relative()
+                    .size(px(STAGE))
                     .h_flex()
                     .items_center()
-                    .font_family(theme::MONO)
-                    .text_size(px(theme::TEXT_TINY))
-                    .text_color(theme::amber())
-                    .child(voice::format_call_timer(started.elapsed().as_secs())),
+                    .justify_center()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px((STAGE - halo) / 2.))
+                            .left(px((STAGE - halo) / 2.))
+                            .size(px(halo))
+                            .rounded_full()
+                            .bg(color.opacity(0.08 + 0.12 * newest)),
+                    )
+                    .child(avatar::render_at(AVATAR_KIND, self.face(newest, secs), avatar::AvatarCue::None, AVATAR_BIG)),
             )
+            .child(div().h(px(WAVE_H)).h_flex().items_center().gap(px(4.)).children(bars))
             .into_any_element()
     }
 }
 
-pub fn voice_call_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// What the call is doing, in one word, and its colour.
+fn call_state(ws: &Workspace) -> (&'static str, Hsla) {
     let m = &ws.master;
     let muted = m.call.as_ref().is_some_and(|c| c.muted);
-    let drawer_open = !m.transcript_hidden;
+    match m.call_phase() {
+        Some(CallPhase::Thinking) => ("Réfléchit", theme::violet()),
+        Some(CallPhase::Speaking) => ("Parle", theme::primary()),
+        Some(CallPhase::Listening) if muted => ("Micro coupé", theme::red()),
+        Some(CallPhase::Listening) if m.audio.is_some() => ("À l'écoute", theme::green()),
+        _ => ("Connexion…", theme::text_faint()),
+    }
+}
 
+/// The end of a text that keeps growing, cut on a word.
+fn tail(text: &str, max: usize) -> String {
+    let skip = text.chars().count().saturating_sub(max);
+    if skip == 0 {
+        return text.to_string();
+    }
+    let cut: String = text.chars().skip(skip).collect();
+    format!("…{}", cut.split_once(' ').map(|(_, rest)| rest).unwrap_or(&cut))
+}
+
+/// Live subtitle: what is being heard, or said; else the last line of the call.
+fn subtitle(ws: &Workspace) -> (String, bool) {
+    let m = &ws.master;
+    let Some(call) = m.call.as_ref() else { return (String::new(), false) };
+    if call.phase == CallPhase::Listening && !call.partial.is_empty() {
+        return (tail(&call.partial, 150), true);
+    }
+    if let Some(play) = m.cv.playing.as_ref() {
+        return (tail(&play.wav.text, 220), true);
+    }
+    let last = call.transcript.last().map(|t| tail(&t.text, 220));
+    (last.unwrap_or_else(|| "Dis-lui ce que tu veux faire.".into()), false)
+}
+
+fn round_button(id: &'static str, glyph: &'static str, tip_text: &'static str) -> Stateful<Div> {
     div()
-        .id("master-call-bar")
-        .w_full()
-        .h(px(40.))
-        .px(px(10.))
-        .rounded(px(theme::RADIUS_CARD))
+        .id(id)
+        .tooltip(ui::tip(tip_text))
+        .cursor_pointer()
+        .size(px(44.))
+        .flex_none()
+        .rounded_full()
         .bg(theme::bg_surface())
         .border_1()
         .border_color(theme::border())
+        .text_color(theme::text())
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .hover(|d| d.opacity(0.82))
+        .child(icon(glyph).size_4())
+}
+
+/// The whole page during a call.
+pub fn call_page(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let header = div()
         .h_flex()
         .items_center()
         .gap_2()
+        .h(px(theme::TOPBAR_H))
+        .px_3()
+        .flex_none()
+        .window_control_area(WindowControlArea::Drag)
+        .when(!ws.sidebar_visible, |d| {
+            d.pl(px(78.)).child(
+                ui::icon_button("master-show-sidebar", "panel-left", "Afficher la barre latérale  ⌘B")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            ui::icon_button("master-call-minimize", "minimize-2", "Réduire l'appel")
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx))),
+        );
+    div().size_full().v_flex().child(header).child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(call_stage(ws, cx))
+            .when(ws.master.transcript_open, |d| d.child(transcript_panel(ws))),
+    )
+}
+
+fn call_stage(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let m = &ws.master;
+    let (state, color) = call_state(ws);
+    let (text, live) = subtitle(ws);
+    let muted = m.call.as_ref().is_some_and(|c| c.muted);
+    let secs = m.call.as_ref().map(CallSession::secs).unwrap_or(0);
+    let trouble = m.blocked.clone().or_else(|| match m.feed.get(m.cv.feed_from..).and_then(|f| f.last()) {
+        Some(FeedItem::Error(e)) => Some(e.clone()),
+        _ => None,
+    });
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .v_flex()
+        .items_center()
         .child(
             div()
-                .flex_none()
-                .size(px(22.))
-                .rounded_full()
-                .overflow_hidden()
-                .child(avatar::render_at(AVATAR_KIND, avatar::AvatarPose::default(), m.cue(), 22.)),
-        )
-        .child(ws.master_meter.clone())
-        .child(
-            div()
-                .flex_none()
-                .h_flex()
+                .id("master-call-stage")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .v_flex()
                 .items_center()
-                .gap_1()
+                .justify_center()
+                .gap_4()
+                .px_6()
+                .child(div().flex_none().child(ws.master_meter.clone()))
                 .child(
-                    call_icon_button("master-call-settings", "settings", "Réglages du Master")
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.master.popover_open = !this.master.popover_open;
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    call_icon_button(
-                        "master-call-transcript",
-                        "file-text",
-                        if drawer_open { "Masquer la transcription" } else { "Afficher la transcription" },
-                    )
-                    .when(drawer_open, |d| d.bg(theme::bg_selected()))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_master_call_transcript(cx))),
-                )
-                .child(
-                    call_icon_button("master-call-mute", "mic", if muted { "Réactiver le micro" } else { "Couper le micro" })
-                        .when(muted, |d| d.bg(theme::red().opacity(0.2)))
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_master_mute(window, cx))),
+                    div()
+                        .flex_none()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child(ui::dot(color, 7.))
+                        .child(state),
                 )
                 .child(
                     div()
-                        .id("master-call-hangup")
-                        .tooltip(ui::tip("Raccrocher"))
-                        .cursor_pointer()
-                        .size(px(28.))
                         .flex_none()
-                        .rounded(px(theme::RADIUS_CONTROL))
-                        .bg(theme::red())
+                        .min_h(px(56.))
+                        .max_w(px(560.))
+                        .text_center()
+                        .text_size(px(18.))
+                        .line_height(relative(1.5))
+                        .text_color(if live { theme::text() } else { theme::text_muted() })
+                        .child(text),
+                )
+                .when_some(trouble, |d, message| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .max_w(px(560.))
+                            .text_center()
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(theme::red())
+                            .child(message),
+                    )
+                })
+                .when_some(m.pending_proposal(), |d, ix| {
+                    d.child(div().flex_none().child(master_panel::proposal_buttons(ix, cx)))
+                })
+                .child(call_agents(ws, cx)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .v_flex()
+                .items_center()
+                .gap_3()
+                .pt_3()
+                .pb_6()
+                .child(
+                    div()
+                        .font_family(theme::MONO)
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child(voice::format_call_timer(secs)),
+                )
+                .child(
+                    div()
                         .h_flex()
                         .items_center()
-                        .justify_center()
-                        .hover(|d| d.opacity(0.88))
-                        .on_click(cx.listener(|this, _, window, cx| this.hangup_master_call(window, cx)))
-                        .child(icon("x").size_3p5().text_color(theme::on_primary())),
+                        .gap_4()
+                        .child(round_button("master-call-settings", "settings", "Réglages du Master").on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.master.popover_open = !this.master.popover_open;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            round_button(
+                                "master-call-transcript",
+                                "message-square",
+                                if m.transcript_open { "Masquer la transcription" } else { "Transcription et clavier" },
+                            )
+                            .when(m.transcript_open, |d| d.bg(theme::bg_selected()))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_master_call_transcript(window, cx))),
+                        )
+                        .child(
+                            round_button(
+                                "master-call-mute",
+                                if muted { "mic-off" } else { "mic" },
+                                if muted { "Réactiver le micro" } else { "Couper le micro" },
+                            )
+                            .when(muted, |d| d.bg(theme::red().opacity(0.2)).text_color(theme::red()))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_master_mute(window, cx))),
+                        )
+                        .child(
+                            round_button("master-call-hangup", "phone-off", "Raccrocher")
+                                .bg(theme::red())
+                                .border_color(theme::red())
+                                .text_color(theme::on_primary())
+                                .on_click(cx.listener(|this, _, window, cx| this.hangup_master_call(window, cx))),
+                        ),
                 ),
         )
 }
 
-/// Right drawer: the spoken turns and the live partial recognition (italic).
-pub fn transcript_drawer(ws: &Workspace) -> impl IntoElement {
+/// Agents at work, waiting, or done during this call, and the approvals they need.
+fn call_agents(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let m = &ws.master;
+    let since = m.call.as_ref().map(|c| c.started);
+    let mut list = div().flex_none().w_full().max_w(px(560.)).v_flex().gap_2();
+    for a in ws.agent_lines(cx).into_iter().filter(|a| a.approval_tool.is_some() && m.followed.contains(&a.pane)) {
+        let pane = a.pane;
+        list = list.child(
+            div()
+                .w_full()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(ui::dot(theme::amber(), 7.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_UI))
+                        .child(format!("{} · demande {}", pane + 1, a.approval_tool.unwrap_or_default())),
+                )
+                .child(
+                    ui::ghost_button(("call-allow", pane), "Autoriser")
+                        .on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, true, cx))),
+                )
+                .child(
+                    ui::ghost_button(("call-deny", pane), "Refuser")
+                        .on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, false, cx))),
+                ),
+        );
+    }
+    for job in m.board.jobs().iter().filter(|j| !j.state.settled() || j.ended >= since) {
+        list = list.child(master_panel::job_row(job, cx));
+    }
+    list
+}
+
+/// One line of the transcript, in the call panel and in the card left in the chat.
+pub fn turn_line(turn: &Turn) -> Div {
+    let (who, color) = match turn.who {
+        Speaker::User => ("Toi", theme::text()),
+        Speaker::Master => ("Master", theme::text_muted()),
+    };
+    div()
+        .v_flex()
+        .gap_0p5()
+        .child(
+            div()
+                .text_size(px(theme::TEXT_TINY))
+                .text_color(theme::text_faint())
+                .child(if turn.interrupted { format!("{who} · coupé") } else { who.to_string() }),
+        )
+        .child(div().text_size(px(theme::TEXT_SMALL)).line_height(relative(1.5)).text_color(color).child(turn.text.clone()))
+}
+
+/// Right panel: the turns, the live recognition (italic) and a field to type instead.
+fn transcript_panel(ws: &Workspace) -> impl IntoElement {
     let m = &ws.master;
     let mut col = div().v_flex().gap_3().p_3();
-    let mut empty = true;
     if let Some(call) = m.call.as_ref() {
-        for turn in &call.transcript {
-            empty = false;
-            let (who, color) = match turn.who {
-                Speaker::User => ("Toi", theme::text()),
-                Speaker::Master => ("Master", theme::text_muted()),
-            };
-            col = col.child(
-                div()
-                    .v_flex()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_TINY))
-                            .text_color(theme::text_faint())
-                            .child(if turn.interrupted { format!("{who} · coupé") } else { who.to_string() }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_SMALL))
-                            .line_height(relative(1.5))
-                            .text_color(color)
-                            .child(turn.text.clone()),
-                    ),
-            );
-        }
+        col = col.children(call.transcript.iter().map(turn_line));
         if !call.partial.is_empty() {
-            empty = false;
             col = col.child(
                 div()
                     .italic()
@@ -1012,25 +1262,21 @@ pub fn transcript_drawer(ws: &Workspace) -> impl IntoElement {
                     .text_color(theme::text_faint())
                     .child(format!("{}…", call.partial)),
             );
+        } else if call.transcript.is_empty() {
+            col = col.child(
+                div()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(theme::text_faint())
+                    .child("Ce que vous dites s'écrit ici."),
+            );
         }
-    }
-    if empty {
-        col = col.child(
-            div()
-                .text_size(px(theme::TEXT_SMALL))
-                .text_color(theme::text_faint())
-                .child("La transcription de l'appel apparaît ici. Rien n'est écrit dans le chat."),
-        );
     }
     div()
         .id("master-call-drawer")
-        .absolute()
-        .top_0()
-        .right_0()
-        .bottom_0()
+        .flex_none()
         .w(px(340.))
+        .h_full()
         .v_flex()
-        .bg(theme::bg_chat())
         .border_l_1()
         .border_color(theme::border())
         .child(
@@ -1043,7 +1289,7 @@ pub fn transcript_drawer(ws: &Workspace) -> impl IntoElement {
                 .text_size(px(theme::TEXT_SMALL))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text_muted())
-                .child("Transcription de l'appel"),
+                .child("Transcription"),
         )
         .child(
             div()
@@ -1054,4 +1300,44 @@ pub fn transcript_drawer(ws: &Workspace) -> impl IntoElement {
                 .track_scroll(&m.drawer_scroll)
                 .child(col),
         )
+        .child(
+            div().flex_none().p_3().child(
+                ui::composer_card(false)
+                    .child(div().w_full().min_h(px(32.)).child(Textarea::new(&ws.master_input).appearance(false).bordered(false))),
+            ),
+        )
+}
+
+/// Sidebar reminder of a call that goes on behind another page.
+pub fn call_pill(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let secs = ws.master.call.as_ref().map(CallSession::secs).unwrap_or(0);
+    div()
+        .id("sidebar-call-pill")
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .h(px(34.))
+        .mb_1()
+        .px(px(10.))
+        .rounded_full()
+        .bg(theme::green().opacity(0.16))
+        .cursor_pointer()
+        .hover(|d| d.bg(theme::green().opacity(0.24)))
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(theme::text())
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx)))
+        .child(icon("phone").size_3p5().text_color(theme::green()))
+        .child(div().flex_1().child("Appel en cours"))
+        .child(div().font_family(theme::MONO).text_size(px(theme::TEXT_TINY)).child(voice::format_call_timer(secs)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tail;
+
+    #[test]
+    fn a_long_subtitle_keeps_its_end() {
+        assert_eq!(tail("bonjour", 20), "bonjour");
+        assert_eq!(tail("un deux trois quatre", 11), "…quatre");
+    }
 }

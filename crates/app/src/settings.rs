@@ -595,7 +595,7 @@ mod tests {
         let path = temp_settings();
         std::fs::write(&path, br#"{"chat_alpha":0.4}"#).unwrap();
         let loaded = load_from(&path);
-        assert_eq!(loaded.master_model, "sonnet");
+        assert_eq!(loaded.master_model, "claude-sonnet-5-6");
         assert_eq!(loaded.master_speed, 1.0);
         assert!(loaded.master_announce);
         assert!(loaded.master_call_sounds);
@@ -603,11 +603,11 @@ mod tests {
         assert_eq!(loaded.master_voice, None);
         std::fs::write(&path, br#"{"master_model":"gpt","master_speed":9.0,"master_voice":"Thomas"}"#).unwrap();
         let loaded = load_from(&path);
-        assert_eq!(loaded.master_model, "sonnet");
+        assert_eq!(loaded.master_model, "claude-sonnet-5-6");
         assert_eq!(loaded.master_speed, 1.0);
         assert_eq!(loaded.master_voice.as_deref(), Some("Thomas"));
         std::fs::write(&path, br#"{"master_model":"haiku"}"#).unwrap();
-        assert_eq!(load_from(&path).master_model, "sonnet");
+        assert_eq!(load_from(&path).master_model, "claude-sonnet-5-6");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

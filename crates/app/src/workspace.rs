@@ -138,9 +138,9 @@ pub struct Workspace {
     /// Mission Control card grid replaces the pane tiles while true.
     pub mission_control: bool,
     /// Per-pane `DoneUnread`: set when a turn finishes unfocused, cleared on focus.
-    done_unread: [bool; 4],
+    done_unread: Vec<bool>,
     /// True between `TurnBegan` and `TurnFinished` so send + backend start share one turn id.
-    turn_armed: [bool; 4],
+    turn_armed: Vec<bool>,
     notify_gate: NotifyGate,
     notifier: Box<dyn Notifier>,
     /// Last known window activation; background windows count as unfocused.
@@ -169,68 +169,105 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Chat pane `i` and the subscriptions that connect it to the workspace.
+    fn new_pane(
+        i: usize,
+        usage: Entity<UsageModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<ChatPane>, [Subscription; 2]) {
+        let pane = cx.new(|cx| ChatPane::new(i, usage, window, cx));
+        let changed = cx.observe_in(&pane, window, move |this, _, window, cx| {
+            this.master_pane_changed(i, window, cx);
+            cx.notify();
+        });
+        let events = cx.subscribe_in(&pane, window, move |this, pane, ev: &PaneEvent, window, cx| match ev {
+            PaneEvent::Focus => this.set_focus(i, window, cx),
+            PaneEvent::Start(kind) => {
+                this.set_focus(i, window, cx);
+                if let Some(pi) = this.selected {
+                    this.start_in_pane(pane.clone(), pi, *kind, None, window, cx);
+                }
+            }
+            PaneEvent::Activity(path) => {
+                let path_buf = PathBuf::from(path);
+                if let Some(key) =
+                    this.projects.iter().find(|e| e.project.path == path_buf).map(sidebar::project_key)
+                {
+                    this.trigger_avatar_wink(&key, cx);
+                }
+                this.remember_pane_conversation(pane, cx);
+                this.reload_path(PathBuf::from(path), cx);
+            }
+            PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
+            PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
+            PaneEvent::GitDirty => this.reload_changes(cx),
+            PaneEvent::UserTurn => this.arm_verify(cx),
+            PaneEvent::TurnCompleted => {
+                // The turn's file changes are known now: refresh the stored summary.
+                this.remember_pane_conversation(pane, cx);
+                this.reload_all(cx);
+                // The Master checks the work of its own agents.
+                if this.master.board.on_pane(i).is_some_and(|j| j.state.active()) {
+                    this.reload_changes(cx);
+                } else {
+                    this.on_turn_completed(cx);
+                }
+            }
+            PaneEvent::Login(kind) => this.run_auth(*kind, AuthAction::Login, Some(pane.downgrade()), window, cx),
+            PaneEvent::Logout(kind) => this.run_auth(*kind, AuthAction::Logout, Some(pane.downgrade()), window, cx),
+            PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),
+            PaneEvent::OpenSettings => this.open_settings(window, cx),
+            PaneEvent::ToggleChanges => this.toggle_changes(cx),
+            PaneEvent::TurnBegan => this.on_turn_began(i, cx),
+            PaneEvent::TurnFinished { is_error } => {
+                this.on_turn_finished(i, *is_error, cx);
+                this.master_on_turn_finished(i, *is_error, window, cx);
+            }
+            PaneEvent::ApprovalNeeded { tool } => {
+                this.on_approval_needed(i, tool, cx);
+                this.master_on_approval(i, tool, window, cx);
+            }
+            PaneEvent::SessionFailed => {
+                if pane.read(cx).transcript.status == crate::session::Status::Error {
+                    this.on_session_failed(i, cx);
+                }
+                this.master_on_session_failed(i, window, cx);
+            }
+            PaneEvent::StartIsolated(kind) => {
+                this.set_focus(i, window, cx);
+                if let Some(pi) = this.selected {
+                    this.start_isolated_in_pane(pane.clone(), pi, *kind, window, cx);
+                }
+            }
+            PaneEvent::ApplyWorktree => this.apply_pane_worktree(pane.clone(), cx),
+            PaneEvent::CleanupWorktree => this.cleanup_pane_worktree(pane.clone(), window, cx),
+            PaneEvent::OpenArena => this.open_arena_setup(window, cx),
+            PaneEvent::Close(conv) => this.close_pane(i, conv.clone(), window, cx),
+        });
+        (pane, [changed, events])
+    }
+
+    /// One more pane, hidden: agents of the Master work there.
+    pub(crate) fn add_hidden_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let i = self.panes.len();
+        let (pane, subs) = Self::new_pane(i, self.usage.clone(), window, cx);
+        self._subs.extend(subs);
+        self.panes.push(pane);
+        self.done_unread.push(false);
+        self.turn_armed.push(false);
+        self.sync_suggestions(cx);
+        i
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subs = Vec::new();
         let mut panes = Vec::new();
         let usage = cx.new(|_| UsageModel::default());
         subs.push(cx.observe(&usage, |_, _, cx| cx.notify()));
-        for i in 0..4 {
-            let pane = cx.new(|cx| ChatPane::new(i, usage.clone(), window, cx));
-            subs.push(cx.observe(&pane, |_, _, cx| cx.notify()));
-            subs.push(cx.subscribe_in(&pane, window, move |this, pane, ev: &PaneEvent, window, cx| match ev {
-                PaneEvent::Focus => this.set_focus(i, window, cx),
-                PaneEvent::Start(kind) => {
-                    this.set_focus(i, window, cx);
-                    if let Some(pi) = this.selected {
-                        this.start_in_pane(pane.clone(), pi, *kind, None, window, cx);
-                    }
-                }
-                PaneEvent::Activity(path) => {
-                    let path_buf = PathBuf::from(path);
-                    if let Some(key) =
-                        this.projects.iter().find(|e| e.project.path == path_buf).map(sidebar::project_key)
-                    {
-                        this.trigger_avatar_wink(&key, cx);
-                    }
-                    this.remember_pane_conversation(pane, cx);
-                    this.reload_path(PathBuf::from(path), cx);
-                }
-                PaneEvent::Usage(snap) => this.usage.update(cx, |u, cx| u.merge(snap.clone(), cx)),
-                PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
-                PaneEvent::GitDirty => this.reload_changes(cx),
-                PaneEvent::UserTurn => this.arm_verify(cx),
-                PaneEvent::TurnCompleted => {
-                    // The turn's file changes are known now: refresh the stored summary.
-                    this.remember_pane_conversation(pane, cx);
-                    this.reload_all(cx);
-                    this.on_turn_completed(cx);
-                }
-                PaneEvent::Login(kind) => this.run_auth(*kind, AuthAction::Login, Some(pane.downgrade()), window, cx),
-                PaneEvent::Logout(kind) => this.run_auth(*kind, AuthAction::Logout, Some(pane.downgrade()), window, cx),
-                PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),
-                PaneEvent::OpenSettings => this.open_settings(window, cx),
-                PaneEvent::ToggleChanges => this.toggle_changes(cx),
-                PaneEvent::TurnBegan => this.on_turn_began(i, cx),
-                PaneEvent::TurnFinished { is_error } => {
-                    this.on_turn_finished(i, *is_error, cx);
-                    this.master_on_turn_finished(i, window, cx);
-                }
-                PaneEvent::ApprovalNeeded { tool } => {
-                    this.on_approval_needed(i, tool, cx);
-                    this.master_on_approval(i, tool, window, cx);
-                }
-                PaneEvent::SessionFailed => this.on_session_failed(i, cx),
-                PaneEvent::StartIsolated(kind) => {
-                    this.set_focus(i, window, cx);
-                    if let Some(pi) = this.selected {
-                        this.start_isolated_in_pane(pane.clone(), pi, *kind, window, cx);
-                    }
-                }
-                PaneEvent::ApplyWorktree => this.apply_pane_worktree(pane.clone(), cx),
-                PaneEvent::CleanupWorktree => this.cleanup_pane_worktree(pane.clone(), window, cx),
-                PaneEvent::OpenArena => this.open_arena_setup(window, cx),
-                PaneEvent::Close(conv) => this.close_pane(i, conv.clone(), window, cx),
-            }));
+        for i in 0..crate::tiles::MAX_PANES {
+            let (pane, pane_subs) = Self::new_pane(i, usage.clone(), window, cx);
+            subs.extend(pane_subs);
             panes.push(pane);
         }
         subs.push(cx.on_app_quit(|this, cx| {
@@ -354,8 +391,8 @@ impl Workspace {
             avatar_animating: false,
             avatar_ticker: None,
             mission_control: false,
-            done_unread: [false; 4],
-            turn_armed: [false; 4],
+            done_unread: vec![false; crate::tiles::MAX_PANES],
+            turn_armed: vec![false; crate::tiles::MAX_PANES],
             notify_gate: NotifyGate::new(),
             notifier: notify::system_notifier(),
             window_active: true,
@@ -622,7 +659,7 @@ impl Workspace {
                 let p = p.read(cx);
                 PaneUse {
                     wanted: wanted.is_some_and(|id| p.holds_conversation(id)),
-                    busy: p.has_live_work(),
+                    busy: p.has_live_work() || self.master.board.on_pane(i).is_some_and(|j| j.state.active()),
                     empty: p.kind.is_none(),
                     visible: self.layout.contains(i),
                 }
@@ -633,7 +670,7 @@ impl Workspace {
             Slot::Start(ix) => (ix, true),
             Slot::Full => {
                 self.panes[self.focused].update(cx, |p, cx| {
-                    p.push_notice("Quatre agents travaillent déjà. Attends qu'un agent finisse ou arrête-le.".into(), cx)
+                    p.push_notice("Tous les agents travaillent déjà. Attends qu'un agent finisse ou arrête-le.".into(), cx)
                 });
                 return None;
             }
@@ -658,8 +695,9 @@ impl Workspace {
         entry.expanded = true;
         let project = entry.project.clone();
         let pane_ix = pane.read(cx).index;
+        self.master_release_pane(pane_ix, cx);
         pane.update(cx, |p, cx| p.begin(kind, project, conv, window, cx));
-        if pane_ix < 4 {
+        if pane_ix < self.done_unread.len() {
             self.done_unread[pane_ix] = false;
             self.turn_armed[pane_ix] = false;
         }
@@ -679,6 +717,7 @@ impl Workspace {
         let project = entry.project.clone();
         match create_session_worktree(&project.path, "session") {
             Ok(wt) => {
+                self.master_release_pane(pane.read(cx).index, cx);
                 pane.update(cx, |p, cx| p.begin_with(kind, project, None, Some(wt), None, window, cx));
             }
             Err(e) => {
@@ -905,6 +944,7 @@ impl Workspace {
             let pane = self.panes[i].clone();
             let wt = run.worktrees[i].clone();
             let slot = slots[i].clone();
+            self.master_release_pane(i, cx);
             pane.update(cx, |p, cx| {
                 p.begin_with(slot.kind, project.clone(), None, Some(wt), slot.model.clone(), window, cx);
                 p.autosend(prompt.clone(), cx);
@@ -1341,9 +1381,17 @@ impl Workspace {
                 pane: i,
                 project_key,
                 project_name,
-                title: p.title(),
+                title: self.master_title(i, cx),
                 snippet: p.last_snippet(),
-                state: attention::state_of(p.transcript.status, self.done_unread[i]),
+                state: match attention::state_of(p.transcript.status, self.done_unread[i]) {
+                    // Stopped on purpose is not an error to look at.
+                    AttentionState::Error
+                        if self.master.board.on_pane(i).is_some_and(|j| j.state == crate::master_jobs::JobState::Stopped) =>
+                    {
+                        AttentionState::Idle
+                    }
+                    state => state,
+                },
                 request_id: p.pending_approval(),
             });
         }
@@ -1388,13 +1436,13 @@ impl Workspace {
     }
 
     fn clear_unread_if_focused(&mut self, ix: usize) {
-        if ix < 4 && self.pane_is_focused(ix) {
+        if ix < self.done_unread.len() && self.pane_is_focused(ix) {
             self.done_unread[ix] = attention::unread_after_focus();
         }
     }
 
     fn on_turn_began(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < 4 && !self.turn_armed[ix] {
+        if self.turn_armed.get(ix) == Some(&false) {
             self.notify_gate.begin_turn(ix);
             self.turn_armed[ix] = true;
             self.done_unread[ix] = false;
@@ -1403,7 +1451,7 @@ impl Workspace {
     }
 
     fn on_turn_finished(&mut self, ix: usize, is_error: bool, cx: &mut Context<Self>) {
-        if ix >= 4 {
+        if ix >= self.panes.len() {
             return;
         }
         self.turn_armed[ix] = false;
@@ -1428,7 +1476,7 @@ impl Workspace {
     }
 
     fn on_approval_needed(&mut self, ix: usize, tool: &str, cx: &mut Context<Self>) {
-        if ix >= 4 {
+        if ix >= self.panes.len() {
             return;
         }
         let focused = self.pane_is_focused(ix);
@@ -1448,7 +1496,7 @@ impl Workspace {
     }
 
     fn on_session_failed(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < 4 {
+        if ix < self.turn_armed.len() {
             self.turn_armed[ix] = false;
             self.done_unread[ix] = false;
         }
@@ -1483,7 +1531,11 @@ impl Workspace {
         self.master_open = false;
         if !self.layout.contains(ix) {
             let target = if self.layout.contains(self.focused) { self.focused } else { self.layout.leaves()[0] };
-            self.layout.split(target, ix, crate::tiles::Dir::Row);
+            if self.layout.count() < crate::tiles::MAX_PANES {
+                self.layout.split(target, ix, crate::tiles::Dir::Row);
+            } else {
+                self.layout.replace(target, ix);
+            }
         }
         if let Some(path) = self.panes[ix].read(cx).project.as_ref().map(|p| p.path.clone())
             && let Some(pi) = self.projects.iter().position(|e| e.project.path == path)
@@ -2128,7 +2180,7 @@ fn git_snapshot(cwd: std::path::PathBuf) -> crate::git::GitSnapshot {
     crate::git::snapshot(&cwd)
 }
 
-fn create_session_worktree(repo: &Path, label: &str) -> anyhow::Result<Worktree> {
+pub(crate) fn create_session_worktree(repo: &Path, label: &str) -> anyhow::Result<Worktree> {
     let store = worktree::store_for_repo(repo, &worktree::default_store_root())?;
     worktree::create(repo, &store, label)
 }

@@ -178,7 +178,6 @@ mod tests {
         let script = include_str!("../../../scripts/bundle.sh");
         assert!(script.contains("NSMicrophoneUsageDescription"));
         assert!(script.contains("NSSpeechRecognitionUsageDescription"));
-        assert!(script.contains("dictation"));
-        assert!(script.contains("chat input"));
+        assert!(script.contains("la dictée et les appels vocaux avec le Master"));
     }
 }

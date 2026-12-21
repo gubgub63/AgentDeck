@@ -9,7 +9,7 @@ use crate::theme;
 
 /// 28px square ghost icon button with hover state and tooltip. Add `.on_click(..)` on the result.
 pub fn icon_button(id: impl Into<ElementId>, name: &str, tooltip: &'static str) -> Stateful<Div> {
-    icon_square(id, name, tooltip)
+    icon_square(id, icon(name).size_4(), tooltip)
         .text_color(theme::text_muted())
         .cursor_pointer()
         .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
@@ -17,7 +17,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, tooltip: &'static str) 
 }
 
 /// Shape shared by the icon buttons. No hover here: gpui panics when an element sets it twice.
-fn icon_square(id: impl Into<ElementId>, name: &str, tooltip: &'static str) -> Stateful<Div> {
+fn icon_square(id: impl Into<ElementId>, glyph: impl IntoElement, tooltip: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -27,7 +27,12 @@ fn icon_square(id: impl Into<ElementId>, name: &str, tooltip: &'static str) -> S
         .items_center()
         .justify_center()
         .tooltip(tip(tooltip))
-        .child(icon(name).size_4())
+        .child(glyph)
+}
+
+/// Filled "stop" square: the outlined icon reads as an unchecked box.
+pub fn stop_glyph(size: f32, color: Hsla) -> Div {
+    div().flex_none().size(px(size)).rounded(px(2.)).bg(color)
 }
 
 /// Card of a message composer: text on top, one toolbar row below. Callers add the border state.
@@ -45,7 +50,11 @@ pub fn composer_card(focused: bool) -> Div {
 
 /// Main action of a composer (send, stop, call), last in its toolbar.
 pub fn composer_action(id: impl Into<ElementId>, name: &str, tooltip: &'static str, fill: Hsla) -> Stateful<Div> {
-    icon_square(id, name, tooltip)
+    let glyph = match name {
+        "square" => stop_glyph(10., theme::on_primary()).into_any_element(),
+        _ => icon(name).size_4().into_any_element(),
+    };
+    icon_square(id, glyph, tooltip)
         .bg(fill)
         .text_color(theme::on_primary())
         .cursor_pointer()

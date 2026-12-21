@@ -1,0 +1,585 @@
+//! The work the Master delegated: one job per agent task, from the queue to the merge.
+//! Pure bookkeeping, no UI and no git; `master_run` starts the agents, runs the checks and
+//! feeds the results back.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use agentdeck_core::worktree::Worktree;
+use agentdeck_core::AgentKind;
+
+use crate::master::Size;
+
+/// Agents the Master keeps at work at once; the rest waits.
+pub const MAX_ACTIVE: usize = 8;
+/// Checks (test suites) running at once, and never two for the same project.
+pub const MAX_CHECKS: usize = 2;
+
+pub type JobId = u64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Brief {
+    pub kind: AgentKind,
+    pub project: PathBuf,
+    pub project_name: String,
+    pub title: String,
+    pub size: Size,
+    pub prompt: String,
+    /// The project is a git repository: the agent works in its own worktree.
+    pub isolated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobState {
+    /// Waits for another job, a free agent or (without git) the project folder.
+    Queued,
+    /// Its worktree is being created.
+    Starting,
+    Running,
+    /// Work done: integrated, verified, then merged. `running` once the check began.
+    Checking { running: bool },
+    Merged { branch: String },
+    /// Good work that was not merged; the user decides.
+    ToMerge { reason: String },
+    /// Finished with nothing to merge (a question, a folder without git).
+    Done,
+    Failed { reason: String },
+    Stopped,
+}
+
+impl JobState {
+    /// An agent or a check is on it.
+    pub fn active(&self) -> bool {
+        matches!(self, JobState::Starting | JobState::Running | JobState::Checking { .. })
+    }
+
+    pub fn settled(&self) -> bool {
+        !self.active() && *self != JobState::Queued
+    }
+
+    /// What waited for this job may start.
+    pub fn succeeded(&self) -> bool {
+        matches!(self, JobState::Merged { .. } | JobState::ToMerge { .. } | JobState::Done)
+    }
+
+    /// The work can be merged (again) on the user's word.
+    pub fn mergeable(&self) -> bool {
+        matches!(self, JobState::ToMerge { .. } | JobState::Failed { .. } | JobState::Stopped)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            JobState::Queued => "en attente".into(),
+            JobState::Starting => "démarre".into(),
+            JobState::Running => "en cours".into(),
+            JobState::Checking { .. } => "vérification".into(),
+            JobState::Merged { branch } => format!("fusionné dans {branch}"),
+            JobState::ToMerge { reason } => format!("à fusionner, {reason}"),
+            JobState::Done => "terminé".into(),
+            JobState::Failed { reason } => format!("échec, {reason}"),
+            JobState::Stopped => "arrêté".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: JobId,
+    pub brief: Brief,
+    pub after: Option<JobId>,
+    pub pane: Option<usize>,
+    /// Where the agent works; none before it started, or without git.
+    pub worktree: Option<Worktree>,
+    /// The user asked for the merge: a project without checks does not block it.
+    pub forced: bool,
+    pub state: JobState,
+    /// The agent already got the errors of a failed check once.
+    pub retried: bool,
+    pub started: Option<Instant>,
+    pub ended: Option<Instant>,
+    /// The agent's own `RESULT:` line.
+    pub result: Option<String>,
+}
+
+impl Job {
+    /// Seconds of work so far, or in total once settled.
+    pub fn secs(&self) -> Option<u64> {
+        let started = self.started?;
+        Some(self.ended.unwrap_or_else(Instant::now).saturating_duration_since(started).as_secs())
+    }
+}
+
+/// What the check of a finished job came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Merged { branch: String },
+    /// No change to merge.
+    Nothing,
+    /// The verification command failed.
+    Red { command: String, output: String },
+    /// Not merged, for a reason that is not the agent's fault.
+    Blocked { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobEvent {
+    Starting,
+    Began,
+    TurnDone,
+    CheckBegan,
+    Checked(Outcome),
+    /// The user asked for the merge.
+    MergeAsked,
+    /// A new message was sent to the settled agent.
+    Reopened,
+    Stop,
+    Lost { reason: String },
+}
+
+/// What the caller must do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobEffect {
+    None,
+    /// Send the errors of the check back to the agent.
+    Fix { text: String },
+    /// The job is over: tell the user, start what waited.
+    Settled,
+}
+
+/// One transition: the next state, and what it asks for.
+pub fn step(state: &JobState, event: JobEvent, isolated: bool, retried: bool) -> (JobState, JobEffect) {
+    use JobEffect as E;
+    use JobEvent as V;
+    use JobState as S;
+    let checking = S::Checking { running: false };
+    match (state, event) {
+        (S::Queued, V::Starting) => (S::Starting, E::None),
+        (S::Queued | S::Starting, V::Began) => (S::Running, E::None),
+        (S::Running, V::TurnDone) if isolated => (checking, E::None),
+        (S::Running, V::TurnDone) => (S::Done, E::Settled),
+        (S::Checking { running: false }, V::CheckBegan) => (S::Checking { running: true }, E::None),
+        (S::Checking { .. }, V::Checked(outcome)) => match outcome {
+            Outcome::Merged { branch } => (S::Merged { branch }, E::Settled),
+            Outcome::Nothing => (S::Done, E::Settled),
+            Outcome::Blocked { reason } => (S::ToMerge { reason }, E::Settled),
+            Outcome::Red { command, output } if !retried => {
+                (S::Running, E::Fix { text: crate::verify::failure_prefill(&command, &output) })
+            }
+            Outcome::Red { command, .. } => (S::Failed { reason: format!("« {command} » échoue encore") }, E::Settled),
+        },
+        (s, V::MergeAsked) if s.mergeable() && isolated => (checking, E::None),
+        (s, V::Reopened) if s.settled() => (S::Running, E::None),
+        (s, V::Stop) if !s.settled() => (S::Stopped, E::Settled),
+        (S::Starting | S::Running, V::Lost { reason }) => (S::Failed { reason }, E::Settled),
+        (s, _) => (s.clone(), E::None),
+    }
+}
+
+/// A queued job that may start now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// In a new agent.
+    Fresh(JobId),
+    /// In the agent of the job it waited for, which already knows the context.
+    Continue { id: JobId, pane: usize },
+}
+
+#[derive(Debug, Default)]
+pub struct Board {
+    jobs: Vec<Job>,
+    next: JobId,
+    /// Messages waiting for a busy agent, by pane.
+    inbox: HashMap<usize, VecDeque<String>>,
+}
+
+impl Board {
+    pub fn add(&mut self, brief: Brief, after: Option<JobId>) -> JobId {
+        self.next += 1;
+        let after = after.filter(|a| self.get(*a).is_some());
+        self.jobs.push(Job {
+            id: self.next,
+            brief,
+            after,
+            pane: None,
+            worktree: None,
+            forced: false,
+            state: JobState::Queued,
+            retried: false,
+            started: None,
+            ended: None,
+            result: None,
+        });
+        self.next
+    }
+
+    pub fn get(&self, id: JobId) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: JobId) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|j| j.id == id)
+    }
+
+    pub fn jobs(&self) -> &[Job] {
+        &self.jobs
+    }
+
+    /// The latest job of the agent in `pane`.
+    pub fn on_pane(&self, pane: usize) -> Option<&Job> {
+        self.jobs.iter().rev().find(|j| j.pane == Some(pane))
+    }
+
+    pub fn active(&self) -> usize {
+        self.jobs.iter().filter(|j| j.state.active()).count()
+    }
+
+    /// Everything not over yet, for the live lists.
+    pub fn open(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|j| !j.state.settled())
+    }
+
+    /// Titles of the jobs without a live agent yet.
+    pub fn waiting(&self) -> Vec<String> {
+        self.jobs.iter().filter(|j| matches!(j.state, JobState::Queued | JobState::Starting)).map(|j| j.brief.title.clone()).collect()
+    }
+
+    pub fn apply(&mut self, id: JobId, event: JobEvent) -> JobEffect {
+        let Some(job) = self.get_mut(id) else { return JobEffect::None };
+        let (next, effect) = step(&job.state, event, job.brief.isolated, job.retried);
+        if matches!(effect, JobEffect::Fix { .. }) {
+            job.retried = true;
+        }
+        if next.active() && !job.state.active() {
+            job.started.get_or_insert_with(Instant::now);
+            job.ended = None;
+            // A new round of work deserves its own second chance.
+            if job.state.settled() && next == JobState::Running {
+                job.retried = false;
+            }
+        }
+        if next.settled() && !job.state.settled() {
+            job.ended = Some(Instant::now());
+        }
+        job.state = next;
+        effect
+    }
+
+    /// Queued jobs whose dependency failed or was stopped: they cannot run.
+    pub fn orphans(&self) -> Vec<JobId> {
+        self.jobs
+            .iter()
+            .filter(|j| j.state == JobState::Queued)
+            .filter(|j| {
+                j.after.and_then(|a| self.get(a)).is_some_and(|a| a.state.settled() && !a.state.succeeded())
+            })
+            .map(|j| j.id)
+            .collect()
+    }
+
+    /// The next queued job that may start, oldest first. One at a time: starting it changes
+    /// what the others may do.
+    pub fn next_start(&self) -> Option<Start> {
+        if self.active() >= MAX_ACTIVE {
+            return None;
+        }
+        self.jobs.iter().filter(|j| j.state == JobState::Queued).find_map(|j| {
+            let before = j.after.and_then(|a| self.get(a));
+            if before.is_some_and(|b| !b.state.succeeded()) {
+                return None;
+            }
+            // Same project: the agent that did the first part goes on.
+            if let Some(b) = before
+                && b.brief.project == j.brief.project
+                && b.brief.kind == j.brief.kind
+                && let Some(pane) = b.pane
+            {
+                let latest = self.on_pane(pane)?;
+                return latest.state.settled().then_some(Start::Continue { id: j.id, pane });
+            }
+            // Without git everybody shares the folder: one agent at a time.
+            let shared = !j.brief.isolated
+                && self.jobs.iter().any(|o| o.state.active() && o.brief.project == j.brief.project);
+            (!shared).then_some(Start::Fresh(j.id))
+        })
+    }
+
+    /// The prompt of a job, with what the job it waited for (in another project) came to.
+    pub fn prompt(&self, id: JobId) -> String {
+        let Some(job) = self.get(id) else { return String::new() };
+        match job.after.and_then(|a| self.get(a)) {
+            Some(b) if b.brief.project != job.brief.project => match &b.result {
+                Some(r) => format!("{}\n\nJust done in {} ({}): {r}", job.brief.prompt, b.brief.project_name, b.brief.title),
+                None => job.brief.prompt.clone(),
+            },
+            _ => job.brief.prompt.clone(),
+        }
+    }
+
+    /// Jobs whose check may begin now.
+    pub fn next_checks(&self) -> Vec<JobId> {
+        let mut busy: Vec<&Path> = Vec::new();
+        for j in &self.jobs {
+            if j.state == (JobState::Checking { running: true }) {
+                busy.push(&j.brief.project);
+            }
+        }
+        let mut out = Vec::new();
+        for j in &self.jobs {
+            if busy.len() >= MAX_CHECKS {
+                break;
+            }
+            if j.state == (JobState::Checking { running: false }) && !busy.contains(&j.brief.project.as_path()) {
+                busy.push(&j.brief.project);
+                out.push(j.id);
+            }
+        }
+        out
+    }
+
+    /// The agent of `pane` is gone or belongs to the user again.
+    pub fn release(&mut self, pane: usize) {
+        self.inbox.remove(&pane);
+        for j in self.jobs.iter_mut().filter(|j| j.pane == Some(pane)) {
+            j.pane = None;
+            if j.state.active() {
+                j.state = JobState::Stopped;
+                j.ended = Some(Instant::now());
+            }
+        }
+    }
+
+    pub fn queue_message(&mut self, pane: usize, text: String) {
+        self.inbox.entry(pane).or_default().push_back(text);
+    }
+
+    /// Everything that waited for the agent of `pane`, as one message.
+    pub fn take_messages(&mut self, pane: usize) -> Option<String> {
+        let texts: Vec<String> = self.inbox.remove(&pane)?.into();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+}
+
+/// Spoken (and written) when a job is over.
+pub fn settled_briefing(job: &Job) -> String {
+    let title = &job.brief.title;
+    let project = &job.brief.project_name;
+    let result = job.result.as_deref().map(|r| r.trim().trim_end_matches('.').to_string()).filter(|r| !r.is_empty());
+    let told = |head: String| match &result {
+        Some(r) => format!("{head} : {r}."),
+        None => format!("{head}."),
+    };
+    match &job.state {
+        JobState::Merged { branch } => told(format!("{title}, sur {project}, est vérifié et fusionné dans {branch}")),
+        JobState::Done => told(format!("{title}, sur {project}, est terminé")),
+        JobState::ToMerge { reason } => format!("{} Je n'ai pas fusionné : {reason}.", told(format!("{title}, sur {project}, est terminé"))),
+        JobState::Failed { reason } => format!("{title}, sur {project}, n'a pas abouti : {reason}."),
+        JobState::Stopped => format!("{title} est arrêté."),
+        other => format!("{title} : {}.", other.label()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use JobEvent as V;
+    use JobState as S;
+
+    fn brief(project: &str, title: &str) -> Brief {
+        Brief {
+            kind: AgentKind::Claude,
+            project: PathBuf::from(format!("/p/{project}")),
+            project_name: project.into(),
+            title: title.into(),
+            size: Size::Medium,
+            prompt: format!("Do {title}"),
+            isolated: true,
+        }
+    }
+
+    fn run(board: &mut Board, id: JobId, pane: usize) {
+        board.apply(id, V::Starting);
+        board.get_mut(id).unwrap().pane = Some(pane);
+        board.apply(id, V::Began);
+    }
+
+    fn finish(board: &mut Board, id: JobId, outcome: Outcome) -> JobEffect {
+        board.apply(id, V::TurnDone);
+        board.apply(id, V::CheckBegan);
+        board.apply(id, V::Checked(outcome))
+    }
+
+    fn merged() -> Outcome {
+        Outcome::Merged { branch: "main".into() }
+    }
+
+    #[test]
+    fn a_job_goes_from_the_queue_to_the_merge() {
+        let mut b = Board::default();
+        let id = b.add(brief("a", "Mode sombre"), None);
+        assert_eq!(b.next_start(), Some(Start::Fresh(id)));
+        run(&mut b, id, 1);
+        assert_eq!(b.get(id).unwrap().state, S::Running);
+        assert_eq!(b.apply(id, V::TurnDone), JobEffect::None);
+        assert_eq!(b.next_checks(), vec![id]);
+        b.apply(id, V::CheckBegan);
+        assert!(b.next_checks().is_empty());
+        assert_eq!(b.apply(id, V::Checked(merged())), JobEffect::Settled);
+        assert_eq!(b.get(id).unwrap().state, S::Merged { branch: "main".into() });
+        assert!(b.get(id).unwrap().secs().is_some());
+    }
+
+    #[test]
+    fn a_red_check_goes_back_to_the_agent_once() {
+        let mut b = Board::default();
+        let id = b.add(brief("a", "x"), None);
+        run(&mut b, id, 0);
+        let red = || Outcome::Red { command: "cargo test".into(), output: "boom".into() };
+        let JobEffect::Fix { text } = finish(&mut b, id, red()) else { panic!("expected a fix") };
+        assert!(text.contains("cargo test") && text.contains("boom"));
+        assert_eq!(b.get(id).unwrap().state, S::Running);
+        assert_eq!(finish(&mut b, id, red()), JobEffect::Settled);
+        assert!(matches!(b.get(id).unwrap().state, S::Failed { .. }));
+        // The user writes to the agent: a new round, with its own second chance.
+        b.apply(id, V::Reopened);
+        assert!(matches!(finish(&mut b, id, red()), JobEffect::Fix { .. }));
+    }
+
+    #[test]
+    fn what_blocks_a_merge_waits_for_the_user() {
+        let mut b = Board::default();
+        let id = b.add(brief("a", "x"), None);
+        run(&mut b, id, 0);
+        assert_eq!(finish(&mut b, id, Outcome::Blocked { reason: "conflit".into() }), JobEffect::Settled);
+        assert!(b.get(id).unwrap().state.mergeable());
+        b.apply(id, V::MergeAsked);
+        assert_eq!(b.next_checks(), vec![id]);
+        // A merged job has nothing left to merge.
+        b.apply(id, V::CheckBegan);
+        b.apply(id, V::Checked(merged()));
+        assert_eq!(b.apply(id, V::MergeAsked), JobEffect::None);
+        assert!(matches!(b.get(id).unwrap().state, S::Merged { .. }));
+    }
+
+    #[test]
+    fn a_folder_without_git_is_never_checked_nor_shared() {
+        let mut b = Board::default();
+        let plain = |t: &str| Brief { isolated: false, ..brief("a", t) };
+        let one = b.add(plain("un"), None);
+        let two = b.add(plain("deux"), None);
+        let other = b.add(brief("b", "trois"), None);
+        run(&mut b, one, 0);
+        assert_eq!(b.next_start(), Some(Start::Fresh(other)), "the second one waits for the folder");
+        run(&mut b, other, 1);
+        assert_eq!(b.next_start(), None);
+        assert_eq!(b.apply(one, V::TurnDone), JobEffect::Settled);
+        assert_eq!(b.get(one).unwrap().state, S::Done);
+        assert_eq!(b.next_start(), Some(Start::Fresh(two)));
+    }
+
+    #[test]
+    fn a_follow_up_in_the_same_project_keeps_the_agent() {
+        let mut b = Board::default();
+        let one = b.add(brief("a", "Mode sombre"), None);
+        let two = b.add(brief("a", "Tests"), Some(one));
+        run(&mut b, one, 3);
+        assert_eq!(b.next_start(), None);
+        finish(&mut b, one, merged());
+        assert_eq!(b.next_start(), Some(Start::Continue { id: two, pane: 3 }));
+        b.get_mut(two).unwrap().pane = Some(3);
+        b.apply(two, V::Began);
+        assert_eq!(b.on_pane(3).unwrap().id, two);
+        // The agent is closed meanwhile: a third part would need a new one.
+        let three = b.add(brief("a", "Doc"), Some(two));
+        finish(&mut b, two, merged());
+        b.release(3);
+        assert_eq!(b.next_start(), Some(Start::Fresh(three)));
+    }
+
+    #[test]
+    fn a_follow_up_elsewhere_gets_the_result() {
+        let mut b = Board::default();
+        let one = b.add(brief("a", "Export"), None);
+        let two = b.add(brief("b", "Annonce"), Some(one));
+        run(&mut b, one, 0);
+        b.get_mut(one).unwrap().result = Some("Export CSV ajouté.".into());
+        finish(&mut b, one, merged());
+        assert_eq!(b.next_start(), Some(Start::Fresh(two)));
+        assert!(b.prompt(two).ends_with("Just done in a (Export): Export CSV ajouté."));
+        assert_eq!(b.prompt(one), "Do Export");
+    }
+
+    #[test]
+    fn what_waited_for_a_failure_is_an_orphan() {
+        let mut b = Board::default();
+        let one = b.add(brief("a", "x"), None);
+        let two = b.add(brief("a", "y"), Some(one));
+        run(&mut b, one, 0);
+        assert!(b.orphans().is_empty());
+        assert_eq!(b.apply(one, V::Stop), JobEffect::Settled);
+        assert_eq!(b.orphans(), vec![two]);
+        assert_eq!(b.next_start(), None);
+        b.apply(two, V::Stop);
+        assert!(b.orphans().is_empty());
+        // The turn the stop cut short reports its end: nothing starts again.
+        assert_eq!(b.apply(one, V::TurnDone), JobEffect::None);
+        assert_eq!(b.get(one).unwrap().state, S::Stopped);
+    }
+
+    #[test]
+    fn at_most_eight_agents_work_at_once() {
+        let mut b = Board::default();
+        let ids: Vec<JobId> = (0..10).map(|i| b.add(brief(&format!("p{i}"), "x"), None)).collect();
+        for (pane, id) in ids.iter().take(MAX_ACTIVE).enumerate() {
+            assert!(b.next_start().is_some());
+            run(&mut b, *id, pane);
+        }
+        assert_eq!(b.next_start(), None);
+        assert_eq!(b.waiting().len(), 2);
+        finish(&mut b, ids[0], merged());
+        assert_eq!(b.next_start(), Some(Start::Fresh(ids[8])));
+    }
+
+    #[test]
+    fn checks_run_one_per_project_and_two_in_all() {
+        let mut b = Board::default();
+        let ids: Vec<JobId> =
+            [("a", "1"), ("a", "2"), ("b", "3"), ("c", "4")].iter().map(|(p, t)| b.add(brief(p, t), None)).collect();
+        for (pane, id) in ids.iter().enumerate() {
+            run(&mut b, *id, pane);
+            b.apply(*id, V::TurnDone);
+        }
+        assert_eq!(b.next_checks(), vec![ids[0], ids[2]]);
+        b.apply(ids[0], V::CheckBegan);
+        b.apply(ids[2], V::CheckBegan);
+        assert!(b.next_checks().is_empty());
+        b.apply(ids[2], V::Checked(merged()));
+        assert_eq!(b.next_checks(), vec![ids[3]], "project a is still being checked");
+    }
+
+    #[test]
+    fn messages_wait_for_the_agent_and_go_together() {
+        let mut b = Board::default();
+        b.queue_message(2, "un".into());
+        b.queue_message(2, "deux".into());
+        assert_eq!(b.take_messages(2).as_deref(), Some("un\n\ndeux"));
+        assert_eq!(b.take_messages(2), None);
+    }
+
+    #[test]
+    fn briefings_say_what_became_of_the_work() {
+        let mut b = Board::default();
+        let id = b.add(brief("nourino", "Bug connexion"), None);
+        let mut job = b.get_mut(id).unwrap().clone();
+        job.result = Some("Session expirée corrigée.".into());
+        job.state = S::Merged { branch: "main".into() };
+        assert_eq!(
+            settled_briefing(&job),
+            "Bug connexion, sur nourino, est vérifié et fusionné dans main : Session expirée corrigée."
+        );
+        job.state = S::ToMerge { reason: "conflit dans app.rs".into() };
+        assert!(settled_briefing(&job).ends_with("Je n'ai pas fusionné : conflit dans app.rs."));
+        job.state = S::Failed { reason: "« npm test » échoue encore".into() };
+        assert!(settled_briefing(&job).contains("n'a pas abouti"));
+    }
+}

@@ -657,7 +657,7 @@ impl ChatPane {
             AgentEvent::TurnStarted => cx.emit(PaneEvent::TurnBegan),
             AgentEvent::TurnCompleted { is_error, .. } => cx.emit(PaneEvent::TurnFinished { is_error: *is_error }),
             AgentEvent::ApprovalRequested(req) => cx.emit(PaneEvent::ApprovalNeeded { tool: req.tool.clone() }),
-            AgentEvent::Error { .. } => cx.emit(PaneEvent::SessionFailed),
+            AgentEvent::Error { .. } | AgentEvent::Exited { .. } => cx.emit(PaneEvent::SessionFailed),
             _ => {}
         }
         let stick = self.near_bottom(cx);

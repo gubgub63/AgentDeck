@@ -140,6 +140,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .pb_3()
         .flex_none()
         .child(master_row(ws, cx))
+        .when(ws.master.in_call() && !ws.master_open, |d| d.child(crate::master_call::call_pill(ws, cx)))
         .child(new_chat_row(ws, cx))
         .child(
             action_row("search")
@@ -485,7 +486,7 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         MasterStatus::Listening => "À l'écoute…".to_string(),
         MasterStatus::Thinking => "Prépare une consigne…".to_string(),
         MasterStatus::Speaking => "Parle…".to_string(),
-        MasterStatus::Ready if m.pending_proposal().is_some() => "Attend ton « go »".to_string(),
+        MasterStatus::Ready if m.pending_proposal().is_some() => "Attend ton « oui »".to_string(),
         MasterStatus::Ready => m
             .feed
             .iter()
