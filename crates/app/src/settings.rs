@@ -34,6 +34,18 @@ fn default_notifications() -> bool {
     true
 }
 
+fn default_master_model() -> String {
+    crate::master::DEFAULT_MODEL.into()
+}
+
+fn default_master_speed() -> f32 {
+    1.0
+}
+
+fn default_master_cap() -> u64 {
+    crate::master::DEFAULT_CAP
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -49,6 +61,23 @@ pub struct Settings {
     /// Native desktop notifications for background sessions. Default on.
     #[serde(default = "default_notifications")]
     pub notifications: bool,
+    /// Model of the Master (`claude --model` value).
+    #[serde(default = "default_master_model")]
+    pub master_model: String,
+    /// `say -v` voice name; `None` picks the best installed natural voice.
+    #[serde(default)]
+    pub master_voice: Option<String>,
+    #[serde(default = "default_master_speed")]
+    pub master_speed: f32,
+    /// Speak when a session the Master follows finishes or asks for approval.
+    #[serde(default = "default_notifications")]
+    pub master_announce: bool,
+    /// Daily cap of the Master's own tokens (0 = none).
+    #[serde(default = "default_master_cap")]
+    pub master_daily_cap: u64,
+    /// `(day, tokens)` spent by the Master that day.
+    #[serde(default)]
+    pub master_usage: (String, u64),
 }
 
 impl Default for Settings {
@@ -59,6 +88,12 @@ impl Default for Settings {
             verify_disabled: false,
             verify_commands: HashMap::new(),
             notifications: true,
+            master_model: default_master_model(),
+            master_voice: None,
+            master_speed: 1.0,
+            master_announce: true,
+            master_daily_cap: crate::master::DEFAULT_CAP,
+            master_usage: (String::new(), 0),
         }
     }
 }
@@ -101,7 +136,30 @@ fn sanitize(mut settings: Settings) -> Settings {
     for cmd in settings.verify_commands.values_mut() {
         *cmd = cmd.trim().to_string();
     }
+    if !crate::master::MODELS.iter().any(|m| m.id == settings.master_model) {
+        settings.master_model = default_master_model();
+    }
+    if !settings.master_speed.is_finite() || !(0.5..=2.5).contains(&settings.master_speed) {
+        settings.master_speed = 1.0;
+    }
     settings
+}
+
+/// Master tokens spent `today` (0 when the saved day is another one).
+pub fn master_tokens_today(today: &str) -> u64 {
+    saved()
+        .read()
+        .ok()
+        .filter(|s| s.master_usage.0 == today)
+        .map(|s| s.master_usage.1)
+        .unwrap_or(0)
+}
+
+/// Add `tokens` to today's Master counter and persist.
+pub fn add_master_tokens(today: &str, tokens: u64) {
+    let cur = current();
+    let base = if cur.master_usage.0 == today { cur.master_usage.1 } else { 0 };
+    persist(Settings { master_usage: (today.to_string(), base + tokens), ..cur });
 }
 
 pub fn verify_disabled() -> bool {
@@ -356,6 +414,33 @@ mod tests {
         assert_eq!(loaded.verify_commands.get("/tmp/proj").map(String::as_str), Some("cargo test --lib"));
         assert!(!loaded.verify_commands.contains_key("/tmp/empty"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn master_defaults_and_sanitizing() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"chat_alpha":0.4}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.master_model, "haiku");
+        assert_eq!(loaded.master_speed, 1.0);
+        assert!(loaded.master_announce);
+        assert_eq!(loaded.master_daily_cap, 50_000);
+        assert_eq!(loaded.master_voice, None);
+        std::fs::write(&path, br#"{"master_model":"gpt","master_speed":9.0,"master_voice":"Thomas"}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.master_model, "haiku");
+        assert_eq!(loaded.master_speed, 1.0);
+        assert_eq!(loaded.master_voice.as_deref(), Some("Thomas"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn master_tokens_reset_on_a_new_day() {
+        let _guard = test_lock();
+        set_runtime(Settings { master_usage: ("2026-12-20".into(), 900), ..Settings::default() });
+        assert_eq!(master_tokens_today("2026-12-20"), 900);
+        assert_eq!(master_tokens_today("2026-12-21"), 0);
+        set_runtime(Settings::default());
     }
 
     #[test]

@@ -17,6 +17,8 @@ mod env;
 mod git;
 mod history;
 mod logos;
+mod master;
+mod master_panel;
 mod messages;
 mod mission;
 mod notify;
@@ -38,13 +40,14 @@ mod ui;
 mod usage;
 mod usage_sync;
 mod verify;
+mod voice;
 mod workspace;
 
 use gpui_kit::*;
 
 use workspace::{
     CycleEffort, FocusPane1, FocusPane2, FocusPane3, FocusPane4, JumpAttention, NewClaude, NewCodex, OpenModelSwitcher,
-    OpenSettings, Quit, ToggleChanges, ToggleMissionControl, TogglePalette, ToggleSidebar, Workspace,
+    OpenSettings, Quit, ToggleChanges, ToggleMaster, ToggleMissionControl, TogglePalette, ToggleSidebar, Workspace,
 };
 
 fn main() {
@@ -69,6 +72,7 @@ fn main() {
             KeyBinding::new("cmd-k", TogglePalette, None),
             KeyBinding::new("cmd-j", JumpAttention, None),
             KeyBinding::new("cmd-shift-j", ToggleMissionControl, None),
+            KeyBinding::new("cmd-shift-m", ToggleMaster, None),
             KeyBinding::new("cmd-n", NewClaude, None),
             KeyBinding::new("cmd-shift-n", NewCodex, None),
             KeyBinding::new("cmd-/", OpenModelSwitcher, None),
