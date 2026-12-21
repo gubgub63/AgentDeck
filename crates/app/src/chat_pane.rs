@@ -2062,7 +2062,7 @@ impl ChatPane {
         let effort = effort_label(&self.effort);
 
         let model_pill = kind.map(|k| {
-            ui::pill_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model)
+            bubble(ui::pill_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model), self.overlay == ComposerOverlay::Model)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.toggle_model_popover(cx);
                     cx.stop_propagation();
@@ -2119,8 +2119,11 @@ impl ChatPane {
             }))
         });
         let perm = composer_menu::permission_choice(self.permission);
-        let perm_pill = ui::pill_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission)
-            .text_color(permission_tint(self.permission))
+        let perm_pill = bubble(
+            ui::pill_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission),
+            self.overlay == ComposerOverlay::Permission,
+        )
+        .text_color(permission_tint(self.permission))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.toggle_permission_popover(cx);
                 cx.stop_propagation();
@@ -2159,11 +2162,11 @@ impl ChatPane {
             div()
                 .id(("send", self.index))
                 .bg(theme::white(0.05))
-                .child(icon("arrow-up").size_3p5().text_color(theme::text_faint()))
+                .child(icon("arrow-up").size_4().text_color(theme::text_faint()))
         }
-        .size(px(24.))
+        .size(px(32.))
         .flex_none()
-        .rounded(px(theme::RADIUS_CONTROL))
+        .rounded_full()
         .h_flex()
         .items_center()
         .justify_center();
@@ -2173,17 +2176,18 @@ impl ChatPane {
             .id(("mic", self.index))
             .tooltip(ui::tip(if listening { "Stop dictation" } else { "Dictate" }))
             .cursor_pointer()
-            .size(px(24.))
+            .size(px(28.))
+            .m(px(2.))
             .flex_none()
-            .rounded(px(theme::RADIUS_CONTROL))
+            .rounded_full()
             .h_flex()
             .items_center()
             .justify_center()
-            .text_color(if listening { theme::on_primary() } else { theme::text_faint() })
+            .text_color(if listening { theme::on_primary() } else { theme::text_muted() })
             .when(listening, |d| d.bg(theme::red()))
             .when(!listening, |d| d.hover(|d| d.bg(theme::bg_hover()).text_color(theme::text())))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)))
-            .child(icon("mic").size_3p5());
+            .child(icon("mic").size_4());
 
         let blocked = match &self.dictation {
             Dictation::Blocked { message } => Some(message.clone()),
@@ -2196,70 +2200,76 @@ impl ChatPane {
             .map(|w| w.branch.clone())
             .or_else(|| self.project.as_ref().map(|p| p.name.clone()))
             .unwrap_or_default();
-        let field = div()
+        // Context bubbles above the bar: project on the left, model and permissions on the right.
+        let bubbles = div()
             .w_full()
-            .v_flex()
-            .gap_0p5()
-            .pl(px(12.))
-            .pr(px(6.))
-            .pt(px(7.))
-            .pb(px(5.))
-            .rounded(px(theme::RADIUS_COMPOSER))
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_1()
+            .child(
+                div().min_w_0().flex_1().h_flex().items_center().when(!project_name.is_empty(), |d| {
+                    d.child(
+                        bubble(div().h_flex().items_center().gap_1().h(px(22.)).px_1p5(), false)
+                            .max_w_full()
+                            .text_size(px(theme::TEXT_SMALL))
+                            .text_color(theme::text_faint())
+                            .child(icon("folder").size_3().flex_none())
+                            .child(div().min_w_0().truncate().child(project_name)),
+                    )
+                }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .when(listening, |d| {
+                        d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Listening"))
+                    })
+                    .children(context_pill)
+                    .children(model_pill)
+                    .child(perm_pill),
+            );
+
+        // Same pill as the Master composer: dictation on the left, round send/stop on the right.
+        let pill = div()
+            .w_full()
+            .min_h(px(48.))
+            .p(px(8.))
+            .rounded(px(24.))
             .bg(theme::composer_fill())
             .border_1()
             .border_color(if self.focused { theme::border_strong() } else { theme::border() })
             .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
-            .children(image_chips)
-            .child(div().w_full().min_h(px(22.)).child(Textarea::new(&self.input).appearance(false).bordered(false)))
-            .when_some(blocked, |d, message| {
-                d.child(
-                    div()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::red())
-                        .child(message),
-                )
-            })
+            .h_flex()
+            .items_end()
+            .gap_1()
+            .child(mic)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(32.))
                     .h_flex()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .h(px(24.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(11.5))
-                            .text_color(theme::text_faint())
-                            .child(icon("folder").size_3().flex_none())
-                            .child(div().min_w_0().truncate().child(project_name)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .h_flex()
-                            .items_center()
-                            .gap_0p5()
-                            .children(context_pill)
-                            .children(model_pill)
-                            .child(perm_pill)
-                            .when(listening, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(theme::red())
-                                        .child("Listening"),
-                                )
-                            })
-                            .child(mic)
-                            .child(button),
-                    ),
-            );
+                    .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+            )
+            .child(button);
+
+        let field = div()
+            .w_full()
+            .v_flex()
+            .gap(px(6.))
+            .child(bubbles)
+            .children(image_chips.map(|chips| chips.px_1()))
+            .child(pill)
+            .when_some(blocked, |d, message| {
+                d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
+            });
 
         let menu = self.menu(window, cx).map(|(token, state)| {
             let pane = cx.entity().downgrade();
@@ -2301,7 +2311,11 @@ impl ChatPane {
         )
     }
 }
-
+/// Rounded chip in the composer fill, used for the context bubbles above the bar.
+fn bubble<E: Styled>(el: E, active: bool) -> E {
+    let el = el.rounded_full().border_1();
+    if active { el } else { el.bg(theme::composer_fill()).border_color(theme::border()) }
+}
 
 fn permission_tint(level: PermissionLevel) -> Hsla {
     match level {
