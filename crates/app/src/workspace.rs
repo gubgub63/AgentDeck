@@ -194,7 +194,12 @@ impl Workspace {
                 PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
                 PaneEvent::GitDirty => this.reload_changes(cx),
                 PaneEvent::UserTurn => this.arm_verify(cx),
-                PaneEvent::TurnCompleted => this.on_turn_completed(cx),
+                PaneEvent::TurnCompleted => {
+                    // The turn's file changes are known now: refresh the stored summary.
+                    this.remember_pane_conversation(pane, cx);
+                    this.reload_all(cx);
+                    this.on_turn_completed(cx);
+                }
                 PaneEvent::Login(kind) => this.run_auth(*kind, AuthAction::Login, Some(pane.downgrade()), window, cx),
                 PaneEvent::Logout(kind) => this.run_auth(*kind, AuthAction::Logout, Some(pane.downgrade()), window, cx),
                 PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),

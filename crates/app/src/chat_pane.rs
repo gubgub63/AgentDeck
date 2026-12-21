@@ -164,6 +164,10 @@ pub struct ChatPane {
     dictation_pump: Option<Task<()>>,
     /// Working-tree snapshots taken immediately before each live user turn.
     pub(crate) checkpoints: HashMap<usize, crate::checkpoint::Checkpoint>,
+    /// Working tree when this run of the session got its first user turn (summary baseline).
+    session_baseline: Option<crate::checkpoint::Checkpoint>,
+    /// Summary stored for the resumed conversation, kept while this run changes nothing.
+    prior_summary: Option<agentdeck_store::SessionSummary>,
     /// Inline editor for a sent user message (`None` when idle).
     pub(crate) user_edit: Option<crate::user_message::UserEdit>,
     pub(crate) edit_input: Entity<TextareaState>,
@@ -277,6 +281,8 @@ impl ChatPane {
             dictation_gen: 0,
             dictation_pump: None,
             checkpoints: HashMap::new(),
+            session_baseline: None,
+            prior_summary: None,
             user_edit: None,
             edit_input,
             _edit_sub: edit_sub,
@@ -316,8 +322,24 @@ impl ChatPane {
             title: self.title(),
             updated_at_ms: self.last_activity_ms.unwrap_or_else(crate::usage::now_ms),
             source: PathBuf::new(),
-            summary: None,
+            summary: self.session_summary(),
         })
+    }
+
+    /// Files this run of the session changed, or the stored summary when it changed none.
+    /// `None` when the working tree cannot be compared (no git, no turn sent yet).
+    fn session_summary(&self) -> Option<agentdeck_store::SessionSummary> {
+        let baseline = self.session_baseline.as_ref()?;
+        let cwd = self.session_cwd()?;
+        let last_reply = self.transcript.items.iter().rev().find_map(|i| match i {
+            Item::Assistant(t) => Some(t.as_str()),
+            _ => None,
+        });
+        let current = crate::summary::compute(&cwd, baseline, last_reply);
+        match (current, &self.prior_summary) {
+            (Some(s), Some(prior)) if s.files.is_empty() => Some(prior.clone()),
+            (current, prior) => current.or_else(|| prior.clone()),
+        }
     }
 
     /// Last visible line of this session, for Mission Control and notifications.
@@ -410,6 +432,8 @@ impl ChatPane {
         self.shutdown();
         self.transcript = Transcript::default();
         self.worktree = worktree;
+        self.session_baseline = None;
+        self.prior_summary = conversation.as_ref().and_then(|c| c.summary.clone());
         self.refresh_worktree_stat();
         self.transcript.model = settings::resolve_session_model(kind, model.as_deref(), conversation.is_some());
         self.conv_gen = self.conv_gen.wrapping_add(1);
@@ -783,6 +807,9 @@ impl ChatPane {
     fn record_user_turn(&mut self, text: String, cx: &mut Context<Self>) {
         let ckpt = self.session_cwd().and_then(|cwd| crate::checkpoint::capture(&cwd));
         self.transcript.push_user(text);
+        if self.session_baseline.is_none() {
+            self.session_baseline = ckpt.clone();
+        }
         if let Some(ckpt) = ckpt {
             let ix = self.transcript.items.len().saturating_sub(1);
             self.checkpoints.insert(ix, ckpt);
@@ -1256,6 +1283,8 @@ impl ChatPane {
         self.project = None;
         self.worktree = None;
         self.worktree_stat = DiffStat::default();
+        self.session_baseline = None;
+        self.prior_summary = None;
         self.conv_id = None;
         self.last_activity_ms = None;
         self.completions = None;
