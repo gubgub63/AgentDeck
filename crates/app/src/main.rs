@@ -31,6 +31,7 @@ mod settings;
 mod speech_stub;
 mod sidebar;
 mod slash;
+mod summary;
 mod theme;
 mod transcript;
 mod user_message;
