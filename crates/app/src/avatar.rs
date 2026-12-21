@@ -12,6 +12,8 @@ use gpui_kit::*;
 use crate::attention::{self, AttentionState};
 
 pub const AVATAR_SIZE: f32 = 38.0;
+/// Compact size of the live-activity avatar beside the chat status line.
+pub const ACTIVITY_AVATAR_SIZE: f32 = 19.0;
 /// Eye fill, readable on both the dark (#161513) and light (#FCFBF9) themes.
 pub const EYE_COLOR: u32 = 0x191614;
 
@@ -383,6 +385,18 @@ impl Default for AvatarPose {
     }
 }
 
+/// Gentle working pose: a small tilt and a glance, still no spin.
+pub fn working_activity_pose() -> AvatarPose {
+    AvatarPose {
+        look_dx: 1.4,
+        look_dy: -0.8,
+        tilt_deg: 7.0,
+        yaw: REST_YAW - 0.06,
+        pitch: REST_PITCH + 0.04,
+        ..AvatarPose::default()
+    }
+}
+
 /// Pseudo-random blink interval in `[BLINK_MIN_MS, BLINK_MAX_MS]`, from FNV-1a over key + count.
 fn blink_interval_ms(key: &str, count: u64) -> u64 {
     let mut bytes = Vec::with_capacity(key.len() + 8);
@@ -666,30 +680,36 @@ fn cue_color(cue: AvatarCue) -> Option<Hsla> {
 
 /// 38×38 px flat avatar painted on the GPU (no SVG, no bitmap).
 pub fn render(kind: AvatarKind, pose: AvatarPose, cue: AvatarCue) -> impl IntoElement {
+    render_at(kind, pose, cue, AVATAR_SIZE)
+}
+
+/// Same avatar, painted into a `size`×`size` box.
+pub fn render_at(kind: AvatarKind, pose: AvatarPose, cue: AvatarCue, size: f32) -> impl IntoElement {
+    let scale = size / AVATAR_SIZE;
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
             let origin = bounds.origin;
             if cue == AvatarCue::NeedsApproval {
                 let amber: Hsla = rgb(0xE8A04A).into();
-                paint_ring(origin, (AVATAR_SIZE / 2.0, AVATAR_SIZE / 2.0), AVATAR_SIZE * 0.50, amber, window);
+                paint_ring(origin, (size / 2.0, size / 2.0), size * 0.50, amber, window);
             }
             let body: Hsla = rgb(kind.hex()).into();
-            for poly in body_polygons(kind, AVATAR_SIZE, &pose) {
+            for poly in body_polygons(kind, size, &pose) {
                 paint_polygon(&poly, origin, body, window);
             }
             let eye: Hsla = rgb(EYE_COLOR).into();
-            for poly in eye_polygons(kind, AVATAR_SIZE, &pose) {
+            for poly in eye_polygons(kind, size, &pose) {
                 paint_polygon(&poly, origin, eye, window);
             }
             if let Some(color) = cue_color(cue) {
                 // Working: smaller, quieter dot. Attention states: crisp corner mark.
-                let r = if cue == AvatarCue::Working { 2.2 } else { 3.2 };
-                paint_circle(origin, (AVATAR_SIZE - 5.0, AVATAR_SIZE - 5.0), r, color, window);
+                let r = if cue == AvatarCue::Working { 2.2 * scale } else { 3.2 * scale };
+                paint_circle(origin, (size - 5.0 * scale, size - 5.0 * scale), r, color, window);
             }
         },
     )
-    .size(px(AVATAR_SIZE))
+    .size(px(size))
     .flex_none()
 }
 
@@ -1023,5 +1043,16 @@ mod tests {
         let p = st.pose(now);
         assert_eq!((p.yaw, p.pitch), (REST_YAW, REST_PITCH));
         assert!(!st.advance(now + 16, 16.0));
+    }
+
+    #[core::prelude::v1::test]
+    fn activity_pose_tilts_while_working_and_stays_flat_when_idle() {
+        let idle = AvatarPose::default();
+        assert_eq!(idle.tilt_deg, 0.0);
+        assert_eq!((idle.look_dx, idle.look_dy), (0.0, 0.0));
+        let working = working_activity_pose();
+        assert!(working.tilt_deg != 0.0);
+        assert!(working.look_dx != 0.0 && working.look_dy != 0.0);
+        assert_eq!(ACTIVITY_AVATAR_SIZE, 19.0);
     }
 }

@@ -253,6 +253,18 @@ impl Transcript {
         self.status = Status::Working;
     }
 
+    /// Drop `items[ix..]` and any in-flight stream so an edited user turn can restart.
+    pub fn truncate_from(&mut self, ix: usize) {
+        if ix < self.items.len() {
+            self.items.truncate(ix);
+        }
+        self.streaming.clear();
+        self.turn_open = false;
+        if !matches!(self.status, Status::Empty | Status::Starting | Status::Exited) {
+            self.status = Status::Idle;
+        }
+    }
+
     /// Append a bash run. Does not change transcript status.
     pub fn push_bash(&mut self, mut run: BashRun) {
         run.after_cli_items = cli_item_count(&self.items);
@@ -580,6 +592,24 @@ pub fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_from_drops_the_edited_turn_and_later_items() {
+        let mut t = Transcript::default();
+        t.push_user("keep".into());
+        t.apply(AgentEvent::AssistantMessage { text: "kept reply".into() });
+        t.push_user("edit me\nsecond line".into());
+        t.apply(AgentEvent::AssistantMessage { text: "later".into() });
+        t.streaming = "partial".into();
+        t.truncate_from(2);
+        assert_eq!(t.items.len(), 2);
+        match &t.items[0] {
+            Item::User(text) => assert_eq!(text, "keep"),
+            other => panic!("expected kept user turn, got {other:?}"),
+        }
+        assert!(t.streaming.is_empty());
+        assert_eq!(t.status, Status::Idle);
+    }
 
     #[test]
     fn edit_delta_ignores_unchanged_lines() {
