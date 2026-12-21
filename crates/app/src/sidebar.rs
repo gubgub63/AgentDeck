@@ -484,16 +484,13 @@ fn worktree_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
 
 /// Open the Single-CLI Arena sheet from the sidebar.
 fn arena_row(cx: &mut Context<Workspace>) -> impl IntoElement {
-    div()
+    action_row("columns-2")
         .id("sidebar-arena")
-        .child(
-            action_row("columns-2")
-                .w_full()
-                .cursor_pointer()
-                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-                .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx)))
-                .child("Arena"),
-        )
+        .w_full()
+        .cursor_pointer()
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+        .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx)))
+        .child("Arena")
 }
 
 /// Compact queue of sessions that need the user. Hidden when nothing needs attention.

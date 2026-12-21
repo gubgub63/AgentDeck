@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use speech::{AuthorizationStatus, SpeechError, SpeechRecognizer};
 #[cfg(not(target_os = "macos"))]
-use crate::speech_stub::{AuthorizationStatus, SpeechError};
+use crate::speech_stub::{AuthorizationStatus, SpeechError, SpeechRecognizer};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
@@ -79,46 +79,31 @@ pub fn spoken_update(transcript: &str) -> Result<&str, String> {
 }
 
 pub fn authorize() -> Result<(), String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        return Err(RECOGNIZER_UNAVAILABLE.into());
+    let mut status = SpeechRecognizer::authorization_status();
+    if let Some(message) = blocked_from_auth(status) {
+        return Err(message);
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut status = SpeechRecognizer::authorization_status();
-        if let Some(message) = blocked_from_auth(status) {
-            return Err(message);
-        }
-        if !status.is_authorized() {
-            status = SpeechRecognizer::request_authorization().map_err(|e| blocked_from_error(&e))?;
-        }
-        if let Some(message) = blocked_from_auth(status) {
-            return Err(message);
-        }
-        if !status.is_authorized() {
-            return Err(SPEECH_DENIED.into());
-        }
-        Ok(())
+    if !status.is_authorized() {
+        status = SpeechRecognizer::request_authorization().map_err(|e| blocked_from_error(&e))?;
     }
+    if let Some(message) = blocked_from_auth(status) {
+        return Err(message);
+    }
+    if !status.is_authorized() {
+        return Err(SPEECH_DENIED.into());
+    }
+    Ok(())
 }
 
 pub fn start_live(tx: UnboundedSender<LiveUpdate>) -> Result<LiveRecognition, String> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = tx;
+    let recognizer = SpeechRecognizer::new();
+    if !recognizer.is_available() {
         return Err(RECOGNIZER_UNAVAILABLE.into());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let recognizer = SpeechRecognizer::new();
-        if !recognizer.is_available() {
-            return Err(RECOGNIZER_UNAVAILABLE.into());
-        }
-        LiveRecognition::start_accumulated(&recognizer, move |update| {
-            let _ = tx.send(update);
-        })
-        .map_err(|e| blocked_from_error(&e))
-    }
+    LiveRecognition::start_accumulated(&recognizer, move |update| {
+        let _ = tx.send(update);
+    })
+    .map_err(|e| blocked_from_error(&e))
 }
 
 #[cfg(test)]
