@@ -727,11 +727,39 @@ impl ChatPane {
 
     /// Keep the dropped files that are supported images (deduplicated).
     fn handle_external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.add_image_paths(paths.paths(), cx);
+    }
+
+    /// A new conversation with nothing in it yet: the composer sits centered.
+    fn is_fresh_chat(&self) -> bool {
+        self.kind.is_some() && self.history_ready && self.transcript.items.is_empty() && !self.is_busy()
+    }
+
+    /// "+" in the composer: pick images to attach.
+    fn pick_images(&mut self, cx: &mut Context<Self>) {
+        if self.kind.is_none() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Joindre".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                this.update(cx, |this, cx| this.add_image_paths(&paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn add_image_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         if self.kind.is_none() {
             return;
         }
         let mut added = false;
-        for path in paths.paths() {
+        for path in paths {
             let Some(media_type) = image_media_type(path) else { continue };
             if self.pending_images.iter().any(|i| i.path == *path) {
                 continue;
@@ -2075,15 +2103,46 @@ impl ChatPane {
             .unwrap_or_else(|| "Model".into());
         let effort = effort_label(&self.effort);
 
-        let model_pill = kind.map(|k| {
-            bubble(ui::pill_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model), self.overlay == ComposerOverlay::Model)
+        let model_open = self.overlay == ComposerOverlay::Model;
+        // Model · effort, right side of the context row above the bubble.
+        let model_btn = kind.map(|_| {
+            div()
+                .id(("model-pill", self.index))
+                .flex_none()
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .h(px(24.))
+                .px_1p5()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .text_size(px(theme::TEXT_SMALL))
+                .when(model_open, |d| d.bg(theme::bg_selected()))
+                .hover(|d| d.bg(theme::bg_hover()))
+                .tooltip(ui::tip("Modèle et effort  ⌘/"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.toggle_model_popover(cx);
                     cx.stop_propagation();
                 }))
-                .child(ui::agent_logo(k, 14.))
-                .child(format!("{model_name} · {effort}"))
+                .child(div().text_color(theme::text()).child(capitalize(&model_name)))
+                .child(div().text_color(theme::text_faint()).child(effort))
+                .child(icon("chevron-down").size_3().text_color(theme::text_faint()))
         });
+        let attach = div()
+            .id(("attach", self.index))
+            .flex_none()
+            .size(px(28.))
+            .rounded_full()
+            .h_flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(theme::text_muted())
+            .bg(theme::white(0.05))
+            .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+            .tooltip(ui::tip("Joindre une image"))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_images(cx)))
+            .child(icon("plus").size_4());
         let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
             let label = c.token_label();
             let tip = format!("{} tokens", c.used_tokens);
@@ -2133,17 +2192,15 @@ impl ChatPane {
             }))
         });
         let perm = composer_menu::permission_choice(self.permission);
-        let perm_pill = bubble(
-            ui::pill_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission),
-            self.overlay == ComposerOverlay::Permission,
-        )
-        .text_color(permission_tint(self.permission))
+        let perm_pill = meta_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission)
+            .text_color(permission_tint(self.permission))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.toggle_permission_popover(cx);
                 cx.stop_propagation();
             }))
             .child(icon(perm.icon).size_3p5())
-            .child(perm.label);
+            .child(perm.label)
+            .child(icon("chevron-down").size_3().text_color(theme::text_faint()));
 
         let button = if bash_line {
             div()
@@ -2208,31 +2265,39 @@ impl ChatPane {
             _ => None,
         };
 
-        let project_name = self
-            .worktree
-            .as_ref()
-            .map(|w| w.branch.clone())
-            .or_else(|| self.project.as_ref().map(|p| p.name.clone()))
-            .unwrap_or_default();
-        // Context bubbles above the bar: project on the left, model and permissions on the right.
-        let bubbles = div()
+        let project_name = self.project.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        let branch = self.worktree.as_ref().map(|w| w.branch.clone());
+        // Context row above the bubble: project, branch, permission mode; live info on the right.
+        let context_row = div()
             .w_full()
             .h_flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .px_1()
             .child(
-                div().min_w_0().flex_1().h_flex().items_center().when(!project_name.is_empty(), |d| {
-                    d.child(
-                        bubble(div().h_flex().items_center().gap_1().h(px(22.)).px_1p5(), false)
-                            .max_w_full()
-                            .text_size(px(theme::TEXT_SMALL))
-                            .text_color(theme::text_faint())
-                            .child(icon("folder").size_3().flex_none())
-                            .child(div().min_w_0().truncate().child(project_name)),
-                    )
-                }),
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .when(!project_name.is_empty(), |d| {
+                        d.child(
+                            meta_button(("ctx-project", self.index), false)
+                                .min_w_0()
+                                .child(icon("folder").size_3p5().flex_none())
+                                .child(div().min_w_0().truncate().child(project_name)),
+                        )
+                    })
+                    .when_some(branch, |d, b| {
+                        d.child(
+                            meta_button(("ctx-branch", self.index), false)
+                                .min_w_0()
+                                .child(icon("git-branch").size_3p5().flex_none())
+                                .child(div().min_w_0().truncate().child(b)),
+                        )
+                    })
+                    .child(perm_pill),
             )
             .child(
                 div()
@@ -2241,45 +2306,51 @@ impl ChatPane {
                     .items_center()
                     .gap_1()
                     .when(listening, |d| {
-                        d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Listening"))
+                        d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Écoute…"))
                     })
                     .children(context_pill)
-                    .children(model_pill)
-                    .child(perm_pill),
+                    .children(model_btn),
             );
 
-        // Same pill as the Master composer: dictation on the left, round send/stop on the right.
+        // Input bubble on one line: attach, text, dictation, send. Grows only with the text.
         let pill = div()
             .w_full()
-            .min_h(px(48.))
+            .v_flex()
+            .gap_1()
             .p(px(8.))
-            .rounded(px(24.))
+            .rounded(px(22.))
             .bg(theme::composer_fill())
             .border_1()
             .border_color(if self.focused { theme::border_strong() } else { theme::border() })
+            .shadow_md()
             .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
-            .h_flex()
-            .items_end()
-            .gap_1()
-            .child(mic)
+            .children(image_chips.map(|chips| chips.px_1()))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(32.))
+                    .w_full()
                     .h_flex()
-                    .items_center()
-                    .child(Textarea::new(&self.input).appearance(false).bordered(false)),
-            )
-            .child(button);
+                    .items_end()
+                    .gap_1()
+                    .child(attach.m(px(2.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(32.))
+                            .h_flex()
+                            .items_center()
+                            .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+                    )
+                    .child(mic)
+                    .child(button),
+            );
 
         let field = div()
             .w_full()
             .v_flex()
             .gap(px(6.))
-            .child(bubbles)
-            .children(image_chips.map(|chips| chips.px_1()))
+            .child(context_row)
             .child(pill)
             .when_some(blocked, |d, message| {
                 d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
@@ -2325,10 +2396,26 @@ impl ChatPane {
         )
     }
 }
-/// Rounded chip in the composer fill, used for the context bubbles above the bar.
-fn bubble<E: Styled>(el: E, active: bool) -> E {
-    let el = el.rounded_full().border_1();
-    if active { el } else { el.bg(theme::composer_fill()).border_color(theme::border()) }
+/// Borderless text button of the context row above the composer.
+fn meta_button(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h_flex()
+        .items_center()
+        .gap_1()
+        .h(px(24.))
+        .px_1p5()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .cursor_pointer()
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(theme::text_muted())
+        .when(active, |d| d.bg(theme::bg_selected()).text_color(theme::text()))
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn permission_tint(level: PermissionLevel) -> Hsla {
@@ -2490,7 +2577,27 @@ impl Render for ChatPane {
                         .bg(self.kind.map(|k| theme::agent_color(k).opacity(0.65)).unwrap_or(theme::border_strong())),
                 )
             })
-            .child(if has_session {
+            .child(if self.is_fresh_chat() {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .v_flex()
+                    .justify_center()
+                    .pb(px(72.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .justify_center()
+                            .pb_5()
+                            .font_family("Georgia")
+                            .text_size(px(30.))
+                            .text_color(theme::text())
+                            .child("Quoi de prévu ?"),
+                    )
+                    .child(self.render_composer(window, cx))
+                    .into_any_element()
+            } else if has_session {
                 div()
                     .flex_1()
                     .min_h_0()

@@ -732,7 +732,7 @@ impl ChatPane {
                         shown_text.clone(),
                     ))
             });
-            div().v_flex().items_end().gap_1().children(thumbs).children(bubble).into_any_element()
+            div().w_full().v_flex().items_end().gap_1().children(thumbs).children(bubble).into_any_element()
         };
 
         let copy_icon = if copied { "check" } else { "copy" };
