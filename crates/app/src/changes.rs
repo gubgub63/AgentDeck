@@ -254,6 +254,30 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(div().h(px(34.)).px_2p5().flex_none().border_b_1().border_color(theme::border()).child(filter_bar))
         .child(body)
         .when(st.comment_target.is_some(), |d| d.child(comment_editor(ws, cx)))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .h(px(34.))
+                .px_3()
+                .flex_none()
+                .border_t_1()
+                .border_color(theme::border())
+                .child(
+                    ui::icon_button("chg-audit-footer", "scan-search", "Audit diff in fresh session")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let pane = this.panes[this.focused].clone();
+                            this.begin_interrogate(pane, window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child("Audit diff in fresh session"),
+                ),
+        )
         .when(note_count > 0, |d| {
             d.child(
                 div()

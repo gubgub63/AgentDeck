@@ -8,7 +8,10 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::arena_state::{can_launch, candidate_label, modal_phase, outside_click_closes_modal, winner_for, ArenaModalPhase};
+use super::arena_state::{
+    can_launch, candidate_label, modal_phase, outside_click_closes_modal, winner_for, ArenaModalPhase,
+    INTERROGATE_MODAL_MAX_W, INTERROGATE_SUBTITLE,
+};
 
 pub use super::arena_state::{clamp_candidate_count, escape_closes_modal, launch_blocked_reason, secondary_cli_available};
 use crate::theme;
@@ -689,7 +692,8 @@ fn interrogate_center(pick: AgentKind, cx: &mut Context<Workspace>) -> impl Into
     div()
         .absolute()
         .inset_0()
-        .px_4()
+        .px_6()
+        .py_6()
         .h_flex()
         .items_center()
         .justify_center()
@@ -704,7 +708,7 @@ fn interrogate_card(pick: AgentKind, cx: &mut Context<Workspace>) -> impl IntoEl
     }
     div()
         .w_full()
-        .max_w(px(400.))
+        .max_w(px(INTERROGATE_MODAL_MAX_W))
         .v_flex()
         .rounded(px(theme::RADIUS_COMPOSER))
         .bg(theme::bg_raised())
@@ -732,15 +736,23 @@ fn interrogate_header(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .v_flex()
                 .gap_1()
                 .flex_1()
+                .min_w_0()
                 .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Interrogate"))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_muted())
-                        .child("Audit this diff in a fresh session. The prompt stays visible and editable."),
+                        .child(INTERROGATE_SUBTITLE),
                 ),
         )
-        .child(ui::icon_button("interrogate-close", "x", "Close  Esc").on_click(cx.listener(|this, _, _, cx| this.close_interrogate_pick(cx))))
+        .child(
+            div()
+                .flex_none()
+                .child(ui::icon_button("interrogate-close", "x", "Close  Esc").on_click(cx.listener(|this, _, _, cx| this.close_interrogate_pick(cx)))),
+        )
 }
 
 fn interrogate_choice(kind: AgentKind, active: bool, cx: &mut Context<Workspace>) -> impl IntoElement {

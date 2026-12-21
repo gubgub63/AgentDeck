@@ -81,8 +81,6 @@ pub enum PaneEvent {
     ApplyWorktree,
     /// Remove the pane worktree.
     CleanupWorktree,
-    /// Prefill a fresh-session diff audit (user still sends explicitly).
-    Interrogate,
     /// Open the Arena setup overlay.
     OpenArena,
 }
@@ -306,7 +304,7 @@ impl ChatPane {
             .unwrap_or_default()
     }
 
-    fn can_interrogate(&self) -> bool {
+    pub(crate) fn can_interrogate(&self) -> bool {
         self.kind.is_some()
             && matches!(self.transcript.status, Status::Idle | Status::Exited | Status::Error)
             && self.transcript.items.iter().any(|i| matches!(i, Item::User(_) | Item::Assistant(_)))
@@ -2112,23 +2110,6 @@ impl ChatPane {
                             .child(button),
                     ),
             )
-            .when(self.can_interrogate(), |d| {
-                d.child(
-                    div()
-                        .id(("audit-diff", self.index))
-                        .h_flex()
-                        .items_center()
-                        .gap_1()
-                        .pt_1()
-                        .cursor_pointer()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .hover(|d| d.text_color(theme::text()))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Interrogate)))
-                        .child(icon("git-compare").size_3p5())
-                        .child("Audit diff in fresh session"),
-                )
-            })
             .child(
                 div()
                     .id(("composer-arena", self.index))

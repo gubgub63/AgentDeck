@@ -5,6 +5,10 @@ use agentdeck_core::AgentKind;
 
 pub const MIN_CANDIDATES: usize = 2;
 pub const MAX_CANDIDATES: usize = 3;
+/// Wide enough for the Interrogate subtitle to wrap instead of clipping.
+pub const INTERROGATE_MODAL_MAX_W: f32 = 520.0;
+pub const INTERROGATE_SUBTITLE: &str =
+    "Audit this diff in a fresh session. The prompt stays visible and editable.";
 
 /// Whether the Arena sheet is closed, collecting a task, or reviewing a live run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,5 +128,16 @@ mod tests {
         assert_eq!(candidate_label(2), "C");
         assert_eq!(winner_for(1), Some(Winner::B));
         assert_eq!(winner_for(3), None);
+    }
+
+    #[test]
+    fn interrogate_modal_is_wide_enough_for_the_full_subtitle() {
+        assert!(INTERROGATE_MODAL_MAX_W >= 480.0);
+        assert_eq!(
+            INTERROGATE_SUBTITLE,
+            "Audit this diff in a fresh session. The prompt stays visible and editable."
+        );
+        assert!(!INTERROGATE_SUBTITLE.contains('…'));
+        assert!(INTERROGATE_SUBTITLE.ends_with("editable."));
     }
 }

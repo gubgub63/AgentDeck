@@ -65,6 +65,18 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             ui::icon_button("open-arena", "columns-2", "Arena")
                 .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx))),
         )
+        .when(
+            ws.panes.get(ws.focused).is_some_and(|p| p.read(cx).can_interrogate()),
+            |d| {
+                d.child(
+                    ui::icon_button("audit-diff", "scan-search", "Audit diff in fresh session")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let pane = this.panes[this.focused].clone();
+                            this.begin_interrogate(pane, window, cx);
+                        })),
+                )
+            },
+        )
         .child({
             let n = ws.changes.snapshot.files.len();
             div()
