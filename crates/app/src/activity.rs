@@ -1,10 +1,129 @@
-//! Live activity label for the row under a running chat turn.
+//! Live activity of a chat: what the agent is doing right now.
 //!
 //! Pure data: maps transcript status, the in-flight tool, streaming text and
-//! subagents onto one muted line. Nothing here touches GPUI.
+//! subagents onto one [`Phase`] plus a short label. Nothing here touches GPUI.
 
 use crate::messages::tool_icon;
-use crate::session::{Item, Status, Subagent, SubagentStatus, ToolState, Transcript};
+use crate::session::{self, ApprovalState, Item, Status, Subagent, SubagentStatus, ToolState, Transcript};
+
+/// What the agent is doing, at a glance. One colour and one animation per phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// Turn in flight, nothing streamed and no tool running yet.
+    Thinking,
+    /// Reading, searching or fetching.
+    Reading,
+    /// Editing or writing files.
+    Coding,
+    /// A command, a subagent or any other tool.
+    Running,
+    /// Streaming its reply.
+    Writing,
+    /// Blocked on the user (approval).
+    Waiting,
+    /// Turn finished with a reply.
+    Done,
+    /// Turn or session failed.
+    Error,
+}
+
+impl Phase {
+    /// The agent is busy: the indicator animates.
+    pub fn is_live(self) -> bool {
+        !matches!(self, Phase::Waiting | Phase::Done | Phase::Error)
+    }
+}
+
+/// One status line: phase, human label and an optional technical detail
+/// (command, pattern, error text) shown in mono beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    pub phase: Phase,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+const DETAIL_MAX: usize = 90;
+
+/// Full status of the chat, including the resting states (waiting, done, error).
+/// `None` when there is nothing worth showing (empty, starting idle, canceled turn).
+pub fn activity(status: Status, items: &[Item], streaming: &str, subagents: &[Subagent]) -> Option<Activity> {
+    if let Some(label) = live_activity_label(status, items, streaming, subagents) {
+        let (phase, detail) = match running_tool(items) {
+            Some((name, summary)) => (tool_phase(name), tool_detail(name, summary)),
+            None if subagents.iter().any(|s| s.status == SubagentStatus::Running) => (Phase::Running, None),
+            None if !streaming.trim().is_empty() => (Phase::Writing, None),
+            None => (Phase::Thinking, None),
+        };
+        return Some(Activity { phase, label, detail });
+    }
+    match status {
+        Status::WaitingApproval => Some(Activity {
+            phase: Phase::Waiting,
+            label: "Waiting for your approval".into(),
+            detail: pending_approval_tool(items),
+        }),
+        Status::Error => Some(error_activity(items)),
+        Status::Exited if matches!(last_turn_item(items), Some(Item::Error(_))) => Some(error_activity(items)),
+        Status::Idle if matches!(last_turn_item(items), Some(Item::Assistant(_))) => {
+            Some(Activity { phase: Phase::Done, label: "Done".into(), detail: None })
+        }
+        _ => None,
+    }
+}
+
+/// Same derivation, from a transcript.
+pub fn activity_for(transcript: &Transcript) -> Option<Activity> {
+    activity(transcript.status, &transcript.items, &transcript.streaming, &transcript.subagents)
+}
+
+fn error_activity(items: &[Item]) -> Activity {
+    let detail = items.iter().rev().find_map(|i| match i {
+        Item::Error(msg) => Some(session::one_line(msg, DETAIL_MAX)),
+        _ => None,
+    });
+    Activity { phase: Phase::Error, label: "Stopped on an error".into(), detail }
+}
+
+/// Last item of the conversation that belongs to the agent turn (local `!` runs
+/// and notices are the user's own and do not end a turn).
+fn last_turn_item(items: &[Item]) -> Option<&Item> {
+    items.iter().rev().find(|i| !matches!(i, Item::Bash(_) | Item::SystemNotice(_)))
+}
+
+fn pending_approval_tool(items: &[Item]) -> Option<String> {
+    items.iter().rev().find_map(|i| match i {
+        Item::Approval { tool, state: ApprovalState::Pending, .. } if !tool.trim().is_empty() => {
+            Some(tool.trim().to_string())
+        }
+        _ => None,
+    })
+}
+
+fn is_agent_tool(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("agent") || n == "task" || n.contains("subagent")
+}
+
+pub(crate) fn tool_phase(name: &str) -> Phase {
+    if is_agent_tool(name) {
+        return Phase::Running;
+    }
+    match tool_icon(name) {
+        "file-text" | "search" | "globe" => Phase::Reading,
+        "file-pen" => Phase::Coding,
+        _ => Phase::Running,
+    }
+}
+
+/// Mono detail for tools whose label does not already name the target.
+fn tool_detail(name: &str, summary: &str) -> Option<String> {
+    if is_agent_tool(name) || matches!(tool_icon(name), "file-text" | "file-pen") {
+        return None;
+    }
+    let s = session::one_line(summary, DETAIL_MAX);
+    (!s.is_empty()).then_some(s)
+}
 
 /// Compact label for what the chat is doing, or `None` when the turn is idle.
 pub fn live_activity_label(
@@ -30,16 +149,6 @@ pub fn live_activity_label(
     Some("Thinking…".into())
 }
 
-/// Same derivation, from a transcript.
-pub fn live_activity_label_for(transcript: &Transcript) -> Option<String> {
-    live_activity_label(
-        transcript.status,
-        &transcript.items,
-        &transcript.streaming,
-        &transcript.subagents,
-    )
-}
-
 fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
     items.iter().rev().find_map(|item| match item {
         Item::Tool { name, summary, state: ToolState::Running, .. } => Some((name.as_str(), summary.as_str())),
@@ -48,8 +157,7 @@ fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
 }
 
 fn tool_activity_label(name: &str, summary: &str) -> String {
-    let n = name.to_lowercase();
-    if n.contains("agent") || n == "task" || n.contains("subagent") {
+    if is_agent_tool(name) {
         return "Running agent…".into();
     }
     match tool_icon(name) {
@@ -236,5 +344,74 @@ mod tests {
             .as_deref(),
             Some("Running agent…")
         );
+    }
+
+    fn phase(status: Status, items: &[Item], streaming: &str, subs: &[Subagent]) -> Option<Phase> {
+        activity(status, items, streaming, subs).map(|a| a.phase)
+    }
+
+    #[test]
+    fn live_phases_follow_the_label_derivation() {
+        let user = Item::User("go".into());
+        assert_eq!(phase(Status::Starting, &[], "", &[]), Some(Phase::Thinking));
+        assert_eq!(phase(Status::Working, &[user.clone()], "", &[]), Some(Phase::Thinking));
+        assert_eq!(phase(Status::Working, &[user.clone()], "Hello", &[]), Some(Phase::Writing));
+        let read = [tool("Read", "src/lib.rs", ToolState::Running)];
+        assert_eq!(phase(Status::Working, &read, "", &[]), Some(Phase::Reading));
+        let grep = [tool("Grep", "fn main", ToolState::Running)];
+        assert_eq!(phase(Status::Working, &grep, "", &[]), Some(Phase::Reading));
+        let edit = [tool("Edit", "src/main.rs", ToolState::Running)];
+        assert_eq!(phase(Status::Working, &edit, "text", &[]), Some(Phase::Coding));
+        let bash = [tool("Bash", "cargo test", ToolState::Running)];
+        assert_eq!(phase(Status::Working, &bash, "", &[]), Some(Phase::Running));
+        let agent = [tool("Agent", "explore", ToolState::Running)];
+        assert_eq!(phase(Status::Working, &agent, "", &[]), Some(Phase::Running));
+        assert_eq!(phase(Status::Idle, &[], "", &[sub(SubagentStatus::Running)]), Some(Phase::Running));
+        for p in [Phase::Thinking, Phase::Reading, Phase::Coding, Phase::Running, Phase::Writing] {
+            assert!(p.is_live(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn running_tool_detail_names_the_command_but_not_files() {
+        let bash = [tool("Bash", "cargo  test\n -p app", ToolState::Running)];
+        let a = activity(Status::Working, &bash, "", &[]).unwrap();
+        assert_eq!(a.label, "Running command…");
+        assert_eq!(a.detail.as_deref(), Some("cargo test -p app"));
+        let read = [tool("Read", "src/lib.rs", ToolState::Running)];
+        assert_eq!(activity(Status::Working, &read, "", &[]).unwrap().detail, None);
+    }
+
+    #[test]
+    fn resting_phases_waiting_done_error() {
+        let approval = Item::Approval {
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            description: "rm -rf target".into(),
+            state: ApprovalState::Pending,
+        };
+        let a = activity(Status::WaitingApproval, &[Item::User("go".into()), approval], "", &[]).unwrap();
+        assert_eq!(a.phase, Phase::Waiting);
+        assert_eq!(a.detail.as_deref(), Some("Bash"));
+        assert!(!a.phase.is_live());
+
+        let replied = [Item::User("go".into()), Item::Assistant("ok".into())];
+        assert_eq!(phase(Status::Idle, &replied, "", &[]), Some(Phase::Done));
+        // A notice or a local `!` run after the reply does not hide "done".
+        let mut noticed = replied.to_vec();
+        noticed.push(Item::SystemNotice("model switched".into()));
+        assert_eq!(phase(Status::Idle, &noticed, "", &[]), Some(Phase::Done));
+        // Canceled turn (ends on a tool) and fresh session: nothing to show.
+        let canceled = [Item::User("go".into()), tool("Read", "a.rs", ToolState::Ok)];
+        assert_eq!(phase(Status::Idle, &canceled, "", &[]), None);
+        assert_eq!(phase(Status::Idle, &[], "", &[]), None);
+        assert_eq!(phase(Status::Empty, &[], "", &[]), None);
+
+        let failed = [Item::User("go".into()), Item::Error("rate   limited".into())];
+        let e = activity(Status::Error, &failed, "", &[]).unwrap();
+        assert_eq!(e.phase, Phase::Error);
+        assert_eq!(e.detail.as_deref(), Some("rate limited"));
+        assert_eq!(phase(Status::Exited, &failed, "", &[]), Some(Phase::Error));
+        assert_eq!(phase(Status::Exited, &replied, "", &[]), None);
     }
 }
