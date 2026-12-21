@@ -62,6 +62,10 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child(div().flex_1().min_w_0().h_flex().children(header))
         .child(switcher)
         .child(
+            ui::icon_button("open-master", "audio-lines", "Master  ⌘⇧M")
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx))),
+        )
+        .child(
             ui::icon_button("open-arena", "columns-2", "Arena")
                 .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx))),
         )

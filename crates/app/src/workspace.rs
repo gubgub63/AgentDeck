@@ -34,6 +34,7 @@ use crate::history::{self, ConversationBoard};
 use crate::palette::{self, PaletteItem};
 use crate::notify::{self, NotifyGate, NotifyKind, Notifier};
 use crate::pstack::arena::{self as arena_ui, ArenaLive};
+use crate::master_panel::{self, MasterState};
 use crate::settings::{self, Settings, UserBubbleColor};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
@@ -57,6 +58,7 @@ actions!(
         CycleEffort,
         JumpAttention,
         ToggleMissionControl,
+        ToggleMaster,
         Quit
     ]
 );
@@ -155,6 +157,10 @@ pub struct Workspace {
     pub interrogate_pick: Option<AgentKind>,
     interrogate_cwd: Option<PathBuf>,
     interrogate_base: Option<String>,
+    /// The Master page replaces the pane tiles while true.
+    pub master_open: bool,
+    pub master: MasterState,
+    pub master_input: Entity<TextareaState>,
 }
 
 impl Workspace {
@@ -195,8 +201,14 @@ impl Workspace {
                 PaneEvent::OpenSettings => this.open_settings(window, cx),
                 PaneEvent::ToggleChanges => this.toggle_changes(cx),
                 PaneEvent::TurnBegan => this.on_turn_began(i, cx),
-                PaneEvent::TurnFinished { is_error } => this.on_turn_finished(i, *is_error, cx),
-                PaneEvent::ApprovalNeeded { tool } => this.on_approval_needed(i, tool, cx),
+                PaneEvent::TurnFinished { is_error } => {
+                    this.on_turn_finished(i, *is_error, cx);
+                    this.master_on_turn_finished(i, window, cx);
+                }
+                PaneEvent::ApprovalNeeded { tool } => {
+                    this.on_approval_needed(i, tool, cx);
+                    this.master_on_approval(i, tool, window, cx);
+                }
                 PaneEvent::SessionFailed => this.on_session_failed(i, cx),
                 PaneEvent::StartIsolated(kind) => {
                     this.set_focus(i, window, cx);
@@ -257,6 +269,17 @@ impl Workspace {
                 cx.notify();
             }
         }));
+        let master_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder("Demande au Master… « Ajoute un export PDF », « fais le point »")
+        });
+        subs.push(cx.subscribe_in(&master_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { shift: false, .. } => this.master_send_input(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }));
         let alpha_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -276,6 +299,10 @@ impl Workspace {
             }
         }));
 
+        // `say -v ?` once, off the UI thread, before the Master page needs it.
+        std::thread::spawn(|| {
+            crate::voice::installed();
+        });
         let mut ws = Self {
             store: data::open_store(),
             projects: Vec::new(),
@@ -332,6 +359,9 @@ impl Workspace {
             interrogate_pick: None,
             interrogate_cwd: None,
             interrogate_base: None,
+            master_open: false,
+            master: MasterState::default(),
+            master_input,
         };
         ws.apply_focus(cx);
         ws.load_projects(cx);
@@ -552,7 +582,7 @@ impl Workspace {
 
     // ---- sessions ---------------------------------------------------------------------
 
-    fn start_in_pane(
+    pub(crate) fn start_in_pane(
         &mut self,
         pane: Entity<ChatPane>,
         project_ix: usize,
@@ -573,7 +603,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn start_isolated_in_pane(
+    pub(crate) fn start_isolated_in_pane(
         &mut self,
         pane: Entity<ChatPane>,
         project_ix: usize,
@@ -597,6 +627,7 @@ impl Workspace {
 
     /// Sidebar: new session in the focused pane.
     pub fn new_session(&mut self, project_ix: usize, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.master_open = false;
         self.select(project_ix, cx);
         let pane = self.panes[self.focused].clone();
         self.start_in_pane(pane, project_ix, kind, None, window, cx);
@@ -610,6 +641,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.master_open = false;
         self.select(project_ix, cx);
         let pane = self.panes[self.focused].clone();
         self.start_isolated_in_pane(pane, project_ix, kind, window, cx);
@@ -758,6 +790,7 @@ impl Workspace {
     }
 
     pub fn start_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.master_open = false;
         let prompt = self.arena_prompt.read(cx).value().to_string();
         let has_project = self.selected.is_some();
         let is_git = self
@@ -1016,6 +1049,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.master_open = false;
         self.wink_project(project_ix, cx);
         self.select(project_ix, cx);
         let pane = self.panes[self.focused].clone();
@@ -1124,7 +1158,9 @@ impl Workspace {
     /// One state per visible project row; nothing runs once the sidebar shows no project.
     fn sync_avatars(&mut self, cx: &mut Context<Self>) {
         let ids: HashSet<String> = if self.sidebar_visible {
-            sidebar::visible_project_keys(self, cx).into_iter().collect()
+            let mut ids: HashSet<String> = sidebar::visible_project_keys(self, cx).into_iter().collect();
+            ids.insert(master_panel::AVATAR_KEY.to_string());
+            ids
         } else {
             HashSet::new()
         };
@@ -1138,7 +1174,8 @@ impl Workspace {
                 added = true;
             }
         }
-        let cues = self.project_cues(cx);
+        let mut cues = self.project_cues(cx);
+        cues.insert(master_panel::AVATAR_KEY.to_string(), self.master.cue());
         let mut cue_changed = false;
         for (id, st) in self.avatar_anim.iter_mut() {
             let cue = cues.get(id).copied().unwrap_or(AvatarCue::None);
@@ -1357,6 +1394,9 @@ impl Workspace {
 
     pub fn toggle_mission_control(&mut self, cx: &mut Context<Self>) {
         self.mission_control = !self.mission_control;
+        if self.mission_control {
+            self.master_open = false;
+        }
         if !self.mission_control {
             self.clear_unread_if_focused(self.focused);
         }
@@ -1377,6 +1417,7 @@ impl Workspace {
             return;
         }
         self.mission_control = false;
+        self.master_open = false;
         let need = attention::layout_count_for_pane(ix);
         if self.layout.count() < need {
             self.layout = match need {
@@ -1586,6 +1627,7 @@ impl Workspace {
     // ---- layout / focus ---------------------------------------------------------------
 
     pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        self.master_open = false;
         self.layout = layout;
         if self.focused >= layout.count() {
             self.focused = 0;
@@ -2126,11 +2168,36 @@ fn render_settings(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                 .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
                                 .child("Rétablir la valeur par défaut"),
                         )
+                        .child(render_master_card(cx))
                         .child(render_notifications_row(cx))
                         .child(render_user_bubble_card(cx))
                         .child(render_verify_card(ws, cx)),
                 ),
         )
+}
+
+fn render_master_card(cx: &mut Context<Workspace>) -> impl IntoElement {
+    div()
+        .mt_2()
+        .p_4()
+        .rounded(px(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(theme::border())
+        .v_flex()
+        .gap_4()
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Master vocal"))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child("L'agent principal qui lance et suit les autres. Ouvre-le avec ⌘⇧M."),
+                ),
+        )
+        .child(master_panel::settings_body(cx))
 }
 
 fn render_notifications_row(cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -2468,6 +2535,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .on_action(cx.listener(|this, _: &JumpAttention, window, cx| this.jump_attention(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleMissionControl, _, cx| this.toggle_mission_control(cx)))
+            .on_action(cx.listener(|this, _: &ToggleMaster, window, cx| this.toggle_master(window, cx)))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.usage_open {
                     this.escape_usage(cx);
@@ -2476,6 +2544,12 @@ impl Render for Workspace {
                 }
                 if this.settings_open {
                     this.close_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.master_open && this.master.popover_open {
+                    this.master.popover_open = false;
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
@@ -2539,6 +2613,8 @@ impl Render for Workspace {
             })
             .child(if self.settings_open {
                 render_settings(self, cx).into_any_element()
+            } else if self.master_open {
+                master_panel::render(self, cx).into_any_element()
             } else {
                 tiles::render(self, cx).into_any_element()
             })

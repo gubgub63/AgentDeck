@@ -142,6 +142,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .px_2()
         .pb_3()
         .flex_none()
+        .child(master_row(ws, cx))
         .child(new_chat_row(ws, cx))
         .child(
             action_row("search")
@@ -471,6 +472,91 @@ fn mission_control_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl Into
                 .when(nav.attention > 0, |d| d.child(ui::badge(nav.attention.to_string(), theme::amber())))
         })
         .child(ui::kbd("⌘⇧J"))
+}
+
+/// The Master, pinned above every action: same anatomy as a project row.
+fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    use crate::master_panel::{FeedItem, MasterStatus, AVATAR_KEY, AVATAR_KIND};
+    let m = &ws.master;
+    let active = ws.master_open;
+    let subtitle = match m.status {
+        MasterStatus::Listening => "À l'écoute…".to_string(),
+        MasterStatus::Thinking => "Prépare une consigne…".to_string(),
+        MasterStatus::Speaking => "Parle…".to_string(),
+        MasterStatus::Ready if m.pending_proposal().is_some() => "Attend ton « go »".to_string(),
+        MasterStatus::Ready => m
+            .feed
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                FeedItem::Master { text, .. } | FeedItem::From { text, .. } => {
+                    Some(crate::session::one_line(text, 60))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "Parle-lui ou écris-lui".into()),
+    };
+    let live = matches!(m.status, MasterStatus::Listening | MasterStatus::Speaking) || m.voice_mode;
+    let bounds = ws.avatar_bounds.clone();
+    div()
+        .id("sidebar-master")
+        .relative()
+        .h_flex()
+        .items_center()
+        .h(px(PROJECT_ROW_H))
+        .mb_1()
+        .py(px(9.))
+        .px(px(10.))
+        .gap(px(10.))
+        .rounded(px(theme::RADIUS_CARD))
+        .cursor_pointer()
+        .when(active, |d| d.bg(theme::bg_selected()))
+        .hover(|d| d.bg(theme::bg_hover()))
+        .on_hover(cx.listener(|this, hovered, _, cx| this.avatar_hover(AVATAR_KEY, *hovered, cx)))
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.avatar_look_at(AVATAR_KEY, ev.position, cx)))
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx)))
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .size(px(avatar::AVATAR_SIZE))
+                .child(avatar::render(AVATAR_KIND, ws.avatar_pose(AVATAR_KEY), m.cue()))
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            bounds.borrow_mut().insert(AVATAR_KEY.to_string(), b);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .v_flex()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child("Master"),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(if live { theme::text_muted() } else { theme::text_faint() })
+                        .child(subtitle),
+                ),
+        )
+        .child(if live {
+            icon("audio-lines").size_4().flex_none().text_color(theme::red()).into_any_element()
+        } else {
+            ui::kbd("⌘⇧M").into_any_element()
+        })
 }
 
 /// Isolated worktree chat for the selected project, without leaving the sidebar.
