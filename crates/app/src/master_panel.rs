@@ -3,10 +3,10 @@
 //! Local first: routing, briefings, voice in and voice out never reach a model.
 //! Only open requests make one `claude -p` call, on the model the user picked.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use agentdeck_core::AgentKind;
+use agentdeck_core::PermissionLevel;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,26 +18,14 @@ use crate::avatar::{self, AvatarCue, AvatarKind};
 use crate::call::{CallInput, CallPhase, CallSession, Speaker, Turn};
 use crate::call_audio::CallAudio;
 use crate::master_call::{Ask, CallVoice};
-use crate::master::{self, AgentLine, CallHandle, CallOutcome, MasterAction, ProjectLine, ProjectPick, Route};
+use crate::master::{self, AgentLine, CallHandle, CallOutcome, Exchange, MasterAction, Route};
+use crate::master_jobs::{Board, Job, JobId, JobState};
+use crate::master_run::{self, KnownProject};
 use crate::settings::{self, Interrupt, Settings};
 use crate::theme;
 use crate::ui::{self, icon};
 use crate::voice;
 use crate::workspace::Workspace;
-
-/// Projects the Master can see (keeps its context small).
-const MAX_PROJECTS: usize = 20;
-
-/// Local question when the Master cannot tell which project a launch targets.
-fn project_question(pick: &ProjectPick, lines: &[ProjectLine]) -> String {
-    match pick {
-        ProjectPick::Ambiguous(ixs) => {
-            let names: Vec<&str> = ixs.iter().filter_map(|i| lines.get(*i)).map(|l| l.name.as_str()).collect();
-            format!("Sur quel projet : {} ?", names.join(" ou "))
-        }
-        ProjectPick::Unknown => "Sur quel projet ? Sélectionne-le dans la barre latérale ou dis son nom.".to_string(),
-    }
-}
 
 /// Animation key of the Master avatar (sidebar row).
 pub const AVATAR_KEY: &str = "agentdeck:master";
@@ -68,20 +56,15 @@ impl MasterStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProposalState {
     Pending,
-    Done { pane: usize },
+    Done,
     Cancelled,
 }
 
 /// What an agent-side chip in the feed reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
-    Launched,
     Sent,
     Finished,
-    /// Not emitted: approvals use the card.
-    #[allow(dead_code)]
-    Waiting,
-    CallEnded,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,14 +72,16 @@ pub enum FeedItem {
     User { text: String, spoken: bool },
     /// `tokens == 0`: answered locally.
     Master { text: String, tokens: u64, model: Option<&'static str>, spoken_ms: Option<u64> },
-    /// "Message envoyé → agent".
-    Sent { pane: usize, title: String },
-    /// "Message de agent".
-    From { pane: usize, title: String, text: String },
+    /// "Message de agent"; no pane once its session is closed.
+    From { pane: Option<usize>, title: String, text: String },
+    /// Live card of a delegated job.
+    Job { id: JobId },
+    /// A finished voice call: its recap, and the transcript once unfolded.
+    Call { recap: String, transcript: Vec<Turn>, open: bool },
     /// One-line chip: what happened, with the pane to jump to when there is one.
-    Event { kind: EventKind, pane: Option<usize>, project: Option<String>, text: String },
-    /// `compact`: shown as a one-line chip (voice call) instead of the full card.
-    Proposal { action: MasterAction, state: ProposalState, compact: bool },
+    Event { kind: EventKind, pane: Option<usize>, text: String },
+    /// Sensitive actions waiting for a yes.
+    Proposal { actions: Vec<MasterAction>, state: ProposalState },
     Approval { pane: usize, title: String, tool: String, description: String, request_id: String },
     Error(String),
 }
@@ -138,14 +123,22 @@ pub struct MasterState {
     pub(crate) cv: CallVoice,
     /// Calls started so far: stamps `CallSession::generation` so stale tasks of an earlier call drop out.
     pub(crate) call_seq: u64,
-    /// The transcript drawer is open during a call unless this is set.
-    pub transcript_hidden: bool,
+    /// The transcript panel is open next to the call.
+    pub transcript_open: bool,
     pub blocked: Option<String>,
     pub popover_open: bool,
     /// Panes the Master launched or messaged: it follows and announces them.
     pub followed: HashSet<usize>,
-    /// `(request, your reply, interrupted)` of the last exchange.
-    pub(crate) last_exchange: Option<(String, String, bool)>,
+    /// The last exchanges, oldest first.
+    pub(crate) memory: Vec<Exchange>,
+    /// What the Master delegated.
+    pub board: Board,
+    /// Git repositories beside the open projects.
+    pub(crate) neighbours: Vec<KnownProject>,
+    /// Permission and effort of the panes the Master works in, to give back with them.
+    pub(crate) lent: HashMap<usize, (PermissionLevel, String)>,
+    /// The one-second refresh of the running times is on.
+    pub(crate) ticking: bool,
     pub(crate) utterance: Option<voice::Utterance>,
     pub(crate) speaking: Option<(usize, Instant)>,
     /// Texts waiting behind the current utterance, with the feed item they belong to.
@@ -158,6 +151,8 @@ pub struct MasterState {
     pub(crate) ask_gen: u64,
     /// The latest model request.
     pub(crate) ask: Option<Ask>,
+    /// Requests written while the Master was still answering the previous one.
+    pub(crate) written: VecDeque<String>,
 }
 
 impl MasterState {
@@ -180,6 +175,12 @@ impl MasterState {
         self.call.as_ref().is_some_and(|c| c.phase != CallPhase::Ended)
     }
 
+    pub(crate) fn remember(&mut self, exchange: Exchange) {
+        self.memory.push(exchange);
+        let extra = self.memory.len().saturating_sub(master::MEMORY);
+        self.memory.drain(..extra);
+    }
+
     pub fn call_phase(&self) -> Option<CallPhase> {
         self.call.as_ref().map(|c| c.phase)
     }
@@ -193,6 +194,7 @@ impl Workspace {
         if self.master_open {
             self.settings_open = false;
             self.mission_control = false;
+            self.master_discover(cx);
             self.master_input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.master.popover_open = false;
@@ -200,63 +202,28 @@ impl Workspace {
         cx.notify();
     }
 
-    /// One line per live session, for routing and the Master context.
-    pub fn agent_lines(&self, cx: &App) -> Vec<AgentLine> {
-        self.session_snapshots(cx)
-            .into_iter()
-            .filter_map(|s| {
-                let p = self.panes.get(s.pane)?.read(cx);
-                let approval_tool = p.transcript.items.iter().rev().find_map(|i| match i {
-                    crate::session::Item::Approval {
-                        tool,
-                        state: crate::session::ApprovalState::Pending,
-                        ..
-                    } => Some(tool.clone()),
-                    _ => None,
-                });
-                Some(AgentLine {
-                    pane: s.pane,
-                    kind: p.kind?,
-                    project: s.project_name,
-                    title: s.title,
-                    snippet: s.snippet,
-                    state: s.state,
-                    isolated: p.worktree.is_some(),
-                    approval_tool,
-                })
-            })
-            .collect()
-    }
-
-    /// Open projects as the Master names them (`P1`, `P2`... in sidebar order, at most 20),
-    /// with their path so branches can be read off the main thread.
-    fn project_lines(&self) -> Vec<(ProjectLine, std::path::PathBuf)> {
-        self.projects
-            .iter()
-            .take(MAX_PROJECTS)
-            .enumerate()
-            .map(|(i, e)| {
-                (
-                    ProjectLine { key: format!("P{}", i + 1), name: e.project.name.clone(), branch: None },
-                    e.project.path.clone(),
-                )
-            })
-            .collect()
-    }
-
-    /// Settle the project of a launch proposal. Returns the action to propose, or `None`
-    /// (with `reply.say` replaced by a local question) when the project is unclear.
-    fn master_resolve_launch(&self, reply: &mut master::MasterReply) -> Option<MasterAction> {
-        let action = reply.action.take()?;
-        let MasterAction::Launch { kind, project, isolated, title, prompt } = action else { return Some(action) };
-        let lines: Vec<ProjectLine> = self.project_lines().into_iter().map(|(l, _)| l).collect();
-        match master::resolve_project(project.as_deref(), &lines, self.selected) {
-            Ok(ix) => Some(MasterAction::Launch { kind, project: Some(lines[ix].key.clone()), isolated, title, prompt }),
-            Err(pick) => {
-                reply.say = project_question(&pick, &lines);
-                None
-            }
+    /// Keep the running times on screen moving while there are any.
+    pub(crate) fn master_tick(&mut self, cx: &mut Context<Self>) {
+        if self.master.ticking {
+            return;
         }
+        self.master.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let on = this.update(cx, |ws, cx| {
+                    ws.master.ticking = ws.master.in_call() || ws.master.board.active() > 0;
+                    if ws.master.in_call() || ws.master_open {
+                        cx.notify();
+                    }
+                    ws.master.ticking
+                });
+                if !on.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn master_push(&mut self, item: FeedItem, cx: &mut Context<Self>) -> usize {
@@ -299,17 +266,12 @@ impl Workspace {
         if text.is_empty() {
             return;
         }
-        if self.master.in_call() {
-            // A typed message ends the turn in progress; ignored while the Master is busy.
-            if self.master.call_phase() != Some(CallPhase::Listening) {
-                return;
-            }
-            self.master_input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.master_call_turn(text, window, cx);
-            return;
-        }
         self.master_input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.master_submit(text, false, window, cx);
+        if self.master.in_call() {
+            self.master_typed_turn(text, window, cx);
+        } else {
+            self.master_submit(text, false, window, cx);
+        }
     }
 
     pub fn master_submit(&mut self, text: String, spoken: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -348,16 +310,43 @@ impl Workspace {
                 self.master_say_local(reply, speak, window, cx);
             }
             Route::Status => {
-                let reply = master::status_briefing(&agents);
+                let reply = master::status_briefing(&agents, &self.master.board.waiting());
+                self.master_say_local(reply, speak, window, cx);
+            }
+            Route::Stop(pane) => {
+                let reply = match self.master_stop_pane(pane, cx) {
+                    Ok(()) => format!("J'ai arrêté l'agent {}.", pane + 1),
+                    Err(e) => e,
+                };
+                self.master_pump(window, cx);
+                self.master_say_local(reply, speak, window, cx);
+            }
+            Route::StopAll => {
+                let reply = match self.master_stop_all(window, cx) {
+                    0 => "Rien n'est en cours.".into(),
+                    1 => "C'est arrêté.".into(),
+                    n => format!("J'ai arrêté les {n} tâches."),
+                };
+                self.master_say_local(reply, speak, window, cx);
+            }
+            Route::Merge(pane) => {
+                let reply = match self.master_merge_pane(pane, window, cx) {
+                    Ok(_) => "Je vérifie, puis je fusionne.".into(),
+                    Err(e) => e,
+                };
                 self.master_say_local(reply, speak, window, cx);
             }
             Route::SendTo { pane, text } => {
-                self.master_send_to_pane(pane, text, cx);
-                if speak {
-                    self.master_say_local(format!("Transmis à l'agent {}.", pane + 1), true, window, cx);
-                } else {
-                    self.master_resume_listening(window, cx);
-                }
+                let reply = match self.master_send_to_pane(pane, text, false, cx) {
+                    Ok(false) => format!("Transmis à l'agent {}.", pane + 1),
+                    Ok(true) => format!("L'agent {} est occupé, je lui transmets dès qu'il a fini.", pane + 1),
+                    Err(e) => e,
+                };
+                self.master_say_local(reply, speak, window, cx);
+            }
+            // In a call the latest words replace the request; written ones are answered in turn.
+            Route::Ask(request) if !speak && self.master.ask.as_ref().is_some_and(|a| !a.done) => {
+                self.master.written.push_back(request);
             }
             Route::Ask(request) => self.master_ask(request, speak, &agents, window, cx),
         }
@@ -379,9 +368,10 @@ impl Workspace {
         if allow { format!("C'est autorisé pour l'agent {}.", pane + 1) } else { format!("Refusé pour l'agent {}.", pane + 1) }
     }
 
+    /// Answer without a model. The Master talks during a call only; elsewhere it writes.
     fn master_say_local(&mut self, text: String, speak: bool, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.master_record_reply(text.clone(), 0, None, cx);
-        if speak {
+        if speak && self.master.in_call() {
             self.master_speak_text(ix, text, window, cx);
         } else {
             self.master_resume_listening(window, cx);
@@ -400,12 +390,15 @@ impl Workspace {
             self.master_say_local(msg, speak, window, cx);
             return;
         }
-        let projects = self.project_lines();
-        let selected = self.selected;
-        let previous = self.master.last_exchange.clone();
-        let last = previous.clone();
+        let projects = self.master_projects();
+        let selected = self
+            .selected
+            .and_then(|i| self.projects.get(i))
+            .and_then(|e| projects.iter().position(|p| p.path == e.project.path));
+        let memory = self.master.memory.clone();
+        let waiting = self.master.board.waiting();
         let agents = agents.to_vec();
-        let req = request.clone();
+        let (req, known) = (request.clone(), projects.clone());
         let model = settings::resolve_master_model(&s.master_model, &s.default_claude_model);
         // One call at a time: an older one still running is of no use any more.
         self.master_cancel_ask();
@@ -414,7 +407,9 @@ impl Workspace {
         self.master.ask = Some(Ask {
             request,
             handle: handle.clone(),
-            previous,
+            previous: self.master.memory.clone(),
+            projects,
+            selected,
             speak,
             live: self.master.in_call(),
             done: false,
@@ -422,23 +417,21 @@ impl Workspace {
             spoken: String::new(),
             turn: None,
             proposal: None,
+            launched: Vec::new(),
         });
         self.master.status = MasterStatus::Thinking;
         cx.notify();
         let (sentences, mut said) = unbounded_channel::<String>();
         let task = cx.background_spawn(async move {
+            let mut lines = master_run::lines(&known);
+            let (listed, others) = master::pick_projects(&lines, selected, &agents, &req);
             // Branches come from git: read them off the main thread.
-            let lines: Vec<ProjectLine> = projects
-                .into_iter()
-                .map(|(line, path)| ProjectLine { branch: agentdeck_core::worktree::current_branch(&path).ok(), ..line })
-                .collect();
-            let user = master::user_message(
-                &lines,
-                selected,
-                &agents,
-                last.as_ref().map(|(u, m, i)| (u.as_str(), m.as_str(), *i)),
-                &req,
-            );
+            for i in &listed {
+                lines[*i].branch = agentdeck_core::worktree::current_branch(&known[*i].path).ok();
+            }
+            let described: Vec<_> = listed.iter().map(|i| lines[*i].clone()).collect();
+            let selected = selected.map(|i| lines[i].key.as_str());
+            let user = master::user_message(&described, &others, selected, &agents, &waiting, &memory, &req);
             master::call_streaming(model.id, &user, &handle, move |sentence| {
                 let _ = sentences.send(sentence);
             })
@@ -466,8 +459,25 @@ impl Workspace {
         self.master_speak_text(None, sentence, window, cx);
     }
 
-    /// The reply is complete: record it, propose its action, read what was not read yet.
     fn master_reply_done(
+        &mut self,
+        ask_gen: u64,
+        today: &str,
+        model: &'static str,
+        result: Result<CallOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.master_settle_reply(ask_gen, today, model, result, window, cx);
+        let free = self.master.ask.as_ref().is_none_or(|a| a.done);
+        if free && let Some(request) = self.master.written.pop_front() {
+            let agents = self.agent_lines(cx);
+            self.master_ask(request, self.master.in_call(), &agents, window, cx);
+        }
+    }
+
+    /// The reply is complete: record it, run its actions, read what was not read yet.
+    fn master_settle_reply(
         &mut self,
         ask_gen: u64,
         today: &str,
@@ -482,6 +492,7 @@ impl Workspace {
         let Some(ask) = self.master.ask.as_mut() else { return };
         ask.done = true;
         let (request, speak, hushed, spoken) = (ask.request.clone(), ask.speak, ask.hushed, ask.spoken.clone());
+        let (projects, selected) = (std::mem::take(&mut ask.projects), ask.selected);
         if self.master.status == MasterStatus::Thinking {
             self.master.status = MasterStatus::Ready;
         }
@@ -503,11 +514,15 @@ impl Workspace {
             return;
         }
         let mut reply = master::parse_reply(&out.text);
-        let action = self.master_resolve_launch(&mut reply);
-        // Talked over: the transcript and LAST already hold what was heard.
+        let (actions, question) = master_run::settle_projects(std::mem::take(&mut reply.actions), &projects, selected);
+        if let Some(question) = question {
+            // What the model announced holds only for what is left of its actions.
+            reply.say = if actions.is_empty() { question } else { format!("{} {question}", reply.say) };
+        }
+        // Talked over: the transcript and the memory already hold what was heard.
         let mut ix = None;
         if !hushed {
-            self.master.last_exchange = Some((request, reply.say.clone(), false));
+            self.master.remember((request, reply.say.clone(), false));
             ix = self.master_record_reply(reply.say.clone(), out.tokens, Some(model), cx);
             let turn = self.master.call.as_ref().and_then(|c| c.transcript.len().checked_sub(1));
             if ix.is_none()
@@ -516,65 +531,49 @@ impl Workspace {
                 ask.turn = turn;
             }
         }
-        if let Some(action) = action {
-            if let Some(old) = self.master.pending_proposal()
-                && let Some(FeedItem::Proposal { state, .. }) = self.master.feed.get_mut(old)
-            {
-                *state = ProposalState::Cancelled;
+        let mut notes = Vec::new();
+        if reply.confirm && !actions.is_empty() {
+            if let Some(old) = self.master.pending_proposal() {
+                self.cancel_proposal(old, cx);
             }
-            let compact = self.master.in_call();
-            let at = self.master_push(FeedItem::Proposal { action, state: ProposalState::Pending, compact }, cx);
+            let at = self.master_push(FeedItem::Proposal { actions, state: ProposalState::Pending }, cx);
             if let Some(ask) = self.master.ask.as_mut() {
                 ask.proposal = Some(at);
             }
+        } else if !actions.is_empty() {
+            let (launched, problems) = self.master_execute(actions, window, cx);
+            notes = problems;
+            if let Some(ask) = self.master.ask.as_mut() {
+                ask.launched = launched;
+            }
+        }
+        let notes = notes.join(" ");
+        if !notes.is_empty() {
+            self.master_record_reply(notes.clone(), 0, None, cx);
         }
         if hushed {
             return;
         }
         let rest = if self.master.in_call() { master::unspoken(&reply.say, &spoken) } else { reply.say };
-        if speak && !rest.is_empty() {
+        let rest = format!("{rest} {notes}").trim().to_string();
+        if speak && self.master.in_call() && !rest.is_empty() {
             self.master_speak_text(ix, rest, window, cx);
         } else {
             self.master_resume_listening(window, cx);
         }
     }
 
-    /// Launch or send the proposal at `ix`.
+    /// The user said yes to the proposal at `ix`.
     pub fn run_proposal(&mut self, ix: usize, speak: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FeedItem::Proposal { action, state: ProposalState::Pending, .. }) = self.master.feed.get(ix).cloned() else {
+        let Some(FeedItem::Proposal { actions, state }) = self.master.feed.get_mut(ix) else { return };
+        if *state != ProposalState::Pending {
             return;
-        };
-        let launching = matches!(action, MasterAction::Launch { .. });
-        let result = match action {
-            MasterAction::Launch { kind, project, isolated, prompt, .. } => {
-                let lines: Vec<ProjectLine> = self.project_lines().into_iter().map(|(l, _)| l).collect();
-                match master::resolve_project(project.as_deref(), &lines, self.selected) {
-                    Ok(project_ix) => self.master_launch(project_ix, kind, isolated, prompt, window, cx),
-                    Err(pick) => Err(project_question(&pick, &lines)),
-                }
-            }
-            MasterAction::Send { pane, prompt } => {
-                if self.panes.get(pane).is_some_and(|p| p.read(cx).kind.is_some()) {
-                    self.master_send_to_pane(pane, prompt, cx);
-                    Ok(pane)
-                } else {
-                    Err(format!("L'agent {} n'est plus ouvert.", pane + 1))
-                }
-            }
-        };
-        match result {
-            Ok(pane) => {
-                if let Some(FeedItem::Proposal { state, .. }) = self.master.feed.get_mut(ix) {
-                    *state = ProposalState::Done { pane };
-                }
-                if launching && let Some(call) = self.master.call.as_mut() {
-                    call.agents_launched += 1;
-                }
-                let msg = format!("C'est parti sur l'agent {}. Je te préviens quand il a fini.", pane + 1);
-                self.master_say_local(msg, speak, window, cx);
-            }
-            Err(e) => self.master_say_local(e, speak, window, cx),
         }
+        *state = ProposalState::Done;
+        let actions = actions.clone();
+        let (_, problems) = self.master_execute(actions, window, cx);
+        let reply = if problems.is_empty() { "C'est parti.".into() } else { problems.join(" ") };
+        self.master_say_local(reply, speak, window, cx);
     }
 
     pub fn cancel_proposal(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -586,90 +585,7 @@ impl Workspace {
         }
     }
 
-    /// Open the Arena sheet with the proposal brief, for a 2-candidate run instead.
-    pub fn proposal_to_arena(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(FeedItem::Proposal { action: MasterAction::Launch { prompt, .. }, .. }) = self.master.feed.get(ix).cloned() else {
-            return;
-        };
-        self.cancel_proposal(ix, cx);
-        self.open_arena_setup(window, cx);
-        self.arena_prompt.update(cx, |s, cx| s.set_value(prompt, window, cx));
-    }
-
-    fn master_launch(&mut self, project_ix: usize, kind: AgentKind, isolated: bool, prompt: String, window: &mut Window, cx: &mut Context<Self>) -> Result<usize, String> {
-        if project_ix >= self.projects.len() {
-            return Err("Ce projet n'est plus ouvert.".into());
-        }
-        let Some(pane_ix) = self.panes.iter().position(|p| p.read(cx).kind.is_none()) else {
-            return Err("Les quatre panneaux sont occupés. Ferme une session, puis redis « go ».".into());
-        };
-        let pane = self.panes[pane_ix].clone();
-        if isolated {
-            self.start_isolated_in_pane(pane.clone(), project_ix, kind, window, cx);
-        } else {
-            self.start_in_pane(pane.clone(), project_ix, kind, None, window, cx);
-        }
-        if pane.read(cx).kind.is_none() {
-            return Err("Impossible de créer la worktree pour ce projet.".into());
-        }
-        pane.update(cx, |p, cx| p.autosend(master::with_result_footer(&prompt), cx));
-        self.master.followed.insert(pane_ix);
-        let title = pane.read(cx).title();
-        if self.master.in_call() {
-            let project = self.projects.get(project_ix).map(|e| e.project.name.clone());
-            let text = format!("Agent {} · {}", pane_ix + 1, crate::session::one_line(&title, 60));
-            self.master_push(FeedItem::Event { kind: EventKind::Launched, pane: Some(pane_ix), project, text }, cx);
-        } else {
-            self.master_push(FeedItem::Sent { pane: pane_ix, title }, cx);
-        }
-        Ok(pane_ix)
-    }
-
-    fn master_send_to_pane(&mut self, pane_ix: usize, text: String, cx: &mut Context<Self>) {
-        let Some(pane) = self.panes.get(pane_ix).cloned() else { return };
-        if pane.read(cx).is_busy() {
-            self.master_push(FeedItem::Error(format!("L'agent {} est occupé : réessaie quand il a fini.", pane_ix + 1)), cx);
-            return;
-        }
-        pane.update(cx, |p, cx| p.autosend(text, cx));
-        self.master.followed.insert(pane_ix);
-        let title = pane.read(cx).title();
-        if self.master.in_call() {
-            let text = format!("Agent {} · {}", pane_ix + 1, crate::session::one_line(&title, 60));
-            self.master_push(FeedItem::Event { kind: EventKind::Sent, pane: Some(pane_ix), project: None, text }, cx);
-        } else {
-            self.master_push(FeedItem::Sent { pane: pane_ix, title }, cx);
-        }
-    }
-
     // ---- events from sessions -----------------------------------------------------------
-
-    pub fn master_on_turn_finished(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.master.followed.contains(&ix) {
-            return;
-        }
-        let Some(line) = self.agent_lines(cx).into_iter().find(|a| a.pane == ix) else { return };
-        let stat = self.panes[ix].update(cx, |p, _| {
-            p.refresh_worktree_stat();
-            p.worktree_stat.clone()
-        });
-        let result = self.panes[ix].read(cx).last_assistant_text().and_then(|t| master::result_line(&t));
-        let text = master::finished_briefing(&line, stat.files, stat.adds, stat.dels, result.as_deref());
-        if self.master.in_call() {
-            self.master_push(
-                FeedItem::Event { kind: EventKind::Finished, pane: Some(ix), project: Some(line.project.clone()), text: text.clone() },
-                cx,
-            );
-            if settings::current().master_announce {
-                self.master_call_announce(text, window, cx);
-            }
-            return;
-        }
-        let item = self.master_push(FeedItem::From { pane: ix, title: line.title.clone(), text }, cx);
-        if settings::current().master_announce {
-            self.master_speak(item, window, cx);
-        }
-    }
 
     pub fn master_on_approval(&mut self, ix: usize, tool: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.master.followed.contains(&ix) {
@@ -691,19 +607,16 @@ impl Workspace {
             .unwrap_or_default();
         let title = pane.title();
         let line = self.agent_lines(cx).into_iter().find(|a| a.pane == ix);
-        let item = self.master_push(
+        self.master_push(
             FeedItem::Approval { pane: ix, title, tool: tool.to_string(), description, request_id },
             cx,
         );
-        if settings::current().master_announce
+        if self.master.in_call()
+            && settings::current().master_announce
             && let Some(line) = line
         {
             let text = master::approval_briefing(&line, tool);
-            match self.master.call_phase() {
-                None => self.master_speak_text(Some(item), text, window, cx),
-                Some(CallPhase::Ended) => {}
-                Some(_) => self.master_call_announce(text, window, cx),
-            }
+            self.master_call_announce(text, window, cx);
         }
     }
 
@@ -884,8 +797,48 @@ fn duration_label(ms: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// Model, voice and cap, over the page.
+fn settings_popover(cx: &mut Context<Workspace>) -> impl IntoElement {
+    div()
+        .id("master-popover")
+        .absolute()
+        .top(px(theme::TOPBAR_H - 2.))
+        .right(px(12.))
+        .w(px(360.))
+        .max_h(px(560.))
+        .overflow_y_scroll()
+        .p_4()
+        .occlude()
+        .map(ui::floating)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(settings_body(cx))
+}
+
+fn page(cx: &mut Context<Workspace>) -> Stateful<Div> {
+    div()
+        .id("master-page")
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .v_flex()
+        .h_full()
+        .bg(theme::bg_chat())
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if this.master.popover_open {
+                this.master.popover_open = false;
+                cx.notify();
+            }
+        }))
+}
+
+pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let m = &ws.master;
+    if m.in_call() {
+        return page(cx)
+            .child(crate::master_call::call_page(ws, cx))
+            .when(m.popover_open, |d| d.child(settings_popover(cx)))
+            .into_any_element();
+    }
     let today = master::today();
     let spent = settings::master_tokens_today(&today);
     let s = settings::current();
@@ -982,30 +935,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         None,
     );
 
-    div()
-        .id("master-page")
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .v_flex()
-        .h_full()
-        .bg(theme::bg_chat())
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-            if this.master.popover_open {
-                this.master.popover_open = false;
-                cx.notify();
-            }
-        }))
+    page(cx)
         .child(header)
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(feed)
-                .when(m.in_call() && !m.transcript_hidden, |d| d.child(crate::master_call::transcript_drawer(ws))),
-        )
+        .child(div().relative().flex_1().min_h_0().flex().child(feed))
         .when_some(activity, |d, activity| {
             d.child(
                 div()
@@ -1017,30 +949,15 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             )
         })
         .child(composer(ws, cx))
-        .when(m.popover_open, |d| {
-            d.child(
-                div()
-                    .id("master-popover")
-                    .absolute()
-                    .top(px(theme::TOPBAR_H - 2.))
-                    .right(px(12.))
-                    .w(px(360.))
-                    .max_h(px(560.))
-                    .overflow_y_scroll()
-                    .p_4()
-                    .occlude()
-                    .map(ui::floating)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(settings_body(cx)),
-            )
-        })
+        .when(m.popover_open, |d| d.child(settings_popover(cx)))
+        .into_any_element()
 }
 
 fn empty_state(cx: &mut Context<Workspace>) -> impl IntoElement {
     const EXAMPLES: [&str; 3] = [
-        "Ajoute un export PDF des conversations",
+        "Corrige le bug de connexion et ajoute un mode sombre",
         "Fais le point sur les agents",
-        "Dis à l'agent 1 de lancer les tests",
+        "Arrête l'agent 1 et fais plutôt les tests",
     ];
     let chips = EXAMPLES.iter().enumerate().map(|(i, text)| {
         let text = text.to_string();
@@ -1079,7 +996,7 @@ fn empty_state(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .text_size(px(theme::TEXT_UI))
                 .line_height(relative(1.5))
                 .text_color(theme::text_muted())
-                .child("Il lance tes agents, transmet tes consignes et te prévient quand ils ont fini. Seules les demandes ouvertes consomment des tokens."),
+                .child("Il délègue à tes agents sur tous tes projets, vérifie leur travail, le fusionne si tout passe et te prévient."),
         )
         .child(div().pt_2().h_flex().flex_wrap().justify_center().gap_2().children(chips))
 }
@@ -1193,7 +1110,11 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
                                         this.master_speak(ix, window, cx);
                                     }
                                 }))
-                                .child(icon(if playing { "square" } else { "audio-lines" }).size_3p5())
+                                .child(if playing {
+                                    ui::stop_glyph(9., theme::text_muted()).into_any_element()
+                                } else {
+                                    icon("audio-lines").size_3p5().into_any_element()
+                                })
                                 .child(voice_label),
                         )
                         .child(
@@ -1206,53 +1127,40 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
                 )
                 .into_any_element()
         }
-        FeedItem::Sent { pane, title } => {
-            marker(("master-sent", ix), "send", "Message envoyé →", Some(*pane), &format!("Agent {} · {title}", pane + 1), cx).into_any_element()
+        FeedItem::Job { id } => match ws.master.board.get(*id) {
+            Some(job) => job_card(job, cx).into_any_element(),
+            None => div().into_any_element(),
+        },
+        FeedItem::Call { recap, transcript, open } => call_card(ix, recap, transcript, *open, cx).into_any_element(),
+        FeedItem::From { pane, title, text } => {
+            let who = match pane {
+                Some(pane) => format!("Agent {} · {title}", pane + 1),
+                None => title.clone(),
+            };
+            div()
+                .w_full()
+                .v_flex()
+                .gap_1()
+                .child(marker(("master-from", ix), "corner-down-left", "Message de", *pane, &who, cx))
+                .child(
+                    div()
+                        .w_full()
+                        .h_flex()
+                        .justify_center()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child(div().max_w(px(560.)).text_center().child(text.clone())),
+                )
+                .into_any_element()
         }
-        FeedItem::From { pane, title, text } => div()
-            .w_full()
-            .v_flex()
-            .gap_1()
-            .child(marker(("master-from", ix), "corner-down-left", "Message de", Some(*pane), &format!("Agent {} · {title}", pane + 1), cx))
-            .child(
-                div()
-                    .w_full()
-                    .h_flex()
-                    .justify_center()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(theme::text_muted())
-                    .child(div().max_w(px(560.)).text_center().child(text.clone())),
-            )
-            .into_any_element(),
-        FeedItem::Event { kind, pane, project, text } => {
+        FeedItem::Event { kind, pane, text } => {
             let (glyph, lead) = match kind {
-                EventKind::Launched => ("zap", "Lancé"),
                 EventKind::Sent => ("send", "Message envoyé →"),
                 EventKind::Finished => ("check", "Terminé"),
-                EventKind::Waiting => ("shield-alert", "Attend"),
-                EventKind::CallEnded => ("audio-lines", ""),
             };
-            let detail = match project {
-                Some(p) if *kind == EventKind::Launched => format!("{text} · {p}"),
-                _ => text.clone(),
-            };
-            marker(("master-event", ix), glyph, lead, *pane, &detail, cx).into_any_element()
+            marker(("master-event", ix), glyph, lead, *pane, text, cx).into_any_element()
         }
-        FeedItem::Proposal { action, state, compact } => {
-            let project = match action {
-                MasterAction::Launch { project: Some(key), .. } => key
-                    .strip_prefix('P')
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .and_then(|n| ws.projects.get(n.checked_sub(1)?))
-                    .map(|e| e.project.name.clone()),
-                _ => None,
-            };
-            if *compact {
-                proposal_chip(ix, action, state, project, cx).into_any_element()
-            } else {
-                proposal_card(ix, action, state, project, cx).into_any_element()
-            }
-        }
+        FeedItem::Proposal { actions, state } => proposal_card(ix, actions, state, cx).into_any_element(),
         FeedItem::Approval { pane, title, tool, description, request_id } => {
             let live = ws.panes.get(*pane).and_then(|p| p.read(cx).pending_approval()).as_deref() == Some(request_id.as_str());
             approval_card(ix, *pane, title, tool, description, live, cx).into_any_element()
@@ -1316,147 +1224,261 @@ fn ghost_button(id: (&'static str, usize), label: &'static str) -> Stateful<Div>
         .child(label)
 }
 
-/// One-line proposal for the voice call: « Proposition · titre · projet — dis « go » ».
-fn proposal_chip(ix: usize, action: &MasterAction, state: &ProposalState, project: Option<String>, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let title = match action {
-        MasterAction::Launch { title, .. } => title.clone(),
-        MasterAction::Send { pane, .. } => format!("message pour l'agent {}", pane + 1),
-    };
-    let launch = matches!(action, MasterAction::Launch { .. });
-    let label = format!(
-        "Proposition · {}{}",
-        crate::session::one_line(&title, 50),
-        project.map(|p| format!(" · {p}")).unwrap_or_default()
-    );
-    let row = div()
-        .w_full()
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .h(px(30.))
-        .text_size(px(theme::TEXT_SMALL))
-        .text_color(theme::text_muted());
-    match state {
-        ProposalState::Pending => row
-            .child(icon("zap").size_3p5().text_color(theme::amber()))
-            .child(label)
-            .child(div().text_color(theme::text_faint()).child("— dis « go »"))
-            .child(
-                primary_button(("master-run", ix), if launch { "Lancer" } else { "Envoyer" })
-                    .h(px(22.))
-                    .px_2()
-                    .on_click(cx.listener(move |this, _, window, cx| this.run_proposal(ix, false, window, cx))),
-            )
-            .child(
-                ghost_button(("master-cancel", ix), "Annuler")
-                    .h(px(22.))
-                    .px_2()
-                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_proposal(ix, cx))),
-            ),
-        ProposalState::Done { pane } => row
-            .text_color(theme::text_faint())
-            .child(icon("check").size_3p5().text_color(theme::green()))
-            .child(format!("{label} · agent {}", pane + 1)),
-        ProposalState::Cancelled => row.text_color(theme::text_faint()).child(format!("{label} · annulée")),
+/// What a sensitive action would do, in one line, and the brief it carries.
+fn action_label(action: &MasterAction) -> (String, Option<String>) {
+    match action {
+        MasterAction::Launch { title, project, prompt, .. } => {
+            let project = project.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy());
+            let place = project.map(|p| format!(" · {p}")).unwrap_or_default();
+            (format!("{title}{place}"), Some(prompt.clone()))
+        }
+        MasterAction::Send { pane, prompt, .. } => (format!("Message pour l'agent {}", pane + 1), Some(prompt.clone())),
+        MasterAction::Stop { pane } => (format!("Arrêter l'agent {}", pane + 1), None),
+        MasterAction::Merge { pane } => (format!("Fusionner l'agent {}", pane + 1), None),
     }
 }
 
-fn proposal_card(ix: usize, action: &MasterAction, state: &ProposalState, project: Option<String>, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let (head, title, prompt, launch) = match action {
-        MasterAction::Launch { kind, isolated, title, prompt, .. } => (
-            format!(
-                "Nouvelle session {}{} · {}",
-                theme::agent_name(*kind),
-                project.as_deref().map(|p| format!(" · {p}")).unwrap_or_default(),
-                if *isolated { "worktree isolée" } else { "dossier du projet" }
-            ),
-            title.clone(),
-            prompt.clone(),
-            Some(*kind),
-        ),
-        MasterAction::Send { pane, prompt } => {
-            (format!("Message pour l'agent {}", pane + 1), "Consigne".to_string(), prompt.clone(), None)
-        }
-    };
-    let pending = *state == ProposalState::Pending;
-    let mut actions = div().h_flex().items_center().gap_2();
+/// Yes / no of a pending proposal; shared with the call page.
+pub(crate) fn proposal_buttons(ix: usize, cx: &mut Context<Workspace>) -> Div {
+    div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            primary_button(("master-run", ix), "Oui, vas-y")
+                .on_click(cx.listener(move |this, _, window, cx| this.run_proposal(ix, false, window, cx))),
+        )
+        .child(ghost_button(("master-cancel", ix), "Annuler").on_click(cx.listener(move |this, _, _, cx| this.cancel_proposal(ix, cx))))
+        .child(div().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child("ou dis « oui »"))
+}
+
+fn proposal_card(ix: usize, actions: &[MasterAction], state: &ProposalState, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let note = |text: &'static str| div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(text);
+    let mut body = card().when(*state != ProposalState::Pending, |d| d.opacity(0.72)).child(
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(theme::text_muted())
+            .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
+            .child("Action sensible, à confirmer"),
+    );
+    for action in actions {
+        let (label, prompt) = action_label(action);
+        body = body.child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child(label))
+                .when_some(prompt, |d, p| {
+                    d.child(div().text_size(px(theme::TEXT_SMALL)).line_height(relative(1.5)).text_color(theme::text_muted()).child(p))
+                }),
+        );
+    }
+    body.child(match state {
+        ProposalState::Pending => proposal_buttons(ix, cx),
+        ProposalState::Done => note("Lancé"),
+        ProposalState::Cancelled => note("Annulé"),
+    })
+}
+
+/// Colour of a job's state.
+pub(crate) fn job_color(state: &JobState) -> Hsla {
     match state {
-        ProposalState::Pending => {
-            actions = actions
-                .child(
-                    primary_button(("master-run", ix), if launch.is_some() { "Lancer" } else { "Envoyer" })
-                        .on_click(cx.listener(move |this, _, window, cx| this.run_proposal(ix, false, window, cx))),
-                )
-                .when(launch.is_some(), |d| {
-                    d.child(
-                        ghost_button(("master-arena", ix), "En Arena")
-                            .tooltip(ui::tip("Ouvrir l'Arena avec cette consigne (plusieurs candidats, plus de tokens)"))
-                            .on_click(cx.listener(move |this, _, window, cx| this.proposal_to_arena(ix, window, cx))),
-                    )
-                })
-                .child(
-                    ghost_button(("master-cancel", ix), "Annuler")
-                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_proposal(ix, cx))),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_TINY))
-                        .text_color(theme::text_faint())
-                        .child("ou dis « go »"),
-                );
-        }
-        ProposalState::Done { pane } => {
-            let pane = *pane;
-            actions = actions.child(
+        JobState::Queued | JobState::Stopped => theme::text_faint(),
+        JobState::Starting | JobState::Running => theme::primary(),
+        JobState::Checking { .. } | JobState::ToMerge { .. } => theme::amber(),
+        JobState::Merged { .. } | JobState::Done => theme::green(),
+        JobState::Failed { .. } => theme::red(),
+    }
+}
+
+/// State of a job as a small sign. Each state has its own shape, not only its own colour.
+fn job_sign(job: &Job) -> impl IntoElement {
+    let color = job_color(&job.state);
+    let sign = match &job.state {
+        JobState::Queued => div().size(px(8.)).rounded_full().border_1().border_color(color).into_any_element(),
+        JobState::Starting | JobState::Running | JobState::Checking { .. } => ui::dot(color, 8.)
+            .with_animation(
+                ("job-pulse", job.id as usize),
+                Animation::new(Duration::from_millis(1_600)).repeat().with_easing(pulsating_between(0.4, 1.0)),
+                |el, a| el.opacity(a),
+            )
+            .into_any_element(),
+        JobState::ToMerge { .. } => icon("git-merge").size_3p5().text_color(color).into_any_element(),
+        JobState::Merged { .. } | JobState::Done => icon("check").size_3p5().text_color(color).into_any_element(),
+        JobState::Failed { .. } => icon("x").size_3p5().text_color(color).into_any_element(),
+        JobState::Stopped => ui::stop_glyph(8., color).into_any_element(),
+    };
+    div().flex_none().size(px(JOB_LINE)).h_flex().items_center().justify_center().child(sign)
+}
+
+/// Height of the first line of a job: its sign, number and title are centred on it.
+const JOB_LINE: f32 = 20.;
+
+/// Quiet action of a job; the glyph follows the text colour on hover.
+fn job_action(id: (&'static str, usize), glyph: impl IntoElement, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .group("job-action")
+        .h(px(28.))
+        .px_2p5()
+        .flex_none()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .h_flex()
+        .items_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(theme::text_muted())
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+        .child(glyph)
+        .child(label)
+}
+
+/// One delegated job: state, number, project, running time, and what can be done about it.
+pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
+    let (id, key, pane) = (job.id, job.id as usize, job.pane);
+    // Checking again after red tests, or merging what waits.
+    let merge = match &job.state {
+        JobState::ToMerge { .. } => Some("Fusionner"),
+        JobState::Failed { .. } if job.worktree.is_some() => Some("Revérifier"),
+        _ => None,
+    };
+    let state_color = match &job.state {
+        JobState::ToMerge { .. } | JobState::Failed { .. } => job_color(&job.state),
+        _ => theme::text_muted(),
+    };
+    let title = div()
+        .h(px(JOB_LINE))
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .text_size(px(theme::TEXT_UI))
+        // The number is how the user names this agent, aloud or in writing.
+        .when_some(pane, |d, pane| {
+            d.child(
                 div()
-                    .id(("master-done", ix))
+                    .flex_none()
+                    .min_w(px(18.))
+                    .h(px(18.))
+                    .px_1()
+                    .rounded(px(theme::RADIUS_SM))
                     .h_flex()
                     .items_center()
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .text_size(px(theme::TEXT_SMALL))
-                    .text_color(theme::green())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.master_open = false;
-                        this.jump_to_pane(pane, window, cx);
-                    }))
-                    .child(icon("check").size_3p5())
-                    .child(format!("Lancé sur l'agent {} — ouvrir", pane + 1)),
-            );
-        }
-        ProposalState::Cancelled => {
-            actions = actions.child(
-                div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Annulé"),
-            );
-        }
-    }
-    card()
-        .when(!pending, |d| d.opacity(0.72))
+                    .justify_center()
+                    .bg(theme::bg_hover())
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_muted())
+                    .child((pane + 1).to_string()),
+            )
+        })
+        .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(job.brief.title.clone()))
+        .child(div().flex_none().text_color(theme::text_faint()).child(job.brief.project_name.clone()));
+    let state = div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .text_size(px(theme::TEXT_SMALL))
+        .child(div().min_w_0().truncate().text_color(state_color).child(master::capitalize(&job.state.label())))
+        .when_some(job.secs(), |d, secs| {
+            d.child(
+                div()
+                    .flex_none()
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child(voice::format_call_timer(secs)),
+            )
+        });
+    div()
+        .w_full()
+        .min_w_0()
+        .h_flex()
+        .items_center()
+        .gap_4()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .h_flex()
+                .items_start()
+                .gap_2p5()
+                .child(job_sign(job))
+                .child(div().flex_1().min_w_0().v_flex().gap_0p5().child(title).child(state)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .when(!job.state.settled(), |d| {
+                    let square = ui::stop_glyph(9., theme::text_muted()).group_hover("job-action", |d| d.bg(theme::red()));
+                    d.child(
+                        job_action(("job-stop", key), square, "Arrêter")
+                            .on_click(cx.listener(move |this, _, window, cx| this.master_stop_job(id, window, cx))),
+                    )
+                })
+                .when_some(pane.filter(|_| job.state != JobState::Starting), |d, pane| {
+                    d.child(job_action(("job-open", key), icon("arrow-up-right").size_3p5(), "Ouvrir").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.master_open = false;
+                            this.jump_to_pane(pane, window, cx);
+                        },
+                    )))
+                })
+                .when_some(merge.filter(|_| pane.is_some()), |d, label| {
+                    d.child(
+                        primary_button(("job-merge", key), label)
+                            .on_click(cx.listener(move |this, _, window, cx| this.master_merge_job(id, window, cx))),
+                    )
+                }),
+        )
+}
+
+fn job_card(job: &Job, cx: &mut Context<Workspace>) -> impl IntoElement {
+    card().py_2p5().pl_3().pr_2().child(job_row(job, cx))
+}
+
+/// "Appel vocal" with its recap; a click unfolds what was said.
+fn call_card(ix: usize, recap: &str, transcript: &[Turn], open: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let empty = transcript.is_empty();
+    card()
+        .py_2()
+        .px_3()
+        .child(
+            div()
+                .id(("master-call-card", ix))
                 .h_flex()
                 .items_center()
                 .gap_2()
-                .children(launch.map(|k| ui::agent_logo(k, 16.)))
-                .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(head)),
+                .when(!empty, |d| {
+                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(FeedItem::Call { open, .. }) = this.master.feed.get_mut(ix) {
+                            *open = !*open;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .child(icon("phone").size_3p5().flex_none().text_color(theme::text_muted()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .v_flex()
+                        .child(div().text_size(px(theme::TEXT_UI)).child("Appel vocal"))
+                        .child(div().truncate().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(recap.to_string())),
+                )
+                .when(!empty, |d| {
+                    d.child(icon(if open { "chevron-down" } else { "chevron-right" }).size_3p5().text_color(theme::text_faint()))
+                }),
         )
-        .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child(title))
-        .child(
-            div()
-                .id(("master-prompt", ix))
-                .max_h(px(168.))
-                .overflow_y_scroll()
-                .p_3()
-                .rounded(px(theme::RADIUS_CONTROL))
-                .bg(theme::bg_field())
-                .text_size(px(theme::TEXT_SMALL))
-                .line_height(relative(1.55))
-                .text_color(theme::text_muted())
-                .child(prompt),
-        )
-        .child(actions)
+        .when(open, |d| d.child(div().pt_1().v_flex().gap_3().children(transcript.iter().map(crate::master_call::turn_line))))
 }
 
 fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &str, live: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -1515,10 +1537,6 @@ fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &
 fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let m = &ws.master;
     let has_text = !ws.master_input.read(cx).value().trim().is_empty();
-    let in_call = m.in_call();
-    let phase = voice::call_bar_phase(in_call, m.call.as_ref().is_some_and(|c| c.muted));
-    let show_call = voice::call_bar_visible(phase);
-
     // Opens the Master settings (model, voice, sounds, cap).
     let plus = ui::icon_button("master-plus", "settings", "Réglages du Master").on_mouse_down(
         MouseButton::Left,
@@ -1532,9 +1550,8 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let call = ui::icon_button(
         "master-voice-mode",
         "phone",
-        if in_call { "Raccrocher" } else { "Démarrer un appel vocal" },
+        "Démarrer un appel vocal",
     )
-    .when(in_call, |d| d.text_color(theme::red()))
     .on_click(cx.listener(|this, _, window, cx| this.master_call_toggle(window, cx)));
 
     let send = if has_text {
@@ -1561,7 +1578,6 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .w_full()
         .v_flex()
         .gap(px(6.))
-        .when(show_call, |d| d.child(crate::master_call::voice_call_bar(ws, cx)))
         .child(card)
         .when_some(m.blocked.clone(), |d, message| {
             d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
@@ -1745,7 +1761,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_master_announce(!announce, cx)))
                 .child(section(
                     "Annonces vocales",
-                    Some("Lire à voix haute quand un agent lancé par le Master finit ou demande une validation.".into()),
+                    Some("En appel, dire quand un agent finit ou demande une validation. Hors appel, le Master écrit seulement.".into()),
                 ))
                 .child(ui::switch(announce)),
         )
@@ -1789,7 +1805,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     // Explicit imports: a glob would pull in gpui's own `test` attribute.
-    use super::{sink, turn_of, EventKind, FeedItem, MasterAction, ProposalState, Sink};
+    use super::{sink, turn_of, EventKind, FeedItem, MasterAction, MasterState, ProposalState, Sink};
     use crate::call::Speaker;
 
     fn user() -> FeedItem {
@@ -1799,7 +1815,7 @@ mod tests {
         FeedItem::Master { text: "Compris.".into(), tokens: 0, model: None, spoken_ms: None }
     }
     fn event(kind: EventKind) -> FeedItem {
-        FeedItem::Event { kind, pane: Some(0), project: None, text: "Agent 1".into() }
+        FeedItem::Event { kind, pane: Some(0), text: "Agent 1".into() }
     }
 
     #[test]
@@ -1810,14 +1826,14 @@ mod tests {
 
     #[test]
     fn in_a_call_actionable_items_stay_in_the_feed() {
-        let action = MasterAction::Send { pane: 0, prompt: "go".into() };
+        let actions = vec![MasterAction::Send { pane: 0, prompt: "go".into(), now: false }];
         for item in [
-            event(EventKind::Launched),
-            event(EventKind::CallEnded),
+            event(EventKind::Finished),
+            FeedItem::Job { id: 1 },
+            FeedItem::Call { recap: "Appel terminé".into(), transcript: vec![], open: false },
             FeedItem::Error("boom".into()),
             FeedItem::Approval { pane: 0, title: "t".into(), tool: "Bash".into(), description: String::new(), request_id: "r".into() },
-            FeedItem::Proposal { action: action.clone(), state: ProposalState::Pending, compact: true },
-            FeedItem::Proposal { action, state: ProposalState::Pending, compact: false },
+            FeedItem::Proposal { actions, state: ProposalState::Pending },
         ] {
             assert_eq!(sink(true, &item), Sink::Feed, "{item:?}");
         }
@@ -1835,5 +1851,14 @@ mod tests {
         assert_eq!(turn_of(&user()).map(|t| t.who), Some(Speaker::User));
         assert_eq!(turn_of(&master()).map(|t| t.who), Some(Speaker::Master));
         assert!(turn_of(&event(EventKind::Sent)).is_none());
+    }
+
+    #[test]
+    fn only_the_last_exchanges_are_remembered() {
+        let mut m = MasterState::default();
+        for i in 0..7 {
+            m.remember((format!("{i}"), String::new(), false));
+        }
+        assert_eq!(m.memory.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["3", "4", "5", "6"]);
     }
 }

@@ -11,15 +11,10 @@ use std::time::{Duration, Instant};
 use agentdeck_voice_io::{Engine, EngineEvent};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-#[cfg(target_os = "macos")]
-use speech::SpeechRecognizer;
-#[cfg(not(target_os = "macos"))]
-use crate::speech_stub::SpeechRecognizer;
-
 use crate::audio_dsp::{dbfs, level_at, level_rms, norm_level, rms};
 use crate::call::CallPhase;
 use crate::dictation::RECOGNIZER_UNAVAILABLE;
-use crate::listen::{AppleRecognizer, Ear, Heard, Listener};
+use crate::listen::{french_recognizer, AppleRecognizer, Ear, Heard, Listener};
 use crate::tts::FRAME_MS;
 
 /// What the audio side tells the UI.
@@ -29,6 +24,10 @@ pub enum AudioEvent {
     PlaybackDone { id: u64 },
     /// The user's turn: start, barge-in, live words, finished request.
     Ear(Ear),
+    /// The microphone path was rebuilt; echo cancellation may have come or gone.
+    InputChanged { voice_processing: bool },
+    /// The microphone gives no sound at all.
+    InputDead,
 }
 
 /// Levels shared with the meter (0..1), lock-free.
@@ -102,6 +101,8 @@ enum Msg {
     Env(Arc<Vec<f32>>),
     /// A report of the recognition task with this id.
     Heard(u64, Heard),
+    /// The microphone path changed: echo cancellation on or off.
+    Input { voice_processing: bool },
     /// Whether talking over the Master cuts it off.
     Barge(bool),
     /// The mic was muted or unmuted: drop the turn in progress.
@@ -126,8 +127,9 @@ fn run_worker(
     events: UnboundedSender<AudioEvent>,
     engine: Arc<Engine>,
     levels: Arc<CallLevels>,
+    vocabulary: Vec<String>,
 ) {
-    let recognizer = AppleRecognizer::new(tx, Msg::Heard);
+    let recognizer = AppleRecognizer::new(vocabulary, tx, Msg::Heard);
     let mut listener = Listener::new(recognizer, engine.voice_processing_active());
     let mut barge = false;
     let mut env: Arc<Vec<f32>> = Arc::new(Vec::new());
@@ -153,6 +155,11 @@ fn run_worker(
                 }
             }
             Ok(Msg::Env(e)) => env = e,
+            Ok(Msg::Input { voice_processing }) => {
+                acc.clear();
+                listener.set_voice_processing(voice_processing);
+                listener.reset();
+            }
             Ok(Msg::Barge(allowed)) => barge = allowed,
             Ok(Msg::Reset) => {
                 acc.clear();
@@ -174,30 +181,40 @@ fn run_worker(
 /// The running call audio. Dropping it stops the engine (do it off the UI thread: stopping can take a moment).
 pub struct CallAudio {
     engine: Arc<Engine>,
+    voice_processing: AtomicBool,
     pub levels: Arc<CallLevels>,
     tx: Sender<Msg>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl CallAudio {
-    /// Ask for the microphone, start the engine and the worker. Blocking.
-    pub fn start(voice_processing: bool) -> Result<(CallAudio, UnboundedReceiver<AudioEvent>), String> {
+    /// Ask for the microphone, start the engine and the worker. `vocabulary` helps the
+    /// recognition with names it cannot guess. Blocking.
+    pub fn start(voice_processing: bool, vocabulary: Vec<String>) -> Result<(CallAudio, UnboundedReceiver<AudioEvent>), String> {
         agentdeck_voice_io::authorize_mic()?;
-        if !SpeechRecognizer::new().is_available() {
+        if !french_recognizer().is_available() {
             return Err(RECOGNIZER_UNAVAILABLE.into());
         }
         let (tx, rx) = mpsc::channel::<Msg>();
         let (etx, erx) = unbounded_channel::<AudioEvent>();
         let input_tx = tx.clone();
         let playback_tx = etx.clone();
+        let event_msg_tx = tx.clone();
         let engine = Engine::start(
             voice_processing,
             move |frames, rate| {
                 let _ = input_tx.send(Msg::Frames { data: frames.to_vec(), rate });
             },
             move |event| {
-                let EngineEvent::PlaybackDone { id } = event;
-                let _ = playback_tx.send(AudioEvent::PlaybackDone { id });
+                let event = match event {
+                    EngineEvent::PlaybackDone { id } => AudioEvent::PlaybackDone { id },
+                    EngineEvent::InputChanged { voice_processing } => {
+                        let _ = event_msg_tx.send(Msg::Input { voice_processing });
+                        AudioEvent::InputChanged { voice_processing }
+                    }
+                    EngineEvent::InputDead => AudioEvent::InputDead,
+                };
+                let _ = playback_tx.send(event);
             },
         )?;
         let engine = Arc::new(engine);
@@ -206,14 +223,19 @@ impl CallAudio {
             let (engine, levels, tx) = (engine.clone(), levels.clone(), tx.clone());
             std::thread::Builder::new()
                 .name("call-audio".into())
-                .spawn(move || run_worker(rx, tx, etx, engine, levels))
+                .spawn(move || run_worker(rx, tx, etx, engine, levels, vocabulary))
                 .map_err(|e| e.to_string())?
         };
-        Ok((CallAudio { engine, levels, tx, worker: Mutex::new(Some(worker)) }, erx))
+        let voice_processing = AtomicBool::new(engine.voice_processing_active());
+        Ok((CallAudio { engine, voice_processing, levels, tx, worker: Mutex::new(Some(worker)) }, erx))
     }
 
     pub fn voice_processing_active(&self) -> bool {
-        self.engine.voice_processing_active()
+        self.voice_processing.load(Ordering::Relaxed)
+    }
+
+    pub fn set_voice_processing_active(&self, on: bool) {
+        self.voice_processing.store(on, Ordering::Relaxed);
     }
 
     /// Play `path` now; `env` is its level envelope for the meter.

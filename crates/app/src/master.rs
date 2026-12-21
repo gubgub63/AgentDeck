@@ -26,14 +26,15 @@ pub struct MasterModel {
 }
 
 pub const MODELS: [MasterModel; 5] = [
-    MasterModel { id: "sonnet", label: "Sonnet", note: "Équilibré, par défaut" },
+    MasterModel { id: "claude-sonnet-5-6", label: "Sonnet 5.6", note: "Rapide et sûr, par défaut" },
+    MasterModel { id: "sonnet", label: "Sonnet", note: "Équilibré" },
     MasterModel { id: "opus", label: "Opus", note: "Consignes plus fines" },
     MasterModel { id: "fable", label: "Fable", note: "Le plus capable" },
-    MasterModel { id: "claude-sonnet-5-6", label: "Sonnet 5.6", note: "Équilibré, dernière version" },
     MasterModel { id: "claude-opus-5-6", label: "Opus 5.6", note: "Consignes plus fines, dernière version" },
 ];
 
-pub const DEFAULT_MODEL: &str = "sonnet";
+/// Best of 20 typical French requests, three tries each, at low effort.
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 
 pub fn model(id: &str) -> MasterModel {
     MODELS
@@ -77,6 +78,8 @@ pub struct AgentLine {
     pub isolated: bool,
     /// Tool waiting for approval, when `state` is `NeedsApproval`.
     pub approval_tool: Option<String>,
+    /// Where the Master's job stands once the agent stopped working ("fusionné dans main").
+    pub job: Option<String>,
 }
 
 fn state_fr(state: AttentionState) -> &'static str {
@@ -110,6 +113,12 @@ pub fn spoken_name(a: &AgentLine) -> String {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Route {
+    /// Stop the agent in `pane`.
+    Stop(usize),
+    /// Stop every agent the Master runs.
+    StopAll,
+    /// Merge the finished work of `pane` (or the only one waiting).
+    Merge(Option<usize>),
     /// Launch the pending proposal.
     Confirm,
     /// Drop the pending proposal.
@@ -160,21 +169,32 @@ const STATUS: &[&str] = &[
     "fais moi le point", "resume", "resume moi", "point sur les agents", "ca avance",
 ];
 
+const STOP: &[&str] = &["stop", "stoppe", "arrete", "annule", "interromps"];
+const STOP_ALL: &[&str] = &[
+    "arrete tout", "stop tout", "stoppe tout", "annule tout", "arrete tous les agents", "stoppe tous les agents",
+    "arrete les agents", "stoppe les agents",
+];
+const MERGE: &[&str] = &["fusionne", "merge", "fusionner"];
+
 fn starts_with_word(text: &str, word: &str) -> bool {
     text == word || text.strip_prefix(word).is_some_and(|rest| rest.starts_with(' '))
 }
 
-/// Pane named in `words` ("agent 2", "session 2", "2", or a title/project word).
-fn target_in(words: &str, agents: &[AgentLine]) -> Option<usize> {
+/// "deux" / "deuxieme" / "2", for the few agents one can have.
+fn number(word: &str) -> Option<usize> {
+    const WORDS: [(&str, &str); 8] = [
+        ("un", "premier"), ("deux", "deuxieme"), ("trois", "troisieme"), ("quatre", "quatrieme"),
+        ("cinq", "cinquieme"), ("six", "sixieme"), ("sept", "septieme"), ("huit", "huitieme"),
+    ];
+    let spelled = WORDS.iter().position(|(a, b)| *a == word || *b == word).map(|i| i + 1);
+    spelled.or_else(|| word.parse().ok()).filter(|n| (1..=99).contains(n))
+}
+
+/// Pane named by its number only ("l'agent 2", "2").
+fn numbered_target(words: &str, agents: &[AgentLine]) -> Option<usize> {
     let tokens: Vec<&str> = words.split(' ').collect();
     for (i, tok) in tokens.iter().enumerate() {
-        let num = match *tok {
-            "un" | "premier" | "1" => Some(1),
-            "deux" | "deuxieme" | "2" => Some(2),
-            "trois" | "troisieme" | "3" => Some(3),
-            "quatre" | "quatrieme" | "4" => Some(4),
-            _ => None,
-        };
+        let num = number(tok);
         let after_label = i > 0 && matches!(tokens[i - 1], "agent" | "session" | "panneau" | "pane" | "l'agent");
         if let Some(n) = num
             && (after_label || tokens.len() == 1)
@@ -183,6 +203,15 @@ fn target_in(words: &str, agents: &[AgentLine]) -> Option<usize> {
             return Some(n - 1);
         }
     }
+    None
+}
+
+/// Pane named in `words` ("agent 2", "session 2", "2", or a title/project word).
+fn target_in(words: &str, agents: &[AgentLine]) -> Option<usize> {
+    if let Some(pane) = numbered_target(words, agents) {
+        return Some(pane);
+    }
+    let tokens: Vec<&str> = words.split(' ').collect();
     let significant: Vec<&str> = tokens.iter().copied().filter(|t| t.len() >= 4).collect();
     let mut best: Option<(usize, usize)> = None;
     for a in agents {
@@ -256,6 +285,23 @@ pub fn route(text: &str, agents: &[AgentLine], has_proposal: bool) -> Route {
             return Route::Approve(None);
         }
     }
+    if STOP_ALL.contains(&bare) {
+        return Route::StopAll;
+    }
+    // Only a bare order with a number is local: "arrête l'agent 2 et fais plutôt X" is for the model.
+    let ordered = |words: &[&str]| words.iter().find(|w| starts_with_word(bare, w)).map(|w| bare[w.len()..].trim());
+    let short = |rest: &str| rest.split(' ').count() <= 3;
+    if let Some(pane) = ordered(STOP).filter(|r| short(r)).and_then(|r| numbered_target(r, agents)) {
+        return Route::Stop(pane);
+    }
+    if let Some(rest) = ordered(MERGE).filter(|r| short(r)) {
+        if rest.is_empty() || rest == "le" || rest == "tout" {
+            return Route::Merge(None);
+        }
+        if let Some(pane) = numbered_target(rest, agents) {
+            return Route::Merge(Some(pane));
+        }
+    }
     if STATUS.iter().any(|w| bare == *w || bare.starts_with(&format!("{w} ")) || bare.ends_with(&format!(" {w}"))) {
         return Route::Status;
     }
@@ -287,42 +333,64 @@ pub fn voice_approvable(tool: &str) -> bool {
 
 // ---- local speech (0 token) -----------------------------------------------------------
 
-/// One spoken line per session, built from app state only.
-pub fn status_briefing(agents: &[AgentLine]) -> String {
-    if agents.is_empty() {
+/// One spoken line per session, then what waits to start. Built from app state only.
+/// Above three sessions, those in the same state share a line: a long list is tiring to hear.
+pub fn status_briefing(agents: &[AgentLine], waiting: &[String]) -> String {
+    if agents.is_empty() && waiting.is_empty() {
         return "Aucun agent n'est lancé pour l'instant.".into();
     }
     let mut lines = Vec::new();
+    let mut grouped: Vec<(&str, Vec<usize>)> = Vec::new();
     for a in agents {
-        let mut line = format!("{} {}", capitalize(&spoken_name(a)), state_fr(a.state));
+        let state = match (&a.job, a.state) {
+            // The job says more than "a terminé", but never hides a live turn.
+            (Some(job), AttentionState::Idle | AttentionState::DoneUnread | AttentionState::Error) => job.as_str(),
+            _ => state_fr(a.state),
+        };
+        if agents.len() > 3 && a.approval_tool.is_none() {
+            match grouped.iter_mut().find(|(s, _)| *s == state) {
+                Some((_, panes)) => panes.push(a.pane + 1),
+                None => grouped.push((state, vec![a.pane + 1])),
+            }
+            continue;
+        }
+        let mut line = format!("{} : {state}", capitalize(&spoken_name(a)));
         if let (AttentionState::NeedsApproval, Some(tool)) = (a.state, &a.approval_tool) {
             line.push_str(&format!(" pour {tool}"));
         }
         lines.push(format!("{line}."));
     }
+    for (state, panes) in grouped {
+        let who = match panes.as_slice() {
+            [one] => agents.iter().find(|a| a.pane + 1 == *one).map(spoken_name).unwrap_or_default(),
+            [first @ .., last] => {
+                let first: Vec<String> = first.iter().map(usize::to_string).collect();
+                format!("les agents {} et {last}", first.join(", "))
+            }
+            [] => continue,
+        };
+        lines.push(format!("{} : {who}.", capitalize(state)));
+    }
+    match waiting {
+        [] => {}
+        [one] => lines.push(format!("En attente : {one}.")),
+        many => lines.push(format!("{} en attente : {}.", many.len(), many.join(", "))),
+    }
     lines.join(" ")
 }
 
-/// Spoken when a session the Master follows finishes its turn. `result` is the agent's
-/// own `RESULT:` line when it wrote one.
-pub fn finished_briefing(a: &AgentLine, files: u32, adds: u32, dels: u32, result: Option<&str>) -> String {
+/// Spoken when an agent the Master follows finishes a turn outside of any job. `result` is
+/// the agent's own `RESULT:` line when it wrote one.
+pub fn finished_briefing(a: &AgentLine, result: Option<&str>) -> String {
     let who = capitalize(&spoken_name(a));
     if a.state == AttentionState::Error {
         return format!("{who} s'est arrêté sur une erreur.");
     }
-    let plural = if files > 1 { "s" } else { "" };
-    if let Some(r) = result.map(str::trim).filter(|r| !r.is_empty()) {
-        return if files > 0 {
-            format!("{who} a terminé : {}, {files} fichier{plural} modifié{plural}.", r.trim_end_matches('.'))
-        } else {
-            format!("{who} a terminé : {r}")
-        };
-    }
-    if files == 0 {
-        let gist = crate::session::one_line(&a.snippet, 110);
-        return if gist.is_empty() { format!("{who} a terminé.") } else { format!("{who} a terminé : {gist}") };
-    }
-    format!("{who} a terminé : {files} fichier{plural} modifié{plural}, plus {adds}, moins {dels}.")
+    let gist = match result.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => r.to_string(),
+        None => crate::session::one_line(&a.snippet, 110),
+    };
+    if gist.is_empty() { format!("{who} a terminé.") } else { format!("{who} a terminé : {gist}") }
 }
 
 pub fn approval_briefing(a: &AgentLine, tool: &str) -> String {
@@ -334,7 +402,7 @@ pub fn approval_briefing(a: &AgentLine, tool: &str) -> String {
     }
 }
 
-fn capitalize(s: &str) -> String {
+pub(crate) fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
@@ -418,32 +486,31 @@ pub fn resolve_project(raw: Option<&str>, projects: &[ProjectLine], selected: Op
 
 // ---- the model call -------------------------------------------------------------------
 
-pub const SYSTEM_PROMPT: &str = "You are the Master of AgentDeck, a voice-first conductor for coding agents (Claude Code, Codex).
-You never write code and have no tools. You decide, brief, and report.
-Input is a voice transcript and may contain recognition errors; infer intent.
-If LAST shows you were interrupted, do not repeat yourself; answer the new request.
+pub const SYSTEM_PROMPT: &str = r#"You are the Master of AgentDeck: a voice-first conductor who delegates all work to coding agents. You never code and have no tools.
+Act at once. Never ask permission to launch and never offer to do something: do it.
+Input is a French voice transcript with possible recognition errors; infer intent, misheard project names included.
 
-OUTPUT: exactly one JSON object on one line, nothing else:
-{\"say\":\"...\",\"action\":null}
-{\"say\":\"...\",\"action\":{\"type\":\"launch\",\"project\":\"P1\",\"agent\":\"claude\",\"isolated\":true,\"title\":\"...\",\"prompt\":\"...\"}}
-{\"say\":\"...\",\"action\":{\"type\":\"send\",\"pane\":2,\"prompt\":\"...\"}}
+OUTPUT: one JSON object on one line, nothing else:
+{"say":"...","do":[...]}
+"say": spoken French, max 20 words, what you are doing. No markdown, no IDs read aloud.
+"do": 0 to 6 of
+{"op":"launch","id":"a","project":"P1","title":"2-5 French words","size":"s|m|l","after":"b","prompt":"..."}
+{"op":"send","agent":2,"prompt":"..."}
+{"op":"stop","agent":2}
+{"op":"merge","agent":2}
 
-\"say\": spoken French, 1-2 short sentences, no markdown, no lists, no IDs read aloud.
-If you propose a launch, end \"say\" with a short yes/no question.
-
-LAUNCH RULES
-- \"project\" must be a key from PROJECTS (P1, P2...). If the project is ambiguous, ask which one; action null.
-- isolated=true for any new feature or multi-file change; false only for a quick read-only question.
-- agent=claude unless the user names codex.
-- title: 2-5 words, French.
-- prompt (English, self-contained, at most 120 words): Goal. Known context (only what the user said). Steps expected. Done when: it builds and tests pass. Constraints: minimal diff, match code style, do not touch unrelated files. Never invent file names. Do not add a RESULT line: the app does.
-
-SEND RULES
-- Use \"send\" when the request targets a listed session; pane = its number in SESSIONS.
-
-STYLE
-- Prefer action over discussion. One clarifying question max, only when acting would likely be wrong.
-- Never repeat the session list. Never explain your reasoning.";
+RULES
+- Split a request into independent agents when its parts touch different projects or unrelated areas: they run in parallel. One agent when parts share files.
+- "after": id of the launch this one must wait for, only when it needs its result. Else omit it.
+- size: s = question or tiny edit, m = normal feature or fix, l = architecture or hard bug.
+- The request is about work a listed session does or did: "send" to it. Add "now":true only to make it drop its current work.
+- Merging is automatic once checks pass: "merge" only when the user asks.
+- Add "cli":"codex" only when the user names Codex.
+- Project unclear among several: ask which one, "do":[]. Decide everything else yourself.
+- Deploy, publish, delete data, force-push: keep "do", add "confirm":true at top level, and "say" asks for a yes.
+- prompt: English, self-contained, max 90 words: goal, facts the user gave, done when. Never invent file names or facts.
+- No work to do: just answer in "say", "do":[].
+- If the last exchange was interrupted, do not repeat it."#;
 
 /// A project the Master can launch agents in.
 #[derive(Debug, Clone, PartialEq)]
@@ -453,6 +520,49 @@ pub struct ProjectLine {
     pub name: String,
     pub branch: Option<String>,
 }
+
+/// Projects described in one request; the others are only named, when none seems to fit.
+const MAX_LISTED: usize = 12;
+const MAX_NAMED: usize = 60;
+
+/// How well `request` names the project: 2 for its whole name, 1 for one of its words.
+fn cited(request: &str, name: &str) -> usize {
+    let name = normalize(name);
+    let request = format!(" {request} ");
+    let tight = name.replace(' ', "");
+    if tight.len() >= 3 && (request.contains(&format!(" {name} ")) || request.replace(' ', "").contains(&tight)) {
+        return 2;
+    }
+    usize::from(name.split(' ').any(|w| w.len() >= 4 && request.contains(&format!(" {w} "))))
+}
+
+/// The projects worth describing for `request`, best first (indexes into `projects`), and the
+/// names of the others when the request does not name any project it could match.
+/// `projects` comes in order of preference (recent first).
+pub fn pick_projects(
+    projects: &[ProjectLine],
+    selected: Option<usize>,
+    agents: &[AgentLine],
+    request: &str,
+) -> (Vec<usize>, Vec<String>) {
+    let norm = normalize(request);
+    let rank = |i: usize| {
+        let p = &projects[i];
+        let live = agents.iter().any(|a| a.project == p.name);
+        (std::cmp::Reverse(cited(&norm, &p.name)), selected != Some(i), !live)
+    };
+    let mut order: Vec<usize> = (0..projects.len()).collect();
+    order.sort_by_key(|i| rank(*i));
+    let any_cited = order.first().is_some_and(|i| cited(&norm, &projects[*i].name) > 0);
+    let rest = order.split_off(order.len().min(MAX_LISTED));
+    let named = if any_cited { Vec::new() } else { rest.iter().take(MAX_NAMED).map(|i| projects[*i].name.clone()).collect() };
+    (order, named)
+}
+
+/// `(user request, your reply, you were interrupted)`.
+pub type Exchange = (String, String, bool);
+/// Exchanges the Master remembers, one line each.
+pub const MEMORY: usize = 4;
 
 fn state_en(state: AttentionState) -> &'static str {
     match state {
@@ -464,14 +574,15 @@ fn state_en(state: AttentionState) -> &'static str {
     }
 }
 
-/// The user turn. Stable parts first (PROJECTS, SESSIONS) so the cacheable prefix only
-/// changes when the workspace does; SELECTED, LAST and REQUEST come last.
-/// `last` is `(user request, your reply, you were interrupted)`.
+/// The user turn: only the projects worth it, one line per session, a short memory.
+/// `others` are projects known by name only; `waiting` are jobs not started yet.
 pub fn user_message(
     projects: &[ProjectLine],
-    selected: Option<usize>,
+    others: &[String],
+    selected: Option<&str>,
     agents: &[AgentLine],
-    last: Option<(&str, &str, bool)>,
+    waiting: &[String],
+    memory: &[Exchange],
     request: &str,
 ) -> String {
     let mut out = String::from("PROJECTS:\n");
@@ -484,18 +595,21 @@ pub fn user_message(
             None => out.push_str(&format!("{} · {}\n", p.key, p.name)),
         }
     }
+    if !others.is_empty() {
+        out.push_str(&format!("OTHER PROJECTS (use the name): {}\n", others.join(", ")));
+    }
     out.push_str("SESSIONS:\n");
     if agents.is_empty() {
         out.push_str("none\n");
     }
     for a in agents {
-        let mut tags = vec![agent_fr(a.kind), state_en(a.state)];
-        if a.isolated {
-            tags.push("worktree");
-        }
+        let mut tags = vec![agent_fr(a.kind).to_string(), state_en(a.state).to_string()];
         if let Some(p) = projects.iter().find(|p| p.name == a.project) {
-            tags.push(&p.key);
+            tags.push(p.key.clone());
+        } else if !a.project.is_empty() {
+            tags.push(a.project.clone());
         }
+        tags.extend(a.job.clone());
         out.push_str(&format!(
             "{}. [{}] {} — {}\n",
             a.pane + 1,
@@ -504,24 +618,26 @@ pub fn user_message(
             crate::session::one_line(&a.snippet, 80),
         ));
     }
-    match selected.and_then(|i| projects.get(i)) {
-        Some(p) => out.push_str(&format!("SELECTED: {}\n", p.key)),
-        None => out.push_str("SELECTED: none\n"),
+    if !waiting.is_empty() {
+        out.push_str(&format!("WAITING TO START: {}\n", waiting.join(", ")));
     }
-    if let Some((user, master, interrupted)) = last {
+    out.push_str(&format!("SELECTED: {}\n", selected.unwrap_or("none")));
+    for (user, master, interrupted) in memory.iter().rev().take(MEMORY).rev() {
         let user = crate::session::one_line(user, 160);
         let master = crate::session::one_line(master, 160);
-        if interrupted {
-            out.push_str(&format!("LAST: user: {user} / you (interrupted after): \"{master}\"\n"));
+        if *interrupted {
+            out.push_str(&format!("BEFORE: user: {user} / you (interrupted after): \"{master}\"\n"));
         } else {
-            out.push_str(&format!("LAST: user: {user} / you: {master}\n"));
+            out.push_str(&format!("BEFORE: user: {user} / you: {master}\n"));
         }
     }
     out.push_str(&format!("REQUEST: {}", request.trim()));
     out
 }
 
-const RESULT_FOOTER: &str = "End your final message with one line: RESULT: <what changed, ≤2 sentences, in French>.";
+/// Agents run without approvals: what leaves the machine stays out unless it was asked for.
+const RESULT_FOOTER: &str = "Work alone to the end: decide, do not ask. Do not push, deploy, publish, or touch anything outside this folder unless the task says so. Your work is committed and merged for you: do not mention git.
+End your final message with one line: RESULT: <what changed, one French sentence to be read aloud, max 20 words, no code or file names>.";
 
 /// The brief sent to an agent, ending with the RESULT instruction (added once).
 pub fn with_result_footer(prompt: &str) -> String {
@@ -545,42 +661,127 @@ pub fn result_line(text: &str) -> Option<String> {
     })
 }
 
+/// How much thinking a task deserves: sets the effort of its agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Size {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl Size {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_lowercase()).as_deref().and_then(|s| s.chars().next()) {
+            Some('s') => Size::Small,
+            Some('l') => Size::Large,
+            _ => Size::Medium,
+        }
+    }
+
+    /// Effort level, the same names for Claude and Codex.
+    pub fn effort(self) -> &'static str {
+        match self {
+            Size::Small => "low",
+            Size::Medium => "medium",
+            Size::Large => "high",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MasterAction {
-    Launch { kind: AgentKind, project: Option<String>, isolated: bool, title: String, prompt: String },
-    Send { pane: usize, prompt: String },
+    Launch {
+        /// Name other launches of the same reply refer to in `after`.
+        id: Option<String>,
+        kind: AgentKind,
+        project: Option<String>,
+        title: String,
+        size: Size,
+        after: Option<String>,
+        prompt: String,
+    },
+    /// `now`: drop the current work first.
+    Send { pane: usize, prompt: String, now: bool },
+    Stop { pane: usize },
+    Merge { pane: usize },
 }
+
+/// Actions taken from one reply.
+const MAX_ACTIONS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MasterReply {
     pub say: String,
-    pub action: Option<MasterAction>,
+    pub actions: Vec<MasterAction>,
+    /// Sensitive: the user says yes first.
+    pub confirm: bool,
 }
 
 #[derive(Deserialize)]
 struct RawReply {
     #[serde(default)]
     say: String,
+    #[serde(default, rename = "do")]
+    actions: Vec<serde_json::Value>,
     #[serde(default)]
-    action: Option<RawAction>,
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
 struct RawAction {
-    #[serde(rename = "type", default)]
-    kind: String,
+    op: String,
     #[serde(default)]
-    agent: Option<String>,
+    id: Option<String>,
+    #[serde(default)]
+    cli: Option<String>,
     #[serde(default)]
     project: Option<String>,
     #[serde(default)]
-    isolated: Option<bool>,
-    #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    size: Option<String>,
+    /// A name, or a list of one.
+    #[serde(default)]
+    after: serde_json::Value,
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
-    pane: Option<usize>,
+    agent: Option<usize>,
+    #[serde(default)]
+    now: bool,
+}
+
+fn filled(text: Option<String>) -> Option<String> {
+    text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// One action; anything incomplete is dropped.
+fn parse_action(raw: serde_json::Value) -> Option<MasterAction> {
+    let a: RawAction = serde_json::from_value(raw).ok()?;
+    let pane = a.agent.and_then(|n| n.checked_sub(1));
+    match a.op.as_str() {
+        "launch" => {
+            let prompt = filled(a.prompt)?;
+            let after = match a.after {
+                serde_json::Value::Array(list) => list.into_iter().next(),
+                other => Some(other),
+            };
+            Some(MasterAction::Launch {
+                id: filled(a.id),
+                kind: if a.cli.as_deref() == Some("codex") { AgentKind::Codex } else { AgentKind::Claude },
+                project: filled(a.project),
+                title: filled(a.title).unwrap_or_else(|| crate::session::one_line(&prompt, 40)),
+                size: Size::parse(a.size.as_deref()),
+                after: filled(after.and_then(|v| v.as_str().map(str::to_string))),
+                prompt,
+            })
+        }
+        "send" => Some(MasterAction::Send { pane: pane?, prompt: filled(a.prompt)?, now: a.now }),
+        "stop" => Some(MasterAction::Stop { pane: pane? }),
+        "merge" => Some(MasterAction::Merge { pane: pane? }),
+        _ => None,
+    }
 }
 
 /// Read the model's JSON; plain prose falls back to a spoken reply with no action.
@@ -591,32 +792,17 @@ pub fn parse_reply(raw: &str) -> MasterReply {
         _ => "",
     };
     let Ok(r) = serde_json::from_str::<RawReply>(json) else {
-        return MasterReply { say: text.to_string(), action: None };
+        // Broken JSON is never read aloud: only its "say", if there is one.
+        let say = match decode_say(text) {
+            Some((say, _)) => say.trim().to_string(),
+            None if text.starts_with(['{', '`']) => "Je n'ai pas compris ma propre réponse. Redis-le moi.".into(),
+            None => text.to_string(),
+        };
+        return MasterReply { say, actions: Vec::new(), confirm: false };
     };
-    let action = r.action.and_then(|a| {
-        let prompt = a.prompt.unwrap_or_default().trim().to_string();
-        match a.kind.as_str() {
-            "launch" if !prompt.is_empty() => Some(MasterAction::Launch {
-                kind: if a.agent.as_deref() == Some("codex") { AgentKind::Codex } else { AgentKind::Claude },
-                project: a.project.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
-                isolated: a.isolated.unwrap_or(true),
-                title: a.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| {
-                    crate::session::one_line(&prompt, 40)
-                }),
-                prompt,
-            }),
-            "send" if !prompt.is_empty() => {
-                a.pane.filter(|p| (1..=4).contains(p)).map(|p| MasterAction::Send { pane: p - 1, prompt })
-            }
-            _ => None,
-        }
-    });
-    let say = if r.say.trim().is_empty() && action.is_some() {
-        "Voici ce que je propose. On y va ?".to_string()
-    } else {
-        r.say.trim().to_string()
-    };
-    MasterReply { say, action }
+    let actions: Vec<MasterAction> = r.actions.into_iter().filter_map(parse_action).take(MAX_ACTIONS).collect();
+    let say = if r.say.trim().is_empty() && !actions.is_empty() { "C'est parti.".to_string() } else { r.say.trim().to_string() };
+    MasterReply { say, confirm: r.confirm && !actions.is_empty(), actions }
 }
 
 /// Result of one `claude -p` call, with what it cost.
@@ -668,7 +854,7 @@ pub fn parse_cli_output(stdout: &str) -> Result<CallOutcome, String> {
 /// Streamed, so the voice can start before the reply is complete.
 pub fn cli_args(model: &str, user: &str) -> Vec<String> {
     [
-        "-p", user, "--model", model, "--system-prompt", SYSTEM_PROMPT, "--tools", "", "--strict-mcp-config",
+        "-p", user, "--model", model, "--effort", "low", "--system-prompt", SYSTEM_PROMPT, "--tools", "", "--strict-mcp-config",
         "--setting-sources", "", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages",
     ]
@@ -915,6 +1101,7 @@ mod tests {
             state,
             isolated: true,
             approval_tool: (state == AttentionState::NeedsApproval).then(|| "Bash".into()),
+            job: None,
         }
     }
 
@@ -974,6 +1161,21 @@ mod tests {
     }
 
     #[test]
+    fn stops_and_merges_are_local_only_when_the_order_is_bare() {
+        let agents = [agent(0, "Export PDF", AttentionState::Working), agent(9, "Login", AttentionState::Idle)];
+        assert_eq!(route("Arrête l'agent 1", &agents, false), Route::Stop(0));
+        assert_eq!(route("stoppe l'agent 10", &agents, false), Route::Stop(9));
+        assert_eq!(route("Arrête tout !", &agents, false), Route::StopAll);
+        assert_eq!(route("fusionne", &agents, false), Route::Merge(None));
+        assert_eq!(route("Fusionne l'agent dix", &agents, false), Route::Ask("Fusionne l'agent dix".into()));
+        assert_eq!(route("fusionne l'agent 10", &agents, false), Route::Merge(Some(9)));
+        for open in ["arrête l'agent 1 et fais plutôt le login", "arrête l'agent 4", "fusionne les deux écrans de réglages"] {
+            assert!(matches!(route(open, &agents, false), Route::Ask(_)), "{open}");
+        }
+        assert_eq!(route("arrête", &agents, false), Route::Silence);
+    }
+
+    #[test]
     fn open_requests_go_to_the_model() {
         let agents = [];
         assert_eq!(
@@ -993,31 +1195,34 @@ mod tests {
 
     #[test]
     fn briefings_are_short_and_local() {
-        let a = agent(1, "Export PDF", AttentionState::DoneUnread);
-        assert_eq!(finished_briefing(&a, 3, 120, 30, None), "L'agent 2 (Export PDF) a terminé : 3 fichiers modifiés, plus 120, moins 30.");
-        assert_eq!(finished_briefing(&a, 1, 4, 0, None), "L'agent 2 (Export PDF) a terminé : 1 fichier modifié, plus 4, moins 0.");
-        assert!(finished_briefing(&a, 0, 0, 0, None).contains("J'ai ajouté le bouton."));
         let w = agent(2, "Tests", AttentionState::NeedsApproval);
-        assert_eq!(status_briefing(&[w.clone()]), "L'agent 3 (Tests) attend une validation pour Bash.");
+        let merged = AgentLine { job: Some("fusionné dans main".into()), ..agent(1, "Export PDF", AttentionState::DoneUnread) };
+        assert_eq!(
+            status_briefing(&[merged.clone(), w.clone()], &["Doc".into()]),
+            "L'agent 2 (Export PDF) : fusionné dans main. L'agent 3 (Tests) : attend une validation pour Bash. En attente : Doc."
+        );
+        // A new turn of a merged agent is what counts.
+        let again = AgentLine { state: AttentionState::Working, ..merged };
+        assert_eq!(status_briefing(&[again], &[]), "L'agent 2 (Export PDF) : en cours.");
+        assert_eq!(status_briefing(&[], &["A".into(), "B".into()]), "2 en attente : A, B.");
+        // Many agents: one line per state, so it stays short to hear.
+        let job = |pane, state: &str| AgentLine { job: Some(state.into()), ..agent(pane, "T", AttentionState::DoneUnread) };
+        let many = [job(0, "fusionné dans main"), job(1, "arrêté"), job(2, "fusionné dans main"), job(3, "fusionné dans main"), w.clone()];
+        assert_eq!(
+            status_briefing(&many, &[]),
+            "L'agent 3 (Tests) : attend une validation pour Bash. Fusionné dans main : les agents 1, 3 et 4. Arrêté : l'agent 2 (T)."
+        );
+        assert_eq!(status_briefing(&[], &[]), "Aucun agent n'est lancé pour l'instant.");
         assert!(approval_briefing(&w, "Bash").contains("au clic"));
         assert!(approval_briefing(&w, "Read").contains("autorise"));
-        assert_eq!(status_briefing(&[]), "Aucun agent n'est lancé pour l'instant.");
     }
 
     #[test]
     fn briefing_uses_the_agents_result_line() {
         let a = agent(1, "Export PDF", AttentionState::DoneUnread);
-        assert_eq!(
-            finished_briefing(&a, 0, 0, 0, Some("Export PDF ajouté.")),
-            "L'agent 2 (Export PDF) a terminé : Export PDF ajouté."
-        );
-        assert_eq!(
-            finished_briefing(&a, 3, 120, 30, Some("Export PDF ajouté.")),
-            "L'agent 2 (Export PDF) a terminé : Export PDF ajouté, 3 fichiers modifiés."
-        );
-        assert!(finished_briefing(&a, 1, 4, 0, Some("  ")).contains("plus 4"));
-        let err = agent(1, "Export PDF", AttentionState::Error);
-        assert!(finished_briefing(&err, 1, 4, 0, Some("ok")).contains("erreur"));
+        assert_eq!(finished_briefing(&a, Some("Export PDF ajouté.")), "L'agent 2 (Export PDF) a terminé : Export PDF ajouté.");
+        assert_eq!(finished_briefing(&a, Some("  ")), "L'agent 2 (Export PDF) a terminé : J'ai ajouté le bouton.");
+        assert!(finished_briefing(&agent(1, "Export PDF", AttentionState::Error), Some("ok")).contains("erreur"));
     }
 
     fn projects() -> Vec<ProjectLine> {
@@ -1031,32 +1236,45 @@ mod tests {
     #[test]
     fn user_message_is_one_line_per_session() {
         let agents = [agent(0, "Export PDF", AttentionState::Working)];
-        let msg = user_message(&projects(), Some(0), &agents, None, "Ajoute un export");
+        let msg = user_message(&projects(), &[], Some("P1"), &agents, &[], &[], "Ajoute un export");
         assert_eq!(
             msg,
             "PROJECTS:\nP1 · MyAgentApp · main\nP2 · Site Vitrine\nP3 · Site Admin · dev\nSESSIONS:\n\
-             1. [Claude · working · worktree · P1] Export PDF — J'ai ajouté le bouton.\nSELECTED: P1\nREQUEST: Ajoute un export"
+             1. [Claude · working · P1] Export PDF — J'ai ajouté le bouton.\nSELECTED: P1\nREQUEST: Ajoute un export"
         );
-        let none = user_message(&[], None, &[], None, " go ");
+        let none = user_message(&[], &[], None, &[], &[], &[], " go ");
         assert_eq!(none, "PROJECTS:\nnone\nSESSIONS:\nnone\nSELECTED: none\nREQUEST: go");
     }
 
     #[test]
-    fn user_message_prefix_is_stable_when_only_the_tail_changes() {
-        let agents = [agent(0, "Export PDF", AttentionState::Working)];
-        let a = user_message(&projects(), Some(0), &agents, None, "Ajoute un export");
-        let b = user_message(&projects(), Some(2), &agents, Some(("avant", "ok", false)), "Autre chose");
-        let cut = |m: &str| m[..m.find("SELECTED:").unwrap()].to_string();
-        assert_eq!(cut(&a), cut(&b));
-        assert!(b.contains("SELECTED: P3\nLAST: user: avant / you: ok\nREQUEST: Autre chose"));
-        let interrupted = user_message(&projects(), None, &[], Some(("va sur", "Je lance un", true)), "x");
-        assert!(interrupted.contains("LAST: user: va sur / you (interrupted after): \"Je lance un\"\n"));
+    fn user_message_carries_the_queue_and_the_last_four_exchanges() {
+        let memory: Vec<Exchange> = (0..6).map(|i| (format!("demande {i}"), "ok".into(), i == 5)).collect();
+        let msg = user_message(&projects(), &["nourino".into()], None, &[], &["Doc".into()], &memory, "x");
+        assert!(msg.contains("OTHER PROJECTS (use the name): nourino\n"));
+        assert!(msg.contains("WAITING TO START: Doc\n"));
+        assert!(!msg.contains("demande 1") && msg.contains("BEFORE: user: demande 2 / you: ok\n"));
+        assert!(msg.contains("BEFORE: user: demande 5 / you (interrupted after): \"ok\"\nREQUEST: x"));
+    }
+
+    #[test]
+    fn only_the_projects_that_matter_are_described() {
+        let many: Vec<ProjectLine> = (0..30)
+            .map(|i| ProjectLine { key: format!("P{}", i + 1), name: format!("projet{i}"), branch: None })
+            .chain([ProjectLine { key: "P31".into(), name: "SummitStride".into(), branch: None }])
+            .collect();
+        let (listed, named) = pick_projects(&many, Some(20), &[], "corrige le login de summit stride");
+        assert_eq!((listed[0], listed[1], listed.len()), (30, 20, MAX_LISTED));
+        assert!(named.is_empty());
+        let (listed, named) = pick_projects(&many, None, &[], "corrige le login");
+        assert_eq!(listed, (0..MAX_LISTED).collect::<Vec<_>>());
+        assert_eq!(named.len(), 31 - MAX_LISTED);
+        assert!(named.contains(&"SummitStride".to_string()));
     }
 
     #[test]
     fn result_footer_is_added_once() {
         let once = with_result_footer("Fix the bug.\n");
-        assert!(once.starts_with("Fix the bug.\n\nEnd your final message with one line: RESULT:"));
+        assert!(once.starts_with("Fix the bug.\n\nWork alone to the end") && once.contains("with one line: RESULT:"));
         assert_eq!(with_result_footer(&once), once);
         assert_eq!(with_result_footer("Do X. RESULT: done"), "Do X. RESULT: done");
     }
@@ -1109,34 +1327,64 @@ mod tests {
     }
 
     #[test]
-    fn parses_launch_send_and_prose_replies() {
-        let launch = parse_reply(
-            r#"{"say":"Je lance un agent. On y va ?","action":{"type":"launch","agent":"claude","isolated":true,"title":"Export PDF","prompt":"Ajoute l'export."}}"#,
+    fn parses_every_action_of_a_reply() {
+        let r = parse_reply(
+            r#"```json
+{"say":"Je lance deux agents.","do":[
+{"op":"launch","id":"a","project":" P2 ","title":"Export PDF","size":"l","prompt":"Add it."},
+{"op":"launch","project":"nourino","cli":"codex","after":["a"],"prompt":"Then announce it."},
+{"op":"send","agent":2,"prompt":"Relance","now":true},
+{"op":"stop","agent":1},{"op":"merge","agent":3}]}
+```"#,
         );
-        assert_eq!(launch.say, "Je lance un agent. On y va ?");
+        assert_eq!(r.say, "Je lance deux agents.");
+        assert!(!r.confirm);
         assert_eq!(
-            launch.action,
-            Some(MasterAction::Launch {
-                kind: AgentKind::Claude,
-                project: None,
-                isolated: true,
-                title: "Export PDF".into(),
-                prompt: "Ajoute l'export.".into()
-            })
+            r.actions,
+            vec![
+                MasterAction::Launch {
+                    id: Some("a".into()),
+                    kind: AgentKind::Claude,
+                    project: Some("P2".into()),
+                    title: "Export PDF".into(),
+                    size: Size::Large,
+                    after: None,
+                    prompt: "Add it.".into(),
+                },
+                MasterAction::Launch {
+                    id: None,
+                    kind: AgentKind::Codex,
+                    project: Some("nourino".into()),
+                    title: "Then announce it.".into(),
+                    size: Size::Medium,
+                    after: Some("a".into()),
+                    prompt: "Then announce it.".into(),
+                },
+                MasterAction::Send { pane: 1, prompt: "Relance".into(), now: true },
+                MasterAction::Stop { pane: 0 },
+                MasterAction::Merge { pane: 2 },
+            ]
         );
-        let with_project = parse_reply(
-            r#"{"say":"ok","action":{"type":"launch","project":" P2 ","prompt":"Fais X"}}"#,
+    }
+
+    #[test]
+    fn malformed_actions_are_dropped_and_the_rest_kept() {
+        let r = parse_reply(
+            r#"{"say":"","confirm":true,"do":[{"op":"launch"},{"op":"send","agent":0,"prompt":"x"},{"op":"dance"},7,{"op":"stop","agent":1}]}"#,
         );
-        assert!(matches!(with_project.action, Some(MasterAction::Launch { project: Some(ref p), .. }) if p == "P2"));
-        let send = parse_reply("```json\n{\"say\":\"Je transmets.\",\"action\":{\"type\":\"send\",\"pane\":2,\"prompt\":\"Relance\"}}\n```");
-        assert_eq!(send.action, Some(MasterAction::Send { pane: 1, prompt: "Relance".into() }));
-        let codex = parse_reply(r#"{"say":"","action":{"type":"launch","agent":"codex","prompt":"Fais X"}}"#);
-        assert!(matches!(codex.action, Some(MasterAction::Launch { kind: AgentKind::Codex, isolated: true, .. })));
-        assert!(!codex.say.is_empty());
+        assert_eq!(r.actions, vec![MasterAction::Stop { pane: 0 }]);
+        assert!(r.confirm && !r.say.is_empty());
+        assert!(!parse_reply(r#"{"say":"ok","confirm":true}"#).confirm, "nothing to confirm");
+        let ten = format!(r#"{{"say":"ok","do":[{}]}}"#, vec![r#"{"op":"stop","agent":1}"#; 10].join(","));
+        assert_eq!(parse_reply(&ten).actions.len(), MAX_ACTIONS);
+    }
+
+    #[test]
+    fn prose_is_said_and_broken_json_never_read_aloud() {
         let prose = parse_reply("Peux-tu préciser le format ?");
-        assert_eq!(prose, MasterReply { say: "Peux-tu préciser le format ?".into(), action: None });
-        let bad_pane = parse_reply(r#"{"say":"ok","action":{"type":"send","pane":9,"prompt":"x"}}"#);
-        assert_eq!(bad_pane.action, None);
+        assert_eq!(prose, MasterReply { say: "Peux-tu préciser le format ?".into(), actions: vec![], confirm: false });
+        assert_eq!(parse_reply(r#"{"say":"Je lance.","do":[{"op":"laun"#).say, "Je lance.");
+        assert!(!parse_reply(r#"{"do":[{"op":"#).say.contains('{'));
     }
 
     #[test]
@@ -1158,6 +1406,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "--model" && w[1] == "sonnet"));
         assert!(a.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
         assert!(joined.contains("--verbose --include-partial-messages"));
+        assert!(joined.contains("--effort low"));
     }
 
     fn stream(deltas: &[&str]) -> Vec<String> {
@@ -1249,7 +1498,7 @@ mod tests {
         assert_eq!(tokens_label(3_250), "3,2k");
         assert_eq!(cap_label(50_000), "50k");
         assert_eq!(cap_label(0), "Illimité");
-        assert_eq!(model("nope").id, "sonnet");
-        assert_eq!(model("haiku").id, "sonnet");
+        assert_eq!(model("nope").id, DEFAULT_MODEL);
+        assert_eq!(model("haiku").id, DEFAULT_MODEL);
     }
 }

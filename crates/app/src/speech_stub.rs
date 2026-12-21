@@ -76,6 +76,9 @@ impl RecognitionRequestOptions {
     pub fn with_adds_punctuation(self, _on: bool) -> Self {
         self
     }
+    pub fn with_contextual_strings(self, _strings: impl IntoIterator<Item = String>) -> Self {
+        self
+    }
 }
 
 #[derive(Default)]
@@ -124,6 +127,10 @@ impl AudioBufferRecognitionTask {
 impl SpeechRecognizer {
     pub fn new() -> Self {
         Self
+    }
+
+    pub fn with_locale(_locale_id: &str) -> Result<Self, SpeechError> {
+        Ok(Self)
     }
 
     pub fn authorization_status() -> AuthorizationStatus {

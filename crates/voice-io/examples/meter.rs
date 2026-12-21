@@ -1,5 +1,6 @@
-//! `cargo run -p agentdeck-voice-io --example meter`: 5 s of microphone level in dB while a
-//! short tone plays through the engine.
+//! `cargo run -p agentdeck-voice-io --example meter -- [raw]`: 5 s of microphone level in dB
+//! while a short tone plays through the engine. Voice processing (the call's setting) is on
+//! unless `raw` is given; `AGENTDECK_AUDIO_DEBUG=1` prints the device formats.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -37,21 +38,24 @@ fn tone_wav(path: &std::path::Path) {
 }
 
 fn main() {
+    let voice_processing = std::env::args().nth(1).as_deref() != Some("raw");
     authorize_mic().expect("microphone");
+    let started = std::time::Instant::now();
     let level = Arc::new(AtomicU32::new(0));
     let l = level.clone();
     let engine = Engine::start(
-        false,
+        voice_processing,
         move |frames, _rate| {
             let rms = (frames.iter().map(|s| s * s).sum::<f32>() / frames.len() as f32).sqrt();
             l.store(rms.to_bits(), Ordering::Relaxed);
         },
-        |event| {
-            let EngineEvent::PlaybackDone { id } = event;
-            println!("playback {id} done");
+        |event| match event {
+            EngineEvent::PlaybackDone { id } => println!("playback {id} done"),
+            other => println!("{other:?}"),
         },
     )
     .expect("engine");
+    println!("started in {:?}", started.elapsed());
     println!("voice processing: {}", engine.voice_processing_active());
     let path = std::env::temp_dir().join("agentdeck-meter-tone.wav");
     tone_wav(&path);

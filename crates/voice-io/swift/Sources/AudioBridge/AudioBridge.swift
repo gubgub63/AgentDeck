@@ -5,28 +5,58 @@ import Foundation
 // processing, which cancels what the engine itself plays) and an AVAudioPlayerNode for the
 // Master's voice and the chimes.
 //
-// Threading: every method is callable from any thread. The Rust callbacks run on audio
-// threads while `lock` is held, so they must not call back into the engine. After
-// `ab_engine_stop` returns no callback runs again.
+// Threading: every method is callable from any thread. `control` serializes what changes the
+// engine (play, rebuild, stop); `lock` guards the small state shared with the audio threads and
+// is never held while the engine stops. The Rust callbacks run while `lock` is held, so they
+// must not call back into the engine. After `ab_engine_stop` returns no callback runs again.
+//
+// The microphone is watched: when voice processing gives only zeros, the engine is rebuilt
+// without it; when a device change stops the engine, it is rebuilt with the new format.
 
 public typealias InputCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Float>?, Int32, Double) -> Void
 public typealias EventCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UInt64) -> Void
 
 private let eventPlaybackDone: Int32 = 1
+/// The microphone path was rebuilt; id is 1 with voice processing, 0 without.
+private let eventInputChanged: Int32 = 2
+/// No sound comes from the microphone, whatever was tried.
+private let eventInputDead: Int32 = 3
+
+/// A live microphone is never exactly silent: past this delay, zeros mean a dead input.
+private let silenceTimeout = 1.5
+private let maxRebuilds = 5
 
 private func cString(_ text: String) -> UnsafeMutablePointer<CChar>? {
     return strdup(text)
+}
+
+/// Device formats on stderr when `AGENTDECK_AUDIO_DEBUG` is set.
+private func debugLog(_ text: @autoclosure () -> String) {
+    if ProcessInfo.processInfo.environment["AGENTDECK_AUDIO_DEBUG"] != nil {
+        FileHandle.standardError.write(Data("[audio] \(text())\n".utf8))
+    }
 }
 
 private final class Bridge {
     let engine = AVAudioEngine()
     let player = AVAudioPlayerNode()
     let lock = NSRecursiveLock()
+    let control = NSRecursiveLock()
+    /// Rebuilds run here, never inside an engine notification.
+    let queue = DispatchQueue(label: "agentdeck.audio-bridge")
+    var vpActive = false
+    var tapFormat: AVAudioFormat?
+    /// The input gave a non-zero sample since the last (re)build.
+    var heardSignal = false
+    var tapChannel = 0
+    var inputGeneration: UInt64 = 0
+    var rebuildFailures = 0
     var alive = true
     var muted = false
     var playing = false
     /// Bumped by every play and stop: a completion of an older playback is ignored.
     var token: UInt64 = 0
+    var playingId: UInt64 = 0
     var connectedRate: Double = 0
     var connectedChannels: AVAudioChannelCount = 0
     var ctx: UnsafeMutableRawPointer?
@@ -40,13 +70,154 @@ private final class Bridge {
         self.eventCb = eventCb
     }
 
+    /// Hands one mono channel to Rust. Voice processing can expose several channels: the
+    /// first is the processed voice, another one is used only while the first is silent.
     func deliver(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         defer { lock.unlock() }
-        guard alive, !muted, let data = buffer.floatChannelData else { return }
-        let frames = Int32(buffer.frameLength)
-        if frames > 0 {
-            inputCb(ctx, data[0], frames, buffer.format.sampleRate)
+        guard alive, let data = buffer.floatChannelData else { return }
+        let frames = Int(buffer.frameLength)
+        guard frames > 0 else { return }
+        var channel = 0
+        if !heardSignal {
+            guard let live = (0..<Int(buffer.format.channelCount)).first(where: { hasSignal(data[$0], frames) }) else { return }
+            heardSignal = true
+            tapChannel = live
+            debugLog("mic signal on channel \(live) of \(buffer.format.channelCount)")
+        }
+        channel = min(tapChannel, Int(buffer.format.channelCount) - 1)
+        if !muted {
+            inputCb(ctx, data[channel], Int32(frames), buffer.format.sampleRate)
+        }
+    }
+
+    private func hasSignal(_ samples: UnsafePointer<Float>, _ count: Int) -> Bool {
+        for i in 0..<count where abs(samples[i]) > 1e-7 { return true }
+        return false
+    }
+
+    /// Installs the microphone tap and starts the engine. Call with `control` held.
+    func startInput(vp: Bool) -> Bool {
+        let input = engine.inputNode
+        if input.isVoiceProcessingEnabled != vp {
+            do {
+                try input.setVoiceProcessingEnabled(vp)
+            } catch {
+                debugLog("voice processing \(vp): \(error)")
+                return false
+            }
+        }
+        if vp, #available(macOS 14.0, *) {
+            // Keep the user's music and other apps at their own volume.
+            input.voiceProcessingOtherAudioDuckingConfiguration =
+                AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                    enableAdvancedDucking: false, duckingLevel: .min)
+        }
+        let format = input.outputFormat(forBus: 0)
+        debugLog("vp=\(vp) hw=\(input.inputFormat(forBus: 0)) tap=\(format) out=\(engine.outputNode.outputFormat(forBus: 0))")
+        if format.channelCount == 0 || format.sampleRate <= 0 {
+            return false
+        }
+        lock.lock()
+        heardSignal = false
+        tapChannel = 0
+        inputGeneration &+= 1
+        let generation = inputGeneration
+        lock.unlock()
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            self?.deliver(buffer)
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            debugLog("engine start: \(error)")
+            input.removeTap(onBus: 0)
+            return false
+        }
+        vpActive = vp
+        tapFormat = format
+        queue.asyncAfter(deadline: .now() + silenceTimeout) { [weak self] in
+            self?.checkSignal(generation)
+        }
+        return true
+    }
+
+    /// Zeros only since the start: do without voice processing, then report a dead input.
+    private func checkSignal(_ generation: UInt64) {
+        control.lock()
+        defer { control.unlock() }
+        lock.lock()
+        let silent = alive && inputGeneration == generation && !heardSignal
+        lock.unlock()
+        guard silent else { return }
+        debugLog("no mic signal, vp=\(vpActive)")
+        if vpActive {
+            rebuild(vp: false)
+        } else {
+            send(eventInputDead, 0)
+        }
+    }
+
+    /// A device change (headphones, AirPods) stopped the engine or changed its format.
+    func configurationChanged() {
+        control.lock()
+        defer { control.unlock() }
+        guard isAlive() else { return }
+        let now = engine.inputNode.outputFormat(forBus: 0)
+        if engine.isRunning && now == tapFormat {
+            return
+        }
+        rebuild(vp: vpActive)
+    }
+
+    /// Call with `control` held.
+    private func rebuild(vp: Bool) {
+        // What was playing is lost: say it ended, so the call moves on.
+        lock.lock()
+        let cut = playing ? playingId : nil
+        playing = false
+        token &+= 1
+        lock.unlock()
+        tapFormat = nil
+        engine.inputNode.removeTap(onBus: 0)
+        player.stop()
+        engine.stop()
+        if let cut = cut {
+            send(eventPlaybackDone, cut)
+        }
+        if startInput(vp: vp) || (vp && startInput(vp: false)) {
+            rebuildFailures = 0
+            send(eventInputChanged, vpActive ? 1 : 0)
+            return
+        }
+        rebuildFailures += 1
+        if rebuildFailures >= maxRebuilds {
+            send(eventInputDead, 0)
+            return
+        }
+        // The new device may need a moment.
+        queue.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self = self else { return }
+            self.control.lock()
+            defer { self.control.unlock() }
+            if self.isAlive() && self.tapFormat == nil {
+                self.rebuild(vp: vp)
+            }
+        }
+    }
+
+    private func isAlive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return alive
+    }
+
+    private func send(_ event: Int32, _ id: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if alive {
+            eventCb(ctx, event, id)
         }
     }
 
@@ -102,73 +273,30 @@ public func ab_engine_start(
         return nil
     }
 
-    func attempt(vp: Bool) -> (Bridge, Bool)? {
+    func attempt(vp: Bool) -> Bridge? {
         let bridge = Bridge(ctx: ctx, inputCb: inputCb, eventCb: eventCb)
-        let input = bridge.engine.inputNode
-        var vpActive = false
-        if vp {
-            do {
-                try input.setVoiceProcessingEnabled(true)
-                vpActive = true
-                if #available(macOS 14.0, *) {
-                    // Keep the user's music and other apps at their own volume.
-                    input.voiceProcessingOtherAudioDuckingConfiguration =
-                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                            enableAdvancedDucking: false, duckingLevel: .min)
-                }
-            } catch {
-                return nil
-            }
-        }
-        let format = input.outputFormat(forBus: 0)
-        if format.channelCount == 0 || format.sampleRate <= 0 {
-            return nil
-        }
         bridge.engine.attach(bridge.player)
-        let mixer = bridge.engine.mainMixerNode
         let playFormat = AVAudioFormat(standardFormatWithSampleRate: 22_050, channels: 1)
-        bridge.engine.connect(bridge.player, to: mixer, format: playFormat)
+        bridge.engine.connect(bridge.player, to: bridge.engine.mainMixerNode, format: playFormat)
         bridge.connectedRate = 22_050
         bridge.connectedChannels = 1
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak bridge] buffer, _ in
-            bridge?.deliver(buffer)
-        }
-        bridge.engine.prepare()
-        do {
-            try bridge.engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            return nil
-        }
-        return (bridge, vpActive)
+        bridge.control.lock()
+        defer { bridge.control.unlock() }
+        return bridge.startInput(vp: vp) ? bridge : nil
     }
 
-    var result: (Bridge, Bool)?
-    if voiceProcessing != 0 {
-        result = attempt(vp: true)
-        // Voice processing can fail on odd devices: run without it, the caller is told.
-        if result == nil {
-            result = attempt(vp: false)
-        }
-    } else {
-        result = attempt(vp: false)
-    }
-    guard let (bridge, vpActive) = result else {
+    // Voice processing can fail on odd devices: run without it, the caller is told.
+    guard let bridge = (voiceProcessing != 0 ? attempt(vp: true) : nil) ?? attempt(vp: false) else {
         outErr?.pointee = cString("le moteur audio n'a pas démarré (micro indisponible ?)")
         return nil
     }
-    outVpActive?.pointee = vpActive ? 1 : 0
+    outVpActive?.pointee = bridge.vpActive ? 1 : 0
     bridge.observer = NotificationCenter.default.addObserver(
         forName: .AVAudioEngineConfigurationChange, object: bridge.engine, queue: nil
     ) { [weak bridge] _ in
-        // A device change (headphones, AirPods) stops the engine: bring it back.
-        guard let bridge = bridge else { return }
-        bridge.lock.lock()
-        let alive = bridge.alive
-        bridge.lock.unlock()
-        if alive && !bridge.engine.isRunning {
-            try? bridge.engine.start()
-        }
+        // Let the devices settle; the engine must not be changed inside its notification.
+        guard let queue = bridge?.queue else { return }
+        queue.asyncAfter(deadline: .now() + 0.2) { bridge?.configurationChanged() }
     }
     return Unmanaged.passRetained(bridge).toOpaque()
 }
@@ -186,6 +314,8 @@ public func ab_engine_play_file(_ tok: UnsafeMutableRawPointer?, _ path: UnsafeP
     guard let file = try? AVAudioFile(forReading: url) else { return -2 }
     let format = file.processingFormat
 
+    b.control.lock()
+    defer { b.control.unlock() }
     b.lock.lock()
     defer { b.lock.unlock() }
     guard b.alive else { return -3 }
@@ -201,12 +331,15 @@ public func ab_engine_play_file(_ tok: UnsafeMutableRawPointer?, _ path: UnsafeP
     }
     if !b.engine.isRunning {
         try? b.engine.start()
+        // `play` on a stopped engine raises an exception: report it instead.
+        guard b.engine.isRunning else { return -4 }
     }
     b.player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak b] _ in
         b?.playbackFinished(token: mine, id: id)
     }
     b.player.play()
     b.playing = true
+    b.playingId = id
     return 0
 }
 
@@ -283,7 +416,10 @@ public func ab_engine_stop(_ tok: UnsafeMutableRawPointer?) {
         NotificationCenter.default.removeObserver(observer)
         b.observer = nil
     }
+    // Wait for a rebuild in flight; a later one sees `alive` false.
+    b.control.lock()
     b.engine.inputNode.removeTap(onBus: 0)
     b.player.stop()
     b.engine.stop()
+    b.control.unlock()
 }

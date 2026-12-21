@@ -127,6 +127,11 @@ pub struct TurnDetector {
 }
 
 impl TurnDetector {
+    /// Echo cancellation came or went with a device change.
+    pub fn set_voice_processing(&mut self, vp: bool) {
+        self.vp = vp;
+    }
+
     pub fn new(vp: bool) -> Self {
         Self {
             vad: Vad::new(20),
