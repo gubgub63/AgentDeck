@@ -98,6 +98,8 @@ pub struct Workspace {
     pub hovered_project: Option<usize>,
     /// Conversation id under the pointer; used to reveal the quiet trash action.
     pub hovered_conversation: Option<String>,
+    /// Conversations whose change summary is unfolded in the sidebar.
+    pub summary_open: HashSet<String>,
     /// Project whose `+` or `…` menu is open, so the actions stay visible.
     pub sidebar_menu_project: Option<usize>,
     /// Sidebar filter field (projects and conversation titles).
@@ -195,7 +197,12 @@ impl Workspace {
                 PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
                 PaneEvent::GitDirty => this.reload_changes(cx),
                 PaneEvent::UserTurn => this.arm_verify(cx),
-                PaneEvent::TurnCompleted => this.on_turn_completed(cx),
+                PaneEvent::TurnCompleted => {
+                    // The turn's file changes are known now: refresh the stored summary.
+                    this.remember_pane_conversation(pane, cx);
+                    this.reload_all(cx);
+                    this.on_turn_completed(cx);
+                }
                 PaneEvent::Login(kind) => this.run_auth(*kind, AuthAction::Login, Some(pane.downgrade()), window, cx),
                 PaneEvent::Logout(kind) => this.run_auth(*kind, AuthAction::Logout, Some(pane.downgrade()), window, cx),
                 PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),
@@ -316,6 +323,7 @@ impl Workspace {
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
             hovered_project: None,
             hovered_conversation: None,
+            summary_open: HashSet::new(),
             sidebar_menu_project: None,
             search,
             usage,
@@ -528,6 +536,13 @@ impl Workspace {
     pub fn toggle_show_all(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(e) = self.projects.get_mut(ix) {
             e.show_all = !e.show_all;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_summary(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.summary_open.remove(id) {
+            self.summary_open.insert(id.to_string());
         }
         cx.notify();
     }

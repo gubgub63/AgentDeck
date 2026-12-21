@@ -73,6 +73,7 @@ pub(crate) fn list_all(codex_home: &Path) -> Vec<ConversationSummary> {
                 title: util::make_title(&src),
                 updated_at_ms: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 source: db.clone(),
+                summary: None,
             })
         })?;
         rows.collect()

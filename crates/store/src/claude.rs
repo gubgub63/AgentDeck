@@ -132,6 +132,7 @@ pub(crate) fn list_all(root: &Path) -> Vec<ConversationSummary> {
                     title: h.title,
                     updated_at_ms: h.updated_at_ms,
                     source: fp,
+                    summary: None,
                 });
             }
         }

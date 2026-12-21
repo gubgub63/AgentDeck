@@ -137,6 +137,7 @@ mod tests {
             title: title.into(),
             updated_at_ms: ts,
             source: PathBuf::new(),
+            summary: None,
         }
     }
 
