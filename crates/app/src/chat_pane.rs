@@ -255,7 +255,8 @@ impl ChatPane {
             menu_scroll: ScrollHandle::new(),
             _input_sub: sub,
             models: Vec::new(),
-            effort: "high".into(),
+            // Empty = the CLI's own effort setting, so a session never costs more than `claude`.
+            effort: String::new(),
             permission: PermissionLevel::Ask,
             overlay: ComposerOverlay::Closed,
             model_filter: String::new(),
@@ -446,7 +447,7 @@ impl ChatPane {
         let mut config = SessionConfig::new(cwd);
         config.resume = conversation.as_ref().map(|c| c.id.clone());
         config.permission = self.permission;
-        config.effort = Some(self.effort.clone());
+        config.effort = self.explicit_effort();
         config.model = self.transcript.model.clone();
         match session::start_backend(kind, config) {
             Ok(handle) => {
@@ -1032,7 +1033,7 @@ impl ChatPane {
         format!(
             "{} · {auth} · modèle {model} ({}) · permission {} · session {session} · {folder}",
             theme::agent_name(kind),
-            self.effort,
+            if self.effort.is_empty() { "effort défaut" } else { &self.effort },
             composer_menu::permission_choice(self.permission).label
         )
     }
@@ -1537,6 +1538,11 @@ impl ChatPane {
         cx.notify();
     }
 
+    /// Effort the user picked in this pane; `None` leaves the CLI's own setting.
+    fn explicit_effort(&self) -> Option<String> {
+        (!self.effort.is_empty()).then(|| self.effort.clone())
+    }
+
     fn current_efforts(&self) -> Vec<String> {
         let id = self.transcript.model.clone().unwrap_or_default();
         self.models
@@ -1558,7 +1564,7 @@ impl ChatPane {
 
     fn apply_model(&mut self, cx: &mut Context<Self>) {
         if let Some(model) = self.transcript.model.clone() {
-            self.send_command(Command::SetModel { model, effort: Some(self.effort.clone()) });
+            self.send_command(Command::SetModel { model, effort: self.explicit_effort() });
         }
         cx.notify();
     }
@@ -2352,6 +2358,7 @@ fn effort_seg_id(i: usize) -> &'static str {
 
 fn effort_label(e: &str) -> &'static str {
     match e {
+        "" => "Défaut",
         "low" => "Low",
         "medium" => "Medium",
         "high" => "High",
