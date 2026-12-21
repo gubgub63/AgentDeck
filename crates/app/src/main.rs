@@ -29,6 +29,7 @@ mod slash;
 mod theme;
 mod transcript;
 mod working;
+mod pstack;
 mod tiles;
 mod ui;
 mod usage;

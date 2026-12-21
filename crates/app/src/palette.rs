@@ -25,6 +25,8 @@ pub fn items(ws: &Workspace, query: &str) -> Vec<PaletteItem> {
     let actions = [
         ("new-claude", "New Claude chat", "⌘N"),
         ("new-codex", "New Codex chat", "⌘⇧N"),
+        ("arena", "Arena: compare isolated candidates", ""),
+        ("audit-diff", "Audit diff in fresh session", ""),
         ("switch-model", "Switch model", "⌘/"),
         ("toggle-changes", "Toggle Changes panel", "⌘⇧D"),
         ("run-verify", "Run verification", ""),
@@ -153,6 +155,11 @@ pub fn run_action(ws: &mut Workspace, id: &str, window: &mut Window, cx: &mut Co
             if let Some(pi) = ws.selected {
                 ws.new_session(pi, AgentKind::Codex, window, cx);
             }
+        }
+        "arena" => ws.open_arena_setup(window, cx),
+        "audit-diff" => {
+            let pane = ws.panes[ws.focused].clone();
+            ws.begin_interrogate(pane, window, cx);
         }
         "switch-model" => ws.panes[ws.focused].update(cx, |p, cx| p.toggle_model_popover(cx)),
         "toggle-changes" => ws.toggle_changes(cx),

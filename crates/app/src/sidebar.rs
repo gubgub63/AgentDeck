@@ -145,7 +145,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             action_row("search")
                 .child(div().flex_1().min_w_0().child(Input::new(&ws.search).appearance(false).bordered(false).small())),
         )
-        .child(mission_control_row(ws, cx));
+        .child(mission_control_row(ws, cx))
+        .child(worktree_row(ws, cx))
+        .child(arena_row(cx));
 
     let section = div()
         .group("projects-header")
@@ -454,6 +456,44 @@ fn mission_control_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl Into
                 .when(nav.attention > 0, |d| d.child(ui::badge(nav.attention.to_string(), theme::amber())))
         })
         .child(ui::kbd("⌘⇧J"))
+}
+
+/// Isolated worktree chat for the selected project, without leaving the sidebar.
+fn worktree_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let this = cx.entity().downgrade();
+    let selected = ws.selected;
+    let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
+        PopupMenuItem::new(format!("New isolated {} chat", theme::agent_name(kind)))
+            .disabled(selected.is_none())
+            .on_click(move |_, window, cx| {
+                if let Some(pi) = selected {
+                    this.update(cx, |ws, cx| ws.new_isolated_session(pi, kind, window, cx)).ok();
+                }
+            })
+    };
+    Button::new("new-worktree")
+        .ghost()
+        .w_full()
+        .h(px(30.))
+        .px_0()
+        .child(action_row("git-compare").w_full().child("Worktree"))
+        .dropdown_menu(move |menu, _, _| {
+            menu.item(item(AgentKind::Claude, this.clone())).item(item(AgentKind::Codex, this.clone()))
+        })
+}
+
+/// Open the Single-CLI Arena sheet from the sidebar.
+fn arena_row(cx: &mut Context<Workspace>) -> impl IntoElement {
+    div()
+        .id("sidebar-arena")
+        .child(
+            action_row("columns-2")
+                .w_full()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx)))
+                .child("Arena"),
+        )
 }
 
 /// Compact queue of sessions that need the user. Hidden when nothing needs attention.

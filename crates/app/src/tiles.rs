@@ -12,6 +12,7 @@ use crate::workspace::Workspace;
 pub enum Layout {
     One,
     Two,
+    Three,
     Four,
 }
 
@@ -20,6 +21,7 @@ impl Layout {
         match self {
             Layout::One => 1,
             Layout::Two => 2,
+            Layout::Three => 3,
             Layout::Four => 4,
         }
     }
@@ -59,6 +61,10 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         })
         .child(div().flex_1().min_w_0().h_flex().children(header))
         .child(switcher)
+        .child(
+            ui::icon_button("open-arena", "columns-2", "Arena")
+                .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx))),
+        )
         .child({
             let n = ws.changes.snapshot.files.len();
             div()
@@ -108,6 +114,13 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let grid = match ws.layout {
         Layout::One => div().size_full().flex().child(cell(0, false, false)),
         Layout::Two => div().size_full().flex().flex_row().child(cell(0, false, false)).child(cell(1, true, false)),
+        Layout::Three => div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .child(cell(0, false, false))
+            .child(cell(1, true, false))
+            .child(cell(2, true, false)),
         Layout::Four => div().size_full().v_flex().child(row(0, 1, false)).child(row(2, 3, true)),
     };
 
@@ -121,10 +134,18 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .bg(theme::bg_chat())
         .child(top_bar(ws, cx))
         .children(running_strip(&running, cx))
+        .children(crate::pstack::arena::status_bar(ws, cx))
         .child(if ws.mission_control {
             crate::mission::render(ws, &sessions, &running, cx).into_any_element()
         } else {
-            div().flex_1().min_h_0().flex().child(grid).into_any_element()
+            div()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .flex()
+                .child(grid)
+                .children(crate::pstack::arena::compare_overlay(ws, cx))
+                .into_any_element()
         })
 }
 
