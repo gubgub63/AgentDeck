@@ -277,66 +277,71 @@ fn motif(phase: Phase) -> AnyElement {
     }
 }
 
+/// Same live activity row used by chat panes and Master.
+pub fn activity_row(kind: AvatarKind, activity: Activity) -> AnyElement {
+    let phase = activity.phase;
+    let label_color = if phase == Phase::Writing { theme::text() } else { phase_color(phase) };
+    // New label: short fade-in so the change of step is noticed.
+    let label_id = ElementId::Name(SharedString::from(format!("activity-label-{}", activity.label)));
+    div()
+        .h_flex()
+        .gap_2p5()
+        .items_center()
+        .px_6()
+        .pb_2()
+        .w_full()
+        .max_w(px(theme::CONTENT_MAX_W))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2p5()
+                .h(px(ROW_H))
+                .min_w_0()
+                .child(visor(kind, phase))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(theme::TEXT_UI))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(label_color)
+                                .child(activity.label)
+                                .with_animation(
+                                    label_id,
+                                    Animation::new(Duration::from_millis(220)).with_easing(ease_in_out),
+                                    |el, a| el.opacity(0.35 + 0.65 * a),
+                                ),
+                        )
+                        .child(div().flex_none().h_flex().items_center().child(motif(phase)))
+                        .when_some(activity.detail, |d, detail| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::MONO)
+                                    .text_size(px(theme::TEXT_SMALL))
+                                    .text_color(theme::text_faint())
+                                    .child(detail),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 impl Render for WorkingIndicator {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let Some(activity) = self.activity.clone() else {
             return div().into_any_element();
         };
-        let phase = activity.phase;
         let kind = avatar::avatar_for_key(&self.avatar_key);
-        let label_color = if phase == Phase::Writing { theme::text() } else { phase_color(phase) };
-        // New label: short fade-in so the change of step is noticed.
-        let label_id = ElementId::Name(SharedString::from(format!("activity-label-{}", activity.label)));
-        div()
-            .h_flex()
-            .gap_2p5()
-            .items_center()
-            .px_6()
-            .pb_2()
-            .w_full()
-            .max_w(px(theme::CONTENT_MAX_W))
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2p5()
-                    .h(px(ROW_H))
-                    .min_w_0()
-                    .child(visor(kind, phase))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(theme::TEXT_UI))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(label_color)
-                                    .child(activity.label)
-                                    .with_animation(
-                                        label_id,
-                                        Animation::new(Duration::from_millis(220)).with_easing(ease_in_out),
-                                        |el, a| el.opacity(0.35 + 0.65 * a),
-                                    ),
-                            )
-                            .child(div().flex_none().h_flex().items_center().child(motif(phase)))
-                            .when_some(activity.detail, |d, detail| {
-                                d.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(theme::MONO)
-                                        .text_size(px(theme::TEXT_SMALL))
-                                        .text_color(theme::text_faint())
-                                        .child(detail),
-                                )
-                            }),
-                    ),
-            )
-            .into_any_element()
+        activity_row(kind, activity)
     }
 }
 

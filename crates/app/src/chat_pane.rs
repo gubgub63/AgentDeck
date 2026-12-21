@@ -35,7 +35,7 @@ use crate::usage_sync::UnavailableKind;
 use crate::usage::UsageModel;
 use crate::ui::{self, icon};
 use crate::working::WorkingIndicator;
-use crate::{session, theme};
+use crate::{session, settings, theme};
 
 const FOLLOW_UP: &str = "Send a follow-up";
 
@@ -406,9 +406,7 @@ impl ChatPane {
         self.transcript = Transcript::default();
         self.worktree = worktree;
         self.refresh_worktree_stat();
-        if let Some(m) = model {
-            self.transcript.model = Some(m);
-        }
+        self.transcript.model = settings::resolve_session_model(kind, model.as_deref(), conversation.is_some());
         self.conv_gen = self.conv_gen.wrapping_add(1);
         self.pending_delta.clear();
         self.coalesce = None;
