@@ -1,5 +1,5 @@
 #[cfg(target_os = "macos")]
-use speech::{AuthorizationStatus, LiveRecognition, LiveUpdate, SpeechError, SpeechRecognizer};
+use speech::{AuthorizationStatus, SpeechError, SpeechRecognizer};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
