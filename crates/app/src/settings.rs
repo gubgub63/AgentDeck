@@ -29,12 +29,25 @@ pub const USER_BUBBLE_ORDER: [UserBubbleColor; 7] = [
     UserBubbleColor::Violet,
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+fn default_notifications() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub chat_alpha: Option<f32>,
     #[serde(default, deserialize_with = "lenient_bubble")]
     pub user_bubble: UserBubbleColor,
+    /// Native desktop notifications for background sessions. Default on.
+    #[serde(default = "default_notifications")]
+    pub notifications: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { chat_alpha: None, user_bubble: UserBubbleColor::RustRed, notifications: true }
+    }
 }
 
 /// Unknown or malformed values fall back to the default instead of failing the whole file.
@@ -43,7 +56,8 @@ fn lenient_bubble<'de, D: Deserializer<'de>>(d: D) -> Result<UserBubbleColor, D:
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
-static SAVED: RwLock<Settings> = RwLock::new(Settings { chat_alpha: None, user_bubble: UserBubbleColor::RustRed });
+static SAVED: RwLock<Settings> =
+    RwLock::new(Settings { chat_alpha: None, user_bubble: UserBubbleColor::RustRed, notifications: true });
 
 pub fn lot_a_alpha(dark: bool) -> f32 {
     if dark { LOT_A_DARK } else { LOT_A_LIGHT }
@@ -96,6 +110,10 @@ pub fn chat_alpha_override() -> Option<f32> {
 
 pub fn user_bubble() -> UserBubbleColor {
     SAVED.read().map(|s| s.user_bubble).unwrap_or_default()
+}
+
+pub fn notifications_enabled() -> bool {
+    SAVED.read().map(|s| s.notifications).unwrap_or(true)
 }
 
 /// Runtime settings. Build updates as `Settings { field: x, ..current() }` so one
@@ -233,7 +251,7 @@ mod tests {
     fn user_bubble_roundtrips_all_presets() {
         let path = temp_settings();
         for c in USER_BUBBLE_ORDER {
-            save_to(&path, &Settings { chat_alpha: Some(0.3), user_bubble: c }).unwrap();
+            save_to(&path, &Settings { chat_alpha: Some(0.3), user_bubble: c, notifications: true }).unwrap();
             let loaded = load_from(&path);
             assert_eq!(loaded.user_bubble, c);
             assert_eq!(loaded.chat_alpha, Some(0.3));
@@ -263,7 +281,7 @@ mod tests {
     fn alpha_change_keeps_bubble() {
         let _guard = test_lock();
         let path = temp_settings();
-        set_runtime(Settings { chat_alpha: Some(0.3), user_bubble: UserBubbleColor::Blue });
+        set_runtime(Settings { chat_alpha: Some(0.3), user_bubble: UserBubbleColor::Blue, notifications: true });
         persist_to(Some(&path), Settings { chat_alpha: Some(0.7), ..current() });
         assert_eq!(user_bubble(), UserBubbleColor::Blue);
         let loaded = load_from(&path);
@@ -279,12 +297,38 @@ mod tests {
     fn bubble_change_keeps_alpha() {
         let _guard = test_lock();
         let path = temp_settings();
-        set_runtime(Settings { chat_alpha: Some(0.42), user_bubble: UserBubbleColor::RustRed });
+        set_runtime(Settings { chat_alpha: Some(0.42), user_bubble: UserBubbleColor::RustRed, notifications: true });
         persist_to(Some(&path), Settings { user_bubble: UserBubbleColor::Violet, ..current() });
         assert_eq!(chat_alpha_override(), Some(0.42));
         let loaded = load_from(&path);
         assert_eq!(loaded.chat_alpha, Some(0.42));
         assert_eq!(loaded.user_bubble, UserBubbleColor::Violet);
+        set_runtime(Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_notifications_key_defaults_on() {
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"chat_alpha":0.4}"#).unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.notifications);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn notifications_toggle_roundtrips_and_keeps_other_fields() {
+        let _guard = test_lock();
+        let path = temp_settings();
+        set_runtime(Settings { chat_alpha: Some(0.3), user_bubble: UserBubbleColor::Blue, notifications: true });
+        persist_to(Some(&path), Settings { notifications: false, ..current() });
+        assert!(!notifications_enabled());
+        assert_eq!(user_bubble(), UserBubbleColor::Blue);
+        assert_eq!(chat_alpha_override(), Some(0.3));
+        let loaded = load_from(&path);
+        assert!(!loaded.notifications);
+        persist_to(Some(&path), Settings { notifications: true, ..current() });
+        assert!(load_from(&path).notifications);
         set_runtime(Settings::default());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

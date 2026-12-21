@@ -59,6 +59,15 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         })
         .child(div().flex_1().min_w_0().h_flex().children(header))
         .child(switcher)
+        .child(
+            ui::icon_button(
+                "mission-control",
+                "layout-dashboard",
+                if ws.mission_control { "Close Mission Control" } else { "Mission Control" },
+            )
+            .when(ws.mission_control, |d| d.bg(theme::bg_selected()).text_color(theme::text()))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_control(cx))),
+        )
         .child({
             let n = ws.changes.snapshot.files.len();
             div()
@@ -96,6 +105,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         Layout::Four => div().size_full().v_flex().child(row(0, 1, false)).child(row(2, 3, true)),
     };
 
+    let sessions = ws.session_snapshots(cx);
     div()
         .flex_1()
         .min_w_0()
@@ -103,5 +113,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .h_full()
         .bg(theme::bg_chat())
         .child(top_bar(ws, cx))
-        .child(div().flex_1().min_h_0().flex().child(grid))
+        .child(if ws.mission_control {
+            crate::mission::render(ws, &sessions, cx).into_any_element()
+        } else {
+            div().flex_1().min_h_0().flex().child(grid).into_any_element()
+        })
 }

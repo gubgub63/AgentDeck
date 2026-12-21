@@ -9,6 +9,8 @@ use std::f32::consts::PI;
 
 use gpui_kit::*;
 
+use crate::attention::{self, AttentionState};
+
 pub const AVATAR_SIZE: f32 = 38.0;
 /// Eye fill, readable on both the dark (#161513) and light (#FCFBF9) themes.
 pub const EYE_COLOR: u32 = 0x191614;
@@ -116,6 +118,34 @@ pub fn avatar_for_key(key: &str) -> AvatarKind {
 /// Avatar and animation key of a project: its path, or its name when the path is empty.
 pub fn project_avatar_key(path: &str, name: &str) -> String {
     if path.is_empty() { name.to_string() } else { path.to_string() }
+}
+
+/// Calm peripheral cue painted on a project's avatar. Same priority as the attention queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvatarCue {
+    #[default]
+    None,
+    Working,
+    NeedsApproval,
+    Error,
+    DoneUnread,
+}
+
+impl AvatarCue {
+    pub fn from_state(state: AttentionState) -> Self {
+        match state {
+            AttentionState::Idle => Self::None,
+            AttentionState::Working => Self::Working,
+            AttentionState::NeedsApproval => Self::NeedsApproval,
+            AttentionState::Error => Self::Error,
+            AttentionState::DoneUnread => Self::DoneUnread,
+        }
+    }
+}
+
+/// Highest-priority cue among a project's live sessions.
+pub fn cue_for_project(states: impl IntoIterator<Item = AttentionState>) -> AvatarCue {
+    AvatarCue::from_state(attention::aggregate(states))
 }
 
 // ---- geometry ---------------------------------------------------------------------------
@@ -430,6 +460,7 @@ pub struct AvatarAnimState {
     idle_count: u64,
     pub next_idle_ms: u64,
     idle_start_ms: Option<u64>,
+    cue: AvatarCue,
 }
 
 impl AvatarAnimState {
@@ -450,6 +481,32 @@ impl AvatarAnimState {
             idle_count: 0,
             next_idle_ms: now_ms + idle_interval_ms(key, 0),
             idle_start_ms: None,
+            cue: AvatarCue::None,
+        }
+    }
+
+    pub fn cue(&self) -> AvatarCue {
+        self.cue
+    }
+
+    /// Apply a project cue. `NeedsApproval` faces the user; other cues restore rest
+    /// unless the pointer is hovering. Does not schedule extra frames by itself.
+    pub fn set_cue(&mut self, cue: AvatarCue) {
+        self.cue = cue;
+        if !self.hovering {
+            self.apply_rest_or_attentive();
+        }
+    }
+
+    fn apply_rest_or_attentive(&mut self) {
+        if self.cue == AvatarCue::NeedsApproval {
+            self.target = (0.0, 0.0);
+            self.target_yaw = 0.0;
+            self.target_pitch = 0.0;
+        } else {
+            self.target = (0.0, 0.0);
+            self.target_yaw = REST_YAW;
+            self.target_pitch = REST_PITCH;
         }
     }
 
@@ -467,10 +524,8 @@ impl AvatarAnimState {
     }
 
     pub fn clear_hover(&mut self) {
-        self.target = (0.0, 0.0);
-        self.target_yaw = REST_YAW;
-        self.target_pitch = REST_PITCH;
         self.hovering = false;
+        self.apply_rest_or_attentive();
     }
 
     pub fn trigger_wink(&mut self, now_ms: u64) {
@@ -571,12 +626,54 @@ fn paint_polygon(pts: &[Pt], origin: Point<Pixels>, color: Hsla, window: &mut Wi
     }
 }
 
+fn paint_circle(origin: Point<Pixels>, c: Pt, r: f32, color: Hsla, window: &mut Window) {
+    let steps = 20;
+    let pts: Vec<Pt> = (0..steps)
+        .map(|i| {
+            let a = 2.0 * PI * i as f32 / steps as f32;
+            (c.0 + r * a.cos(), c.1 + r * a.sin())
+        })
+        .collect();
+    paint_polygon(&pts, origin, color, window);
+}
+
+fn paint_ring(origin: Point<Pixels>, c: Pt, r: f32, color: Hsla, window: &mut Window) {
+    let steps = 28;
+    let mut b = PathBuilder::stroke(px(1.6));
+    for i in 0..=steps {
+        let a = 2.0 * PI * i as f32 / steps as f32;
+        let p = point(origin.x + px(c.0 + r * a.cos()), origin.y + px(c.1 + r * a.sin()));
+        if i == 0 {
+            b.move_to(p);
+        } else {
+            b.line_to(p);
+        }
+    }
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn cue_color(cue: AvatarCue) -> Option<Hsla> {
+    match cue {
+        AvatarCue::None => None,
+        AvatarCue::Working => Some(rgb(0x8A8680).into()),
+        AvatarCue::NeedsApproval => Some(rgb(0xE8A04A).into()),
+        AvatarCue::Error => Some(rgb(0xE24B55).into()),
+        AvatarCue::DoneUnread => Some(rgb(0x3FCB72).into()),
+    }
+}
+
 /// 38×38 px flat avatar painted on the GPU (no SVG, no bitmap).
-pub fn render(kind: AvatarKind, pose: AvatarPose) -> impl IntoElement {
+pub fn render(kind: AvatarKind, pose: AvatarPose, cue: AvatarCue) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
             let origin = bounds.origin;
+            if cue == AvatarCue::NeedsApproval {
+                let amber: Hsla = rgb(0xE8A04A).into();
+                paint_ring(origin, (AVATAR_SIZE / 2.0, AVATAR_SIZE / 2.0), AVATAR_SIZE * 0.50, amber, window);
+            }
             let body: Hsla = rgb(kind.hex()).into();
             for poly in body_polygons(kind, AVATAR_SIZE, &pose) {
                 paint_polygon(&poly, origin, body, window);
@@ -584,6 +681,11 @@ pub fn render(kind: AvatarKind, pose: AvatarPose) -> impl IntoElement {
             let eye: Hsla = rgb(EYE_COLOR).into();
             for poly in eye_polygons(kind, AVATAR_SIZE, &pose) {
                 paint_polygon(&poly, origin, eye, window);
+            }
+            if let Some(color) = cue_color(cue) {
+                // Working: smaller, quieter dot. Attention states: crisp corner mark.
+                let r = if cue == AvatarCue::Working { 2.2 } else { 3.2 };
+                paint_circle(origin, (AVATAR_SIZE - 5.0, AVATAR_SIZE - 5.0), r, color, window);
             }
         },
     )
@@ -870,5 +972,56 @@ mod tests {
         assert_eq!((p.yaw, p.pitch), (REST_YAW, REST_PITCH));
         assert!(!st.advance(now + 16, 16.0));
         assert_eq!(st.next_wake_ms(), u64::MAX);
+    }
+
+    #[core::prelude::v1::test]
+    fn project_cue_aggregates_highest_priority_state() {
+        assert_eq!(cue_for_project([]), AvatarCue::None);
+        assert_eq!(cue_for_project([AttentionState::Idle, AttentionState::Working]), AvatarCue::Working);
+        assert_eq!(
+            cue_for_project([AttentionState::Working, AttentionState::DoneUnread]),
+            AvatarCue::DoneUnread
+        );
+        assert_eq!(cue_for_project([AttentionState::DoneUnread, AttentionState::Error]), AvatarCue::Error);
+        assert_eq!(
+            cue_for_project([AttentionState::Error, AttentionState::NeedsApproval, AttentionState::Working]),
+            AvatarCue::NeedsApproval
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn idle_scheduler_stays_zero_spin_when_idle() {
+        let mut st = AvatarAnimState::new("idle-project", 0);
+        st.set_cue(AvatarCue::None);
+        assert_eq!(st.cue(), AvatarCue::None);
+        assert!(!st.advance(16, 16.0), "idle cue must not request frames");
+        let wake = st.next_wake_ms();
+        assert!(wake >= BLINK_MIN_MS.min(IDLE_MIN_MS));
+        assert!(wake <= BLINK_MAX_MS.max(IDLE_MAX_MS));
+
+        // Working / Error / DoneUnread are static marks: still 0-spin at rest.
+        for cue in [AvatarCue::Working, AvatarCue::Error, AvatarCue::DoneUnread] {
+            st.set_cue(cue);
+            assert!(!st.advance(32, 16.0), "{cue:?} must not spin the idle scheduler");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn needs_approval_faces_the_user_then_settles_to_zero_spin() {
+        let mut st = AvatarAnimState::new("attn-project", 0);
+        st.next_blink_ms = u64::MAX;
+        st.next_idle_ms = u64::MAX;
+        st.set_cue(AvatarCue::NeedsApproval);
+        assert!(st.advance(16, 16.0), "turning toward the user requests frames");
+        let now = settle(&mut st, 16);
+        let p = st.pose(now);
+        assert_eq!((p.yaw, p.pitch), (0.0, 0.0));
+        assert!(!st.advance(now + 16, 16.0), "0-spin once facing the user");
+
+        st.set_cue(AvatarCue::None);
+        let now = settle(&mut st, now);
+        let p = st.pose(now);
+        assert_eq!((p.yaw, p.pitch), (REST_YAW, REST_PITCH));
+        assert!(!st.advance(now + 16, 16.0));
     }
 }

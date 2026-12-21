@@ -17,12 +17,14 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::attention::{self, AttentionState, SessionAttention};
 use crate::auth::{AuthAction, AuthOutcome};
-use crate::avatar::{AvatarAnimState, AvatarPose, GAZE_MAX_PX};
+use crate::avatar::{AvatarAnimState, AvatarCue, AvatarPose, GAZE_MAX_PX};
 use crate::chat_pane::{ChatPane, PaneEvent};
 use crate::changes::{self, ChangesState};
 use crate::data;
 use crate::palette::{self, PaletteItem};
+use crate::notify::{self, NotifyGate, NotifyKind, Notifier};
 use crate::settings::{self, Settings, UserBubbleColor};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
@@ -44,6 +46,8 @@ actions!(
         OpenModelSwitcher,
         OpenSettings,
         CycleEffort,
+        JumpAttention,
+        ToggleMissionControl,
         Quit
     ]
 );
@@ -107,6 +111,16 @@ pub struct Workspace {
     avatar_last_ms: u64,
     avatar_animating: bool,
     avatar_ticker: Option<Task<()>>,
+    /// Mission Control card grid replaces the pane tiles while true.
+    pub mission_control: bool,
+    /// Per-pane `DoneUnread`: set when a turn finishes unfocused, cleared on focus.
+    done_unread: [bool; 4],
+    /// True between `TurnBegan` and `TurnFinished` so send + backend start share one turn id.
+    turn_armed: [bool; 4],
+    notify_gate: NotifyGate,
+    notifier: Box<dyn Notifier>,
+    /// Last known window activation; background windows count as unfocused.
+    window_active: bool,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -145,6 +159,10 @@ impl Workspace {
                 PaneEvent::ShowUsage(kind) => this.show_usage(*kind, pane.downgrade(), cx),
                 PaneEvent::OpenSettings => this.open_settings(window, cx),
                 PaneEvent::ToggleChanges => this.toggle_changes(cx),
+                PaneEvent::TurnBegan => this.on_turn_began(i, cx),
+                PaneEvent::TurnFinished { is_error } => this.on_turn_finished(i, *is_error, cx),
+                PaneEvent::ApprovalNeeded { tool } => this.on_approval_needed(i, tool, cx),
+                PaneEvent::SessionFailed => this.on_session_failed(i, cx),
             }));
             panes.push(pane);
         }
@@ -219,6 +237,12 @@ impl Workspace {
             avatar_last_ms: 0,
             avatar_animating: false,
             avatar_ticker: None,
+            mission_control: false,
+            done_unread: [false; 4],
+            turn_armed: [false; 4],
+            notify_gate: NotifyGate::new(),
+            notifier: notify::system_notifier(),
+            window_active: true,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -446,7 +470,12 @@ impl Workspace {
         let Some(entry) = self.projects.get_mut(project_ix) else { return };
         entry.expanded = true;
         let project = entry.project.clone();
+        let pane_ix = pane.read(cx).index;
         pane.update(cx, |p, cx| p.begin(kind, project, conv, window, cx));
+        if pane_ix < 4 {
+            self.done_unread[pane_ix] = false;
+            self.turn_armed[pane_ix] = false;
+        }
         cx.notify();
     }
 
@@ -505,6 +534,18 @@ impl Workspace {
                 self.avatar_anim.insert(id.clone(), AvatarAnimState::new(&id, now));
                 added = true;
             }
+        }
+        let cues = self.project_cues(cx);
+        let mut cue_changed = false;
+        for (id, st) in self.avatar_anim.iter_mut() {
+            let cue = cues.get(id).copied().unwrap_or(AvatarCue::None);
+            if st.cue() != cue {
+                st.set_cue(cue);
+                cue_changed = true;
+            }
+        }
+        if cue_changed {
+            self.wake_avatars_if_idle(cx);
         }
         if self.avatar_anim.is_empty() {
             self.avatar_ticker = None;
@@ -577,6 +618,169 @@ impl Workspace {
         let k = GAZE_MAX_PX / (dx.hypot(dy) + 16.0);
         st.set_hover_target(dx * k, dy * k);
         self.wake_avatars_if_idle(cx);
+    }
+
+    /// Live sessions currently open in panes, in pane order.
+    pub fn session_snapshots(&self, cx: &App) -> Vec<SessionAttention> {
+        let mut out = Vec::new();
+        for (i, pane) in self.panes.iter().enumerate() {
+            let p = pane.read(cx);
+            if p.kind.is_none() {
+                continue;
+            }
+            let project_name = p.project.as_ref().map(|pr| pr.name.clone()).unwrap_or_default();
+            let project_key = p
+                .project
+                .as_ref()
+                .map(|pr| crate::avatar::project_avatar_key(&pr.path.to_string_lossy(), &pr.name))
+                .unwrap_or_default();
+            out.push(SessionAttention {
+                pane: i,
+                project_key,
+                project_name,
+                title: p.title(),
+                snippet: p.last_snippet(),
+                state: attention::state_of(p.transcript.status, self.done_unread[i]),
+                request_id: p.pending_approval(),
+            });
+        }
+        out
+    }
+
+    fn project_cues(&self, cx: &App) -> HashMap<String, AvatarCue> {
+        let mut by_project: HashMap<String, Vec<AttentionState>> = HashMap::new();
+        for s in self.session_snapshots(cx) {
+            by_project.entry(s.project_key).or_default().push(s.state);
+        }
+        by_project.into_iter().map(|(k, states)| (k, crate::avatar::cue_for_project(states))).collect()
+    }
+
+    pub fn avatar_cue(&self, key: &str, cx: &App) -> AvatarCue {
+        self.project_cues(cx).get(key).copied().unwrap_or(AvatarCue::None)
+    }
+
+    fn pane_is_focused(&self, ix: usize) -> bool {
+        ix == self.focused && ix < self.layout.count() && self.window_active && !self.mission_control
+    }
+
+    fn clear_unread_if_focused(&mut self, ix: usize) {
+        if ix < 4 && self.pane_is_focused(ix) {
+            self.done_unread[ix] = attention::unread_after_focus();
+        }
+    }
+
+    fn on_turn_began(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < 4 && !self.turn_armed[ix] {
+            self.notify_gate.begin_turn(ix);
+            self.turn_armed[ix] = true;
+            self.done_unread[ix] = false;
+        }
+        cx.notify();
+    }
+
+    fn on_turn_finished(&mut self, ix: usize, is_error: bool, cx: &mut Context<Self>) {
+        if ix >= 4 {
+            return;
+        }
+        self.turn_armed[ix] = false;
+        let focused = self.pane_is_focused(ix);
+        self.done_unread[ix] = attention::unread_after_turn(focused, is_error);
+        let (title, snippet) = {
+            let p = self.panes[ix].read(cx);
+            (p.title(), p.last_snippet())
+        };
+        notify::emit(
+            &mut self.notify_gate,
+            self.notifier.as_ref(),
+            settings::notifications_enabled(),
+            focused,
+            self.window_active,
+            ix,
+            NotifyKind::TurnFinished,
+            crate::usage::now_ms().max(0) as u64,
+            notify::turn_finished_note(&title, &snippet),
+        );
+        cx.notify();
+    }
+
+    fn on_approval_needed(&mut self, ix: usize, tool: &str, cx: &mut Context<Self>) {
+        if ix >= 4 {
+            return;
+        }
+        let focused = self.pane_is_focused(ix);
+        let title = self.panes[ix].read(cx).title();
+        notify::emit(
+            &mut self.notify_gate,
+            self.notifier.as_ref(),
+            settings::notifications_enabled(),
+            focused,
+            self.window_active,
+            ix,
+            NotifyKind::ApprovalRequested,
+            crate::usage::now_ms().max(0) as u64,
+            notify::approval_note(&title, tool),
+        );
+        cx.notify();
+    }
+
+    fn on_session_failed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < 4 {
+            self.turn_armed[ix] = false;
+            self.done_unread[ix] = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_mission_control(&mut self, cx: &mut Context<Self>) {
+        self.mission_control = !self.mission_control;
+        if !self.mission_control {
+            self.clear_unread_if_focused(self.focused);
+        }
+        cx.notify();
+    }
+
+    /// `⌘J`: focus the next session that needs attention.
+    pub fn jump_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sessions = self.session_snapshots(cx);
+        if let Some(pane) = attention::next_attention(&sessions, self.focused) {
+            self.jump_to_pane(pane, window, cx);
+        }
+    }
+
+    /// Show `pane`, expanding the layout if needed, and clear its unread mark.
+    pub fn jump_to_pane(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.panes.len() {
+            return;
+        }
+        self.mission_control = false;
+        let need = attention::layout_count_for_pane(ix);
+        if self.layout.count() < need {
+            self.layout = match need {
+                4 => Layout::Four,
+                2 => Layout::Two,
+                _ => Layout::One,
+            };
+        }
+        if let Some(path) = self.panes[ix].read(cx).project.as_ref().map(|p| p.path.clone())
+            && let Some(pi) = self.projects.iter().position(|e| e.project.path == path)
+        {
+            self.selected = Some(pi);
+            self.projects[pi].expanded = true;
+        }
+        self.set_focus(ix, window, cx);
+    }
+
+    /// Inline Allow / Deny from the queue or Mission Control, without switching tabs.
+    pub fn decide_approval(&mut self, ix: usize, allow: bool, cx: &mut Context<Self>) {
+        let Some(pane) = self.panes.get(ix).cloned() else { return };
+        let Some(request_id) = pane.read(cx).pending_approval() else { return };
+        let decision = if allow {
+            agentdeck_core::ApprovalDecision::Allow
+        } else {
+            agentdeck_core::ApprovalDecision::Deny { message: None }
+        };
+        pane.update(cx, |p, cx| p.approve(request_id, decision, cx));
+        cx.notify();
     }
 
     /// Fold/unfold, open or activity: wink + small bounce on that project's avatar.
@@ -957,6 +1161,7 @@ impl Workspace {
         }
         self.focused = ix;
         self.apply_focus(cx);
+        self.clear_unread_if_focused(ix);
         self.panes[ix].update(cx, |p, cx| p.focus_input(window, cx));
         cx.notify();
     }
@@ -980,6 +1185,11 @@ impl Workspace {
     pub fn restore_chat_alpha(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         settings::persist(Settings { chat_alpha: None, ..settings::current() });
         sync_alpha_slider(&self.alpha_slider, window, cx);
+        cx.notify();
+    }
+
+    pub fn set_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+        settings::persist(Settings { notifications: on, ..settings::current() });
         cx.notify();
     }
 
@@ -1086,8 +1296,46 @@ fn render_settings(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                 .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
                                 .child("Rétablir la valeur par défaut"),
                         )
+                        .child(render_notifications_row(cx))
                         .child(render_user_bubble_card(cx)),
                 ),
+        )
+}
+
+fn render_notifications_row(cx: &mut Context<Workspace>) -> impl IntoElement {
+    let on = settings::notifications_enabled();
+    div()
+        .id("toggle-notifications")
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .h(px(36.))
+        .px_1()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .cursor_pointer()
+        .hover(|d| d.bg(theme::bg_hover()))
+        .on_click(cx.listener(move |this, _, _, cx| this.set_notifications(!on, cx)))
+        .child(
+            div()
+                .v_flex()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_UI))
+                        .text_color(theme::text())
+                        .child("Notifications bureau"),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child("Alerter quand une session en arrière-plan termine ou demande une validation."),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(if on { theme::green() } else { theme::text_muted() })
+                .child(if on { "Activées" } else { "Désactivées" }),
         )
 }
 
@@ -1196,6 +1444,10 @@ impl Render for Workspace {
         theme::apply(cx);
         let window_w = f32::from(window.bounds().size.width);
         self.layout_changes(window_w);
+        self.window_active = window.is_window_active();
+        if self.window_active {
+            self.clear_unread_if_focused(self.focused);
+        }
         self.sync_avatars(cx);
         div()
             .id("workspace")
@@ -1231,6 +1483,8 @@ impl Render for Workspace {
                 this.panes[this.focused].update(cx, |p, cx| p.cycle_effort(cx));
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .on_action(cx.listener(|this, _: &JumpAttention, window, cx| this.jump_attention(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleMissionControl, _, cx| this.toggle_mission_control(cx)))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                 if this.usage_open {
                     this.escape_usage(cx);
@@ -1239,6 +1493,12 @@ impl Render for Workspace {
                 }
                 if this.settings_open {
                     this.close_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.mission_control {
+                    this.mission_control = false;
+                    cx.notify();
                     cx.stop_propagation();
                 }
             }))
