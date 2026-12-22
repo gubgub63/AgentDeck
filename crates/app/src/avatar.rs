@@ -1,8 +1,8 @@
-//! Flat AgentDeck mini-avatars: six vector silhouettes with asymmetric ovoid eyes,
+//! Flat AgentDeck mini-avatars: six vector cats with asymmetric ovoid eyes,
 //! a deterministic key → avatar mapping and a pure, GPUI-free animation state machine.
 //!
-//! Pseudo-3D: the flat silhouette is projected from a slightly domed shell and the eyes
-//! from a virtual frontal cap, both rotated by `(yaw, pitch)`. At rest the head looks
+//! Pseudo-3D: the flat head, its coat and its accessory are projected from a slightly domed
+//! shell, the eyes and the muzzle from a virtual frontal cap, both rotated by `(yaw, pitch)`. At rest the head looks
 //! three-quarter up-right; on hover it turns to face the user.
 
 use std::f32::consts::PI;
@@ -14,7 +14,7 @@ use crate::attention::{self, AttentionState};
 pub const AVATAR_SIZE: f32 = 38.0;
 /// Compact size of the live-activity avatar beside the chat status line.
 pub const ACTIVITY_AVATAR_SIZE: f32 = 19.0;
-/// Eye fill, readable on both the dark (#161513) and light (#FCFBF9) themes.
+/// Default eye fill; the night cat and the siamese bring their own (see [`Coat::eye`]).
 pub const EYE_COLOR: u32 = 0x191614;
 
 pub const BLINK_MIN_MS: u64 = 3_000;
@@ -39,7 +39,7 @@ pub const IDLE_YAW_RAD: f32 = 0.10;
 pub const IDLE_PITCH_RAD: f32 = 0.06;
 const HOVER_YAW_MAX: f32 = 0.30;
 const HOVER_PITCH_MAX: f32 = 0.20;
-/// Depth of the domed shell the silhouette is projected from, fraction of the size.
+/// Depth of the domed shell the head is projected from, fraction of the size.
 const BODY_DOME: f32 = 0.18;
 /// Perspective distance, fraction of the size.
 const PERSPECTIVE_D: f32 = 3.2;
@@ -54,56 +54,189 @@ const EYE_STEPS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AvatarKind {
-    Arch,
-    Hexagon,
-    Diamond,
-    Tab,
-    Clover,
-    Pentagon,
+    /// Ginger tabby, bold forehead and cheek stripes.
+    Ginger,
+    /// Golden cat with a small crown. Also the Master's face.
+    Royal,
+    /// Pale pink cat with a bow on one ear.
+    Rosy,
+    /// Blue-grey cat, white muzzle, collar and bell.
+    Smoky,
+    /// Night-coloured cat with green eyes and headphones.
+    Midnight,
+    /// Cream siamese, dark muzzle and ears, blue eyes, bow tie.
+    Siamese,
+}
+
+/// Flat colours of a cat.
+struct Coat {
+    fur: u32,
+    ear: u32,
+    inner_ear: u32,
+    muzzle: u32,
+    nose: u32,
+    /// Mouth and whiskers.
+    line: u32,
+    eye: u32,
+}
+
+/// Proportions of a cat's head, fractions of the size from the box center.
+struct Build {
+    /// Head center height, half width, half height above and below that center.
+    cy: f32,
+    rx: f32,
+    top: f32,
+    bottom: f32,
+    /// Superellipse exponent: 2 is an oval, higher is squarer.
+    square: f32,
+    /// Right ear: outer base, tip, inner base (the left one is mirrored).
+    ear: [Pt; 3],
 }
 
 impl AvatarKind {
+    /// The order is part of the key → avatar mapping (see [`avatar_for_key`]).
     pub const ALL: [AvatarKind; 6] = [
-        AvatarKind::Arch,
-        AvatarKind::Hexagon,
-        AvatarKind::Diamond,
-        AvatarKind::Tab,
-        AvatarKind::Clover,
-        AvatarKind::Pentagon,
+        AvatarKind::Ginger,
+        AvatarKind::Royal,
+        AvatarKind::Rosy,
+        AvatarKind::Smoky,
+        AvatarKind::Midnight,
+        AvatarKind::Siamese,
     ];
 
-    pub fn hex(self) -> u32 {
+    fn coat(self) -> Coat {
         match self {
-            AvatarKind::Arch => 0xD95338,
-            AvatarKind::Hexagon => 0xE89B24,
-            AvatarKind::Diamond => 0xE84776,
-            AvatarKind::Tab => 0x4B7BF5,
-            AvatarKind::Clover => 0x1CC47D,
-            AvatarKind::Pentagon => 0xB87344,
+            AvatarKind::Ginger => Coat {
+                fur: 0xE8743B,
+                ear: 0xE8743B,
+                inner_ear: 0xF9C3A0,
+                muzzle: 0xFCE3CC,
+                nose: 0xB8453A,
+                line: 0x7A2E12,
+                eye: EYE_COLOR,
+            },
+            AvatarKind::Royal => Coat {
+                fur: 0xF2BE4B,
+                ear: 0xF2BE4B,
+                inner_ear: 0xFBE3A6,
+                muzzle: 0xFDF0CE,
+                nose: 0xC9654A,
+                line: 0x80541A,
+                eye: EYE_COLOR,
+            },
+            AvatarKind::Rosy => Coat {
+                fur: 0xF4B6C6,
+                ear: 0xF4B6C6,
+                inner_ear: 0xE77C9B,
+                muzzle: 0xFDE9EE,
+                nose: 0xD9466F,
+                line: 0x96405A,
+                eye: EYE_COLOR,
+            },
+            AvatarKind::Smoky => Coat {
+                fur: 0x7391CF,
+                ear: 0x7391CF,
+                inner_ear: 0xB9C9EC,
+                muzzle: 0xF1F4FB,
+                nose: 0x3E4F7C,
+                line: 0x33426B,
+                eye: EYE_COLOR,
+            },
+            AvatarKind::Midnight => Coat {
+                fur: 0x4C4A6B,
+                ear: 0x4C4A6B,
+                inner_ear: 0x8A84B8,
+                muzzle: 0x68648F,
+                nose: 0xF29BB2,
+                line: 0xC9C4E8,
+                eye: 0xA6F07A,
+            },
+            AvatarKind::Siamese => Coat {
+                fur: 0xEAD6B4,
+                ear: 0x6B4A3A,
+                inner_ear: 0xA97F69,
+                muzzle: 0x8F6652,
+                nose: 0x2E1D16,
+                line: 0x2E1D16,
+                eye: 0x2456A6,
+            },
         }
     }
 
-    /// Resting tilt of the silhouette, degrees.
+    fn build(self) -> Build {
+        match self {
+            AvatarKind::Ginger => Build {
+                cy: 0.08,
+                rx: 0.41,
+                top: 0.34,
+                bottom: 0.33,
+                square: 2.3,
+                ear: [(0.40, 0.02), (0.36, -0.42), (0.06, -0.22)],
+            },
+            AvatarKind::Royal => Build {
+                cy: 0.10,
+                rx: 0.42,
+                top: 0.31,
+                bottom: 0.32,
+                square: 2.6,
+                ear: [(0.41, 0.06), (0.41, -0.33), (0.14, -0.16)],
+            },
+            AvatarKind::Rosy => Build {
+                cy: 0.08,
+                rx: 0.43,
+                top: 0.33,
+                bottom: 0.33,
+                square: 2.0,
+                ear: [(0.40, 0.00), (0.32, -0.40), (0.06, -0.22)],
+            },
+            AvatarKind::Smoky => Build {
+                cy: 0.05,
+                rx: 0.42,
+                top: 0.31,
+                bottom: 0.30,
+                square: 2.8,
+                ear: [(0.41, -0.02), (0.37, -0.40), (0.12, -0.22)],
+            },
+            AvatarKind::Midnight => Build {
+                cy: 0.09,
+                rx: 0.38,
+                top: 0.33,
+                bottom: 0.33,
+                square: 2.2,
+                ear: [(0.37, 0.00), (0.31, -0.46), (0.05, -0.22)],
+            },
+            AvatarKind::Siamese => Build {
+                cy: 0.04,
+                rx: 0.38,
+                top: 0.31,
+                bottom: 0.33,
+                square: 2.0,
+                ear: [(0.36, 0.02), (0.42, -0.42), (0.07, -0.24)],
+            },
+        }
+    }
+
+    /// Resting tilt of the head, degrees.
     fn base_tilt(self) -> f32 {
         match self {
-            AvatarKind::Arch => -4.0,
-            AvatarKind::Hexagon => 8.0,
-            AvatarKind::Diamond => -6.0,
-            AvatarKind::Tab => -4.0,
-            AvatarKind::Clover => 12.0,
-            AvatarKind::Pentagon => -5.0,
+            AvatarKind::Ginger => -4.0,
+            AvatarKind::Royal => 3.0,
+            AvatarKind::Rosy => -5.0,
+            AvatarKind::Smoky => -3.0,
+            AvatarKind::Midnight => 4.0,
+            AvatarKind::Siamese => -2.0,
         }
     }
 
     /// Resting center of the eye pair, as a fraction of the size from the box center.
     fn eye_center(self) -> (f32, f32) {
         match self {
-            AvatarKind::Arch => (0.04, -0.02),
-            AvatarKind::Hexagon => (0.03, -0.02),
-            AvatarKind::Diamond => (0.03, -0.01),
-            AvatarKind::Tab => (0.04, 0.03),
-            AvatarKind::Clover => (0.02, -0.02),
-            AvatarKind::Pentagon => (0.03, 0.01),
+            AvatarKind::Ginger => (0.01, 0.08),
+            AvatarKind::Royal => (0.01, 0.11),
+            AvatarKind::Rosy => (0.01, 0.09),
+            AvatarKind::Smoky => (0.01, 0.06),
+            AvatarKind::Midnight => (0.01, 0.09),
+            AvatarKind::Siamese => (0.01, 0.05),
         }
     }
 }
@@ -195,100 +328,138 @@ fn rounded_poly(verts: &[Pt], corner_r: f32) -> Vec<Pt> {
     pts
 }
 
-fn regular_poly(c: Pt, r: f32, n: usize, start_deg: f32) -> Vec<Pt> {
-    (0..n)
+fn mirror(p: Pt) -> Pt {
+    (-p.0, p.1)
+}
+
+/// `poly` and its left-right mirror image.
+fn pair(poly: Vec<Pt>) -> Vec<Vec<Pt>> {
+    let other = poly.iter().copied().map(mirror).collect();
+    vec![poly, other]
+}
+
+fn ellipse(c: Pt, rx: f32, ry: f32) -> Vec<Pt> {
+    (0..40)
         .map(|i| {
-            let a = (start_deg + i as f32 * 360.0 / n as f32).to_radians();
-            (c.0 + r * a.cos(), c.1 + r * a.sin())
+            let (s, co) = (2.0 * PI * i as f32 / 40.0).sin_cos();
+            (c.0 + rx * co, c.1 + ry * s)
         })
         .collect()
 }
 
-/// Silhouette polygons in local coordinates (origin top-left of a `size` box).
-/// Several polygons of the same color form a union (the Tab body + ear).
+/// Tapered stroke from `a` to `b`, `w` wide in the middle: a stripe or a whisker.
+fn leaf(a: Pt, b: Pt, w: f32) -> Vec<Pt> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = dx.hypot(dy).max(1e-4);
+    let (nx, ny) = (-dy / len, dx / len);
+    (0..16)
+        .map(|i| {
+            let (s, co) = (2.0 * PI * i as f32 / 16.0).sin_cos();
+            let (t, off) = (0.5 - 0.5 * co, 0.5 * w * s);
+            (a.0 + dx * t + nx * off, a.1 + dy * t + ny * off)
+        })
+        .collect()
+}
+
+/// Constant-width band along the arc of an ellipse, from `from_deg` to `to_deg`.
+fn arc_band(c: Pt, rx: f32, ry: f32, w: f32, from_deg: f32, to_deg: f32) -> Vec<Pt> {
+    let edge = |i: usize, grow: f32| {
+        let (s, co) = (from_deg + (to_deg - from_deg) * i as f32 / 16.0).to_radians().sin_cos();
+        (c.0 + (rx + grow) * co, c.1 + (ry + grow) * s)
+    };
+    (0..=16).map(|i| edge(i, w / 2.0)).chain((0..=16).rev().map(|i| edge(i, -w / 2.0))).collect()
+}
+
+/// Head contour in fractions of the size, centered on the box.
+fn head_outline(b: &Build) -> Vec<Pt> {
+    (0..72)
+        .map(|i| {
+            let (s, co) = (2.0 * PI * i as f32 / 72.0).sin_cos();
+            let round = |v: f32| v.signum() * v.abs().powf(2.0 / b.square);
+            (b.rx * round(co), b.cy + if s < 0.0 { b.top } else { b.bottom } * round(s))
+        })
+        .collect()
+}
+
+/// From fractions around the box center to local coordinates, tilted with the head.
+fn place(kind: AvatarKind, size: f32, tilt_extra: f32, poly: Vec<Pt>) -> Vec<Pt> {
+    let c = (size / 2.0, size / 2.0);
+    let deg = kind.base_tilt() + tilt_extra;
+    poly.into_iter().map(|p| rot_pt((c.0 + p.0 * size, c.1 + p.1 * size), c, deg)).collect()
+}
+
+/// Silhouette polygons in local coordinates (origin top-left of a `size` box):
+/// the head, then the right and left ears. Together they form a union.
 pub fn shape_polygons(kind: AvatarKind, size: f32, tilt_extra: f32) -> Vec<Vec<Pt>> {
-    let s = size;
-    let c = (s / 2.0, s / 2.0);
-    let angle = kind.base_tilt() + tilt_extra;
+    let b = kind.build();
+    let mut out = vec![head_outline(&b)];
+    out.extend(pair(rounded_poly(&b.ear, 0.045)));
+    out.into_iter().map(|poly| place(kind, size, tilt_extra, poly)).collect()
+}
+
+/// Same-coloured polygons painted as one path: they must not overlap each other.
+type Layer = (u32, Vec<Vec<Pt>>);
+
+/// Coat pattern painted on the head, under the face. Fractions of the size.
+fn markings(kind: AvatarKind) -> Option<Layer> {
+    if kind != AvatarKind::Ginger {
+        return None;
+    }
+    let mut stripes = vec![leaf((0.0, -0.25), (0.0, -0.06), 0.065)];
+    stripes.extend(pair(leaf((0.115, -0.24), (0.09, -0.10), 0.055)));
+    stripes.extend(pair(leaf((0.40, 0.04), (0.28, 0.07), 0.05)));
+    Some((0xA8431A, stripes))
+}
+
+/// Accessory layers worn behind the head, then those worn in front. Fractions of the size.
+fn accessory(kind: AvatarKind) -> (Vec<Layer>, Vec<Layer>) {
+    let b = kind.build();
     match kind {
-        AvatarKind::Arch => {
-            let (w, h) = (s * 0.78, s * 0.80);
-            let rx = w / 2.0;
-            let top_cy = c.1 - h * 0.08;
-            let base_y = c.1 + h * 0.44;
-            let cr = w * 0.24;
-            let mut pts = Vec::with_capacity(67);
-            for i in 0..=40 {
-                let a = PI + PI * (i as f32 / 40.0);
-                pts.push((c.0 + rx * a.cos(), top_cy + rx * 0.96 * a.sin()));
-            }
-            for i in 0..=12 {
-                let a = (PI / 2.0) * (i as f32 / 12.0);
-                pts.push((c.0 + rx - cr + cr * a.cos(), base_y - cr + cr * a.sin()));
-            }
-            for i in 0..=12 {
-                let a = PI / 2.0 + (PI / 2.0) * (i as f32 / 12.0);
-                pts.push((c.0 - rx + cr + cr * a.cos(), base_y - cr + cr * a.sin()));
-            }
-            vec![pts.into_iter().map(|p| rot_pt(p, c, angle)).collect()]
+        AvatarKind::Ginger => (Vec::new(), Vec::new()),
+        AvatarKind::Royal => {
+            let crown = vec![
+                (-0.15, -0.17),
+                (-0.18, -0.38),
+                (-0.08, -0.28),
+                (0.0, -0.43),
+                (0.08, -0.28),
+                (0.18, -0.38),
+                (0.15, -0.17),
+            ];
+            let gems = vec![ellipse((0.0, -0.225), 0.028, 0.028)];
+            (Vec::new(), vec![(0xD9483B, vec![crown]), (0xFFF1C2, gems)])
         }
-        AvatarKind::Hexagon => {
-            let r = s * 0.44;
-            vec![rounded_poly(&regular_poly(c, r, 6, angle - 30.0), r * 0.34)]
+        AvatarKind::Rosy => {
+            let at = |p: Pt| rot_pt((0.23 + p.0, -0.21 + p.1), (0.23, -0.21), 24.0);
+            let wing = rounded_poly(&[(0.0, 0.0), (0.17, -0.10), (0.17, 0.10)], 0.035);
+            let wings = pair(wing).into_iter().map(|w| w.into_iter().map(at).collect()).collect();
+            (Vec::new(), vec![(0xD42E62, wings), (0x9E1C46, vec![ellipse((0.23, -0.21), 0.042, 0.05)])])
         }
-        AvatarKind::Diamond => {
-            let (rx, ry) = (s * 0.46, s * 0.45);
-            let verts = [(c.0, c.1 - ry), (c.0 + rx, c.1), (c.0, c.1 + ry), (c.0 - rx, c.1)]
-                .map(|p| rot_pt(p, c, angle));
-            vec![rounded_poly(&verts, rx.min(ry) * 0.40)]
+        AvatarKind::Smoky => {
+            let collar = ellipse((0.0, 0.25), 0.29, 0.185);
+            let bell = vec![ellipse((0.0, 0.395), 0.062, 0.062)];
+            (vec![(0xE5533D, vec![collar])], vec![(0xF6C445, bell), (0x7A5410, vec![ellipse((0.0, 0.415), 0.018, 0.018)])])
         }
-        AvatarKind::Tab => {
-            let tc = (c.0, c.1 + s * 0.03);
-            let (w, h) = (s * 0.78, s * 0.74);
-            let (hw, hh) = (w / 2.0, h / 2.0);
-            let body = [
-                (tc.0 - hw, tc.1 - hh * 0.72),
-                (tc.0 + hw, tc.1 - hh * 0.72),
-                (tc.0 + hw, tc.1 + hh),
-                (tc.0 - hw, tc.1 + hh),
-            ]
-            .map(|p| rot_pt(p, tc, angle));
-            let ear = [
-                (tc.0 - hw, tc.1 - hh * 1.04),
-                (tc.0 + hw * 0.08, tc.1 - hh * 1.04),
-                (tc.0 + hw * 0.24, tc.1 - hh * 0.20),
-                (tc.0 - hw, tc.1 - hh * 0.20),
-            ]
-            .map(|p| rot_pt(p, tc, angle));
-            vec![rounded_poly(&body, w * 0.32), rounded_poly(&ear, w * 0.22)]
+        AvatarKind::Midnight => {
+            let band = arc_band((0.0, b.cy), b.rx + 0.015, b.top + 0.015, 0.055, 180.0, 360.0);
+            let cup = rounded_poly(&[(0.34, -0.02), (0.45, -0.02), (0.45, 0.21), (0.34, 0.21)], 0.05);
+            (Vec::new(), vec![(0x2FD0B5, vec![band]), (0x17A08A, pair(cup))])
         }
-        AvatarKind::Clover => {
-            let r = s * 0.42;
-            let steps = 160;
-            vec![(0..steps)
-                .map(|i| {
-                    let t = 2.0 * PI * i as f32 / steps as f32;
-                    let rad = r * (0.90 + 0.14 * (4.0 * t).cos());
-                    rot_pt((c.0 + rad * t.cos(), c.1 + rad * t.sin()), c, angle)
-                })
-                .collect()]
-        }
-        AvatarKind::Pentagon => {
-            let r = s * 0.45;
-            let pc = (c.0, c.1 + s * 0.02);
-            vec![rounded_poly(&regular_poly(pc, r, 5, angle - 90.0), r * 0.36)]
+        AvatarKind::Siamese => {
+            let wing = rounded_poly(&[(0.0, 0.385), (0.17, 0.30), (0.17, 0.47)], 0.03);
+            (Vec::new(), vec![(0xE0433F, pair(wing)), (0x9C2422, vec![ellipse((0.0, 0.385), 0.042, 0.045)])])
         }
     }
 }
 
-/// Projects a silhouette vertex: lifted onto a light dome
-/// (`z = 0.18·size·√(1 − r²)`), rotated by yaw (around the vertical axis, positive turns
+/// Projects a head vertex: lifted onto a light dome
+/// (`z = 0.18·size·e^(−1.5·r²)`, smooth out to the ear tips), rotated by yaw (around the vertical axis, positive turns
 /// right) then pitch (positive looks down), then drawn with perspective `d / (d − z')`.
 pub fn project_body_pt(p: Pt, size: f32, yaw: f32, pitch: f32) -> Pt {
     let half = size / 2.0;
     let (x, y) = (p.0 - half, p.1 - half);
     let r2 = (x / half).powi(2) + (y / half).powi(2);
-    let z = BODY_DOME * size * (1.0 - r2).max(0.0).sqrt();
+    let z = BODY_DOME * size * (-1.5 * r2).exp();
     let (sy, cy) = yaw.sin_cos();
     let (x1, z1) = (x * cy + z * sy, -x * sy + z * cy);
     let (sp, cp) = pitch.sin_cos();
@@ -304,6 +475,74 @@ pub fn body_polygons(kind: AvatarKind, size: f32, pose: &AvatarPose) -> Vec<Vec<
         .into_iter()
         .map(|poly| poly.into_iter().map(|p| project_body_pt(p, size, pose.yaw, pose.pitch)).collect())
         .collect()
+}
+
+/// Muzzle, nose, mouth and whiskers. They ride the same frontal cap as the eyes, so the
+/// face turns as one, but only the eyes follow the gaze.
+fn face_layers(kind: AvatarKind, size: f32, pose: &AvatarPose) -> Vec<Layer> {
+    let coat = kind.coat();
+    let (bx, by) = kind.eye_center();
+    let on_cap = |poly: Vec<Pt>| -> Vec<Pt> {
+        poly.into_iter()
+            .map(|p| {
+                let (u, v) = rot_pt(p, (0.0, 0.0), pose.tilt_deg);
+                let a = pose.yaw + (u / EYE_CAP_R).clamp(-1.0, 1.0).asin();
+                let x = 0.5 + bx + EYE_CAP_R * a.sin();
+                (x * size, (0.5 + by + EYE_CAP_R * pose.pitch.sin() + v) * size)
+            })
+            .collect()
+    };
+    let muzzle = match kind {
+        AvatarKind::Siamese => ellipse((0.0, 0.125), 0.15, 0.105),
+        _ => ellipse((0.0, 0.145), 0.125, 0.078),
+    };
+    let nose = rounded_poly(&[(-0.042, 0.095), (0.042, 0.095), (0.0, 0.142)], 0.014);
+    let mouth = pair(arc_band((0.034, 0.142), 0.034, 0.032, 0.018, 5.0, 175.0));
+    let mut whiskers = pair(leaf((0.15, 0.125), (0.31, 0.095), 0.018));
+    whiskers.extend(pair(leaf((0.15, 0.16), (0.30, 0.175), 0.018)));
+    [
+        (coat.muzzle, vec![muzzle]),
+        (coat.line, mouth),
+        (coat.line, whiskers),
+        (coat.nose, vec![nose]),
+    ]
+    .into_iter()
+    .map(|(color, polys)| (color, polys.into_iter().map(&on_cap).collect()))
+    .collect()
+}
+
+/// Everything to paint for a pose, back to front, in local coordinates of a `size` box.
+pub fn cat_layers(kind: AvatarKind, size: f32, pose: &AvatarPose) -> Vec<Layer> {
+    let coat = kind.coat();
+    let on_head = |polys: Vec<Vec<Pt>>| -> Vec<Vec<Pt>> {
+        polys
+            .into_iter()
+            .map(|poly| {
+                place(kind, size, pose.tilt_deg, poly)
+                    .into_iter()
+                    .map(|p| project_body_pt(p, size, pose.yaw, pose.pitch))
+                    .collect()
+            })
+            .collect()
+    };
+    let ear = kind.build().ear;
+    let mid = ((ear[0].0 + ear[1].0 + ear[2].0) / 3.0, (ear[0].1 + ear[1].1 + ear[2].1) / 3.0);
+    let inner = ear.map(|p| (mid.0 + (p.0 - mid.0) * 0.58, mid.1 + (p.1 - mid.1) * 0.58));
+
+    let mut silhouette = body_polygons(kind, size, pose);
+    let ears = silhouette.split_off(1);
+    let (behind, front) = accessory(kind);
+    let worn = |layers: Vec<Layer>| layers.into_iter().map(|(color, polys)| (color, on_head(polys)));
+
+    let mut out: Vec<Layer> = worn(behind).collect();
+    out.push((coat.ear, ears));
+    out.push((coat.inner_ear, on_head(pair(rounded_poly(&inner, 0.025)))));
+    out.push((coat.fur, silhouette));
+    out.extend(worn(markings(kind).into_iter().collect()));
+    out.extend(face_layers(kind, size, pose));
+    out.extend(worn(front));
+    out.push((coat.eye, eye_polygons(kind, size, pose).into()));
+    out
 }
 
 /// One eye: ovoid contour at `open = 1.0`, soft dash at `open = 0.0`, linear in between.
@@ -626,15 +865,23 @@ impl AvatarAnimState {
 
 // ---- rendering --------------------------------------------------------------------------
 
-fn paint_polygon(pts: &[Pt], origin: Point<Pixels>, color: Hsla, window: &mut Window) {
-    let Some((first, rest)) = pts.split_first() else { return };
+/// Fills non-overlapping polygons as a single path.
+fn paint_polygons(polys: &[Vec<Pt>], origin: Point<Pixels>, color: Hsla, window: &mut Window) {
     let at = |p: &Pt| point(origin.x + px(p.0), origin.y + px(p.1));
     let mut b = PathBuilder::fill();
-    b.move_to(at(first));
-    for p in rest {
-        b.line_to(at(p));
+    let mut empty = true;
+    for pts in polys {
+        let Some((first, rest)) = pts.split_first() else { continue };
+        empty = false;
+        b.move_to(at(first));
+        for p in rest {
+            b.line_to(at(p));
+        }
+        b.close();
     }
-    b.close();
+    if empty {
+        return;
+    }
     if let Ok(path) = b.build() {
         window.paint_path(path, color);
     }
@@ -648,7 +895,7 @@ fn paint_circle(origin: Point<Pixels>, c: Pt, r: f32, color: Hsla, window: &mut 
             (c.0 + r * a.cos(), c.1 + r * a.sin())
         })
         .collect();
-    paint_polygon(&pts, origin, color, window);
+    paint_polygons(&[pts], origin, color, window);
 }
 
 fn paint_ring(origin: Point<Pixels>, c: Pt, r: f32, color: Hsla, window: &mut Window) {
@@ -694,13 +941,8 @@ pub fn render_at(kind: AvatarKind, pose: AvatarPose, cue: AvatarCue, size: f32) 
                 let amber: Hsla = rgb(0xE8A04A).into();
                 paint_ring(origin, (size / 2.0, size / 2.0), size * 0.50, amber, window);
             }
-            let body: Hsla = rgb(kind.hex()).into();
-            for poly in body_polygons(kind, size, &pose) {
-                paint_polygon(&poly, origin, body, window);
-            }
-            let eye: Hsla = rgb(EYE_COLOR).into();
-            for poly in eye_polygons(kind, size, &pose) {
-                paint_polygon(&poly, origin, eye, window);
+            for (color, polys) in cat_layers(kind, size, &pose) {
+                paint_polygons(&polys, origin, rgb(color).into(), window);
             }
             if let Some(color) = cue_color(cue) {
                 // Working: smaller, quieter dot. Attention states: crisp corner mark.
@@ -748,21 +990,28 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn all_six_avatars_have_expected_hex_and_non_empty_paths() {
-        let expected = [0xD95338, 0xE89B24, 0xE84776, 0x4B7BF5, 0x1CC47D, 0xB87344];
-        assert_eq!(AvatarKind::ALL.map(AvatarKind::hex), expected);
-        assert_eq!(EYE_COLOR, 0x191614);
-        let pose = AvatarPose::default();
+    fn all_six_avatars_are_distinct_cats_with_valid_paths() {
+        let furs: std::collections::HashSet<u32> = AvatarKind::ALL.iter().map(|k| k.coat().fur).collect();
+        assert_eq!(furs.len(), 6, "every cat has its own coat");
+        let face = AvatarPose { yaw: 0.0, pitch: 0.0, ..AvatarPose::default() };
         for kind in AvatarKind::ALL {
             let shapes = shape_polygons(kind, AVATAR_SIZE, 0.0);
-            assert!(!shapes.is_empty(), "{kind:?}");
-            for poly in &shapes {
-                assert!(poly.len() >= 3, "{kind:?}");
-                assert!(poly.iter().all(|p| p.0.is_finite() && p.1.is_finite()), "{kind:?}");
+            assert_eq!(shapes.len(), 3, "{kind:?}: a head and two ears");
+            let top = |poly: &[Pt]| poly.iter().fold(f32::MAX, |m, p| m.min(p.1));
+            for ear in &shapes[1..] {
+                assert!(top(ear) < top(&shapes[0]), "{kind:?}: ears rise above the head");
             }
-            for eye in eye_polygons(kind, AVATAR_SIZE, &pose) {
-                assert!(eye.len() >= 3, "{kind:?}");
-                assert!(eye.iter().all(|p| p.0.is_finite() && p.1.is_finite()), "{kind:?}");
+            assert_ne!(kind.coat().eye, kind.coat().fur, "{kind:?}");
+            for pose in [AvatarPose::default(), face, working_activity_pose()] {
+                let layers = cat_layers(kind, AVATAR_SIZE, &pose);
+                // Nothing may cover the eyes: they are painted last.
+                assert_eq!(layers.last().unwrap().1, eye_polygons(kind, AVATAR_SIZE, &pose), "{kind:?}");
+                for poly in layers.iter().flat_map(|l| &l.1) {
+                    assert!(poly.len() >= 3, "{kind:?}");
+                    for p in poly {
+                        assert!(p.0 >= 0.0 && p.0 <= AVATAR_SIZE && p.1 >= 0.0 && p.1 <= AVATAR_SIZE, "{kind:?} {p:?}");
+                    }
+                }
             }
         }
     }
