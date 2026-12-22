@@ -2451,7 +2451,7 @@ impl Render for Workspace {
             .child(if self.settings_open {
                 settings_page::render(self, cx).into_any_element()
             } else if self.master_open {
-                master_panel::render(self, cx).into_any_element()
+                master_panel::render(self, window, cx).into_any_element()
             } else {
                 tiles::render(self, cx).into_any_element()
             })

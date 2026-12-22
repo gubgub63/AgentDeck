@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use agentdeck_core::PermissionLevel;
 use gpui_kit::component::input::Textarea;
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -127,6 +128,8 @@ pub struct MasterState {
     pub transcript_open: bool,
     pub blocked: Option<String>,
     pub popover_open: bool,
+    /// The settings were opened from the message field: they show above it, not under the header.
+    popover_low: bool,
     /// Panes the Master launched or messaged: it follows and announces them.
     pub followed: HashSet<usize>,
     /// The last exchanges, oldest first.
@@ -146,6 +149,12 @@ pub struct MasterState {
     /// Voice sample from the settings.
     preview: Option<voice::Utterance>,
     pub(crate) scroll: ScrollHandle,
+    /// The user scrolled up to read: new items no longer move the feed.
+    away: bool,
+    /// Something arrived below while they were reading.
+    pub(crate) unseen: bool,
+    /// Formatted text of the replies and agent messages, by feed index (items are only ever added).
+    texts: HashMap<usize, Entity<TextViewState>>,
     pub(crate) drawer_scroll: ScrollHandle,
     /// Generation of the model request in flight: a newer one (or a hang-up) drops older replies.
     pub(crate) ask_gen: u64,
@@ -227,10 +236,26 @@ impl Workspace {
     }
 
     pub(crate) fn master_push(&mut self, item: FeedItem, cx: &mut Context<Self>) -> usize {
+        let ix = self.master.feed.len();
+        if let FeedItem::Master { text, .. } | FeedItem::From { text, .. } = &item {
+            let state = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true));
+            self.master.texts.insert(ix, state);
+        }
+        // Someone reading further up stays there, unless they are the one writing.
+        if matches!(item, FeedItem::User { .. }) || below(&self.master.scroll) <= NEAR_END {
+            self.master.away = false;
+        }
+        self.master.unseen = self.master.away;
         self.master.feed.push(item);
-        self.master.scroll.scroll_to_bottom();
         cx.notify();
-        self.master.feed.len() - 1
+        ix
+    }
+
+    /// The feed was scrolled by hand: follow new items only from its very end.
+    fn master_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.master.away = below(&self.master.scroll) > 1.;
+        self.master.unseen &= self.master.away;
+        cx.notify();
     }
 
     /// Record a spoken item: in a call it goes to the transcript drawer, else to the feed
@@ -798,12 +823,28 @@ fn duration_label(ms: u64) -> String {
 }
 
 /// Model, voice and cap, over the page.
-fn settings_popover(cx: &mut Context<Workspace>) -> impl IntoElement {
+fn settings_popover(cx: &mut Context<Workspace>) -> Stateful<Div> {
+    popover_card(cx).absolute().top(px(theme::TOPBAR_H - 2.)).right(px(12.))
+}
+
+/// The same settings, right above the message field and lined up with it.
+fn settings_above_composer(cx: &mut Context<Workspace>) -> impl IntoElement {
+    div().absolute().inset_0().v_flex().items_center().px_4().child(
+        div()
+            .w_full()
+            .max_w(px(theme::CONTENT_MAX_W))
+            .flex_1()
+            .min_h_0()
+            .v_flex()
+            .justify_end()
+            .items_start()
+            .child(popover_card(cx)),
+    )
+}
+
+fn popover_card(cx: &mut Context<Workspace>) -> Stateful<Div> {
     div()
         .id("master-popover")
-        .absolute()
-        .top(px(theme::TOPBAR_H - 2.))
-        .right(px(12.))
         .w(px(360.))
         .max_h(px(560.))
         .overflow_y_scroll()
@@ -831,7 +872,62 @@ fn page(cx: &mut Context<Workspace>) -> Stateful<Div> {
         }))
 }
 
-pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
+/// Distance from the end under which a new item still scrolls into view.
+const NEAR_END: f32 = 60.;
+/// Distance from the end from which the way back is offered.
+const FAR_FROM_END: f32 = 160.;
+
+/// How much of the feed is hidden below the visible part.
+fn below(scroll: &ScrollHandle) -> f32 {
+    f32::from(scroll.max_offset().y + scroll.offset().y)
+}
+
+/// Space above an item: a request opens a new block, what belongs together stays close.
+fn gap_above(prev: Option<&FeedItem>, item: &FeedItem) -> f32 {
+    match (prev, item) {
+        (None, _) => 0.,
+        (_, FeedItem::User { .. }) => 28.,
+        (Some(FeedItem::Event { .. }), FeedItem::Event { .. }) => 0.,
+        (Some(FeedItem::Job { .. }), FeedItem::Job { .. }) => 6.,
+        // The row of actions under a reply already leaves some air.
+        (Some(FeedItem::Master { .. }), _) => 4.,
+        _ => 16.,
+    }
+}
+
+/// Back to the latest items, over the bottom of the feed.
+fn latest_button(unseen: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+    div().absolute().bottom(px(10.)).left_0().right_0().h_flex().justify_center().child(
+        div()
+            .id("master-latest")
+            .debug_selector(|| "master-latest".into())
+            .occlude()
+            .h(px(30.))
+            .pl_2p5()
+            .pr_3()
+            .rounded_full()
+            .h_flex()
+            .items_center()
+            .gap_1p5()
+            .cursor_pointer()
+            .bg(theme::bg_raised())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_md()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(if unseen { theme::text() } else { theme::text_muted() })
+            .hover(|d| d.text_color(theme::text()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.master.away = false;
+                this.master.unseen = false;
+                cx.notify();
+            }))
+            .child(icon("arrow-down").size_3p5())
+            .child(if unseen { "Nouveaux messages" } else { "Derniers messages" }),
+    )
+}
+
+pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> AnyElement {
     let m = &ws.master;
     if m.in_call() {
         return page(cx)
@@ -897,9 +993,11 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
             ui::pill_button("master-voice-chip", m.popover_open)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.master.popover_open = !this.master.popover_open;
+                    this.master.popover_low = false;
                     cx.stop_propagation();
                     cx.notify();
                 }))
+                .tooltip(ui::tip("Réglages du Master"))
                 .child(icon("audio-lines").size_3p5())
                 .child(voice_chip_label())
                 .child(div().text_color(theme::text_faint()).child("·"))
@@ -914,15 +1012,28 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let feed: AnyElement = if m.feed.is_empty() {
         empty_state(cx).into_any_element()
     } else {
-        let mut col = div().v_flex().gap_4().w_full().max_w(px(theme::CONTENT_MAX_W)).px_4().py_6();
+        if !m.away {
+            m.scroll.scroll_to_bottom();
+        }
+        // Text lines up with the text of the message field below.
+        let mut col = div().v_flex().w_full().max_w(px(theme::CONTENT_MAX_W)).px_6().pt_6().pb_4();
+        let last_reply = m.feed.iter().rposition(|i| matches!(i, FeedItem::Master { .. }));
+        let mut prev = None;
         for (ix, item) in m.feed.iter().enumerate() {
-            col = col.child(render_item(ws, ix, item, cx));
+            let row = render_item(ws, ix, item, last_reply == Some(ix), cx);
+            col = col.child(div().w_full().pt(px(gap_above(prev, item))).child(row));
+            prev = Some(item);
         }
         div()
             .id("master-feed")
+            .debug_selector(|| "master-feed".into())
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&m.scroll)
+            // Once the feed itself has moved.
+            .on_scroll(cx.listener(|_, _, window, cx| {
+                cx.defer_in(window, |this, _, cx| this.master_scrolled(cx));
+            }))
             .v_flex()
             .items_center()
             .child(col)
@@ -937,7 +1048,16 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
 
     page(cx)
         .child(header)
-        .child(div().relative().flex_1().min_h_0().flex().child(feed))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(feed)
+                .when(m.away && !m.feed.is_empty() && (m.unseen || below(&m.scroll) > FAR_FROM_END), |d| d.child(latest_button(m.unseen, cx)))
+                .when(m.popover_open && m.popover_low, |d| d.child(settings_above_composer(cx))),
+        )
         .when_some(activity, |d, activity| {
             d.child(
                 div()
@@ -948,8 +1068,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                     .child(crate::working::activity_row(AVATAR_KIND, activity)),
             )
         })
-        .child(composer(ws, cx))
-        .when(m.popover_open, |d| d.child(settings_popover(cx)))
+        .child(composer(ws, window, cx))
+        .when(m.popover_open && !m.popover_low, |d| d.child(settings_popover(cx)))
         .into_any_element()
 }
 
@@ -959,91 +1079,175 @@ fn empty_state(cx: &mut Context<Workspace>) -> impl IntoElement {
         "Fais le point sur les agents",
         "Arrête l'agent 1 et fais plutôt les tests",
     ];
-    let chips = EXAMPLES.iter().enumerate().map(|(i, text)| {
-        let text = text.to_string();
+    let examples = EXAMPLES.iter().enumerate().map(|(i, text)| {
         div()
             .id(("master-example", i))
-            .h(px(30.))
+            .w_full()
+            .min_h(px(38.))
             .px_3()
+            .py_2()
             .rounded(px(theme::RADIUS_CONTROL))
-            .border_1()
-            .border_color(theme::border())
             .h_flex()
             .items_center()
+            .gap_3()
+            .border_1()
+            .border_color(theme::border())
             .cursor_pointer()
-            .text_size(px(theme::TEXT_SMALL))
+            .text_size(px(theme::TEXT_UI))
             .text_color(theme::text_muted())
             .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.master_input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+                this.master_input.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
                 this.master_input.update(cx, |s, cx| s.focus(window, cx));
             }))
-            .child(EXAMPLES[i])
+            .child(div().flex_1().min_w_0().child(*text))
+            .child(icon("arrow-up-right").size_3p5().flex_none().text_color(theme::text_faint()))
     });
     div()
         .size_full()
         .v_flex()
         .items_center()
         .justify_center()
-        .gap_3()
         .px_6()
         .child(avatar::render(AVATAR_KIND, avatar::AvatarPose::default(), AvatarCue::None))
-        .child(div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).child("Parle au Master"))
+        .child(div().pt_4().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Que veux-tu confier au Master ?"))
         .child(
             div()
+                .pt_2()
                 .max_w(px(420.))
                 .text_center()
-                .text_size(px(theme::TEXT_UI))
+                .text_size(px(theme::TEXT_CHAT))
                 .line_height(relative(1.5))
                 .text_color(theme::text_muted())
                 .child("Il délègue à tes agents sur tous tes projets, vérifie leur travail, le fusionne si tout passe et te prévient."),
         )
-        .child(div().pt_2().h_flex().flex_wrap().justify_center().gap_2().children(chips))
+        .child(div().pt_6().w_full().max_w(px(440.)).v_flex().gap_1p5().children(examples))
 }
 
-/// One-line chip; clickable (jumps to the pane) when `pane` is set.
-fn marker(id: (&'static str, usize), glyph: &str, lead: &str, pane: Option<usize>, detail: &str, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// Number of an agent: how the user names it, aloud or in writing.
+fn agent_number(pane: usize) -> Div {
+    div()
+        .flex_none()
+        .min_w(px(18.))
+        .h(px(18.))
+        .px_1()
+        .rounded(px(theme::RADIUS_SM))
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .bg(theme::bg_hover())
+        .font_family(theme::MONO)
+        .text_size(px(theme::TEXT_TINY))
+        .text_color(theme::text_muted())
+        .child((pane + 1).to_string())
+}
+
+/// One line about an agent; clickable (jumps to the pane) when `pane` is set.
+fn marker(ix: usize, glyph: &str, lead: &str, pane: Option<usize>, detail: &str, cx: &mut Context<Workspace>) -> impl IntoElement {
     let detail = crate::session::one_line(detail, 90);
-    div().w_full().h_flex().justify_center().child(
+    div().w_full().h_flex().child(
         div()
-            .id(id)
+            .id(("master-event", ix))
+            // The icon lines up with the text; the hover fill sticks out.
+            .mx(px(-8.))
+            .min_w_0()
             .h_flex()
             .items_center()
-            .gap_1p5()
+            .gap_2()
             .px_2()
-            .h(px(24.))
+            .h(px(26.))
             .rounded(px(theme::RADIUS_CONTROL))
             .text_size(px(theme::TEXT_SMALL))
-            .text_color(theme::text_faint())
+            .text_color(theme::text_muted())
             .when_some(pane, |d, pane| {
                 d.cursor_pointer()
-                    .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
+                    .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.master_open = false;
                         this.jump_to_pane(pane, window, cx);
                     }))
             })
-            .child(icon(glyph).size_3p5())
-            .when(!lead.is_empty(), |d| d.child(lead.to_string()))
-            .child(div().text_color(theme::text_muted()).child(detail)),
+            .child(icon(glyph).size_3p5().flex_none())
+            .child(div().flex_none().child(lead.to_string()))
+            .child(div().min_w_0().truncate().text_color(theme::text()).child(detail)),
     )
 }
 
-fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Workspace>) -> AnyElement {
+/// What an agent reports: who, then its words. The heading opens its chat.
+fn agent_message(ws: &Workspace, ix: usize, pane: Option<usize>, title: &str, text: &str, cx: &mut Context<Workspace>) -> impl IntoElement {
+    card()
+        .gap_1p5()
+        .px_4()
+        .py_3()
+        .child(
+            div()
+                .id(("master-from", ix))
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .text_size(px(theme::TEXT_UI))
+                .when_some(pane, |d, pane| {
+                    d.cursor_pointer()
+                        .tooltip(ui::tip("Ouvrir l'agent"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.master_open = false;
+                            this.jump_to_pane(pane, window, cx);
+                        }))
+                        .child(agent_number(pane))
+                })
+                .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(title.to_string()))
+                .when(pane.is_some(), |d| {
+                    d.child(icon("arrow-up-right").size_3p5().flex_none().text_color(theme::text_muted()))
+                }),
+        )
+        .child(formatted(ws, ix, text))
+}
+
+/// Text of item `ix` with its formatting, selectable.
+fn formatted(ws: &Workspace, ix: usize, text: &str) -> AnyElement {
+    match ws.master.texts.get(&ix) {
+        Some(state) => crate::messages::markdown_block(state.clone()),
+        None => div().w_full().text_size(px(theme::TEXT_CHAT)).line_height(relative(theme::LINE_CHAT)).child(text.to_string()).into_any_element(),
+    }
+}
+
+fn copy_button(id: (&'static str, usize), text: &str) -> Stateful<Div> {
+    let text = text.to_string();
+    ui::icon_button(id, "copy", "Copier")
+        .size(px(26.))
+        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+}
+
+/// `latest`: the last reply keeps its actions in view, the others show them on hover.
+fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mut Context<Workspace>) -> AnyElement {
     match item {
         FeedItem::User { text, spoken } => {
             let style = settings::user_bubble();
             div()
+                .group("master-request")
                 .w_full()
                 .v_flex()
                 .items_end()
                 .gap_1()
                 .child(
-                    crate::messages::user_bubble(div(), style, theme::is_dark())
-                        .max_w(relative(0.8))
-                        .text_size(px(theme::TEXT_CHAT))
-                        .line_height(relative(theme::LINE_CHAT))
-                        .child(text.clone()),
+                    div()
+                        .max_w(relative(0.85))
+                        .h_flex()
+                        .items_end()
+                        .gap_1p5()
+                        .child(
+                            copy_button(("master-copy-request", ix), text)
+                                .invisible()
+                                .group_hover("master-request", |d| d.visible()),
+                        )
+                        .child(
+                            crate::messages::user_bubble(div(), style, theme::is_dark())
+                                .min_w_0()
+                                .text_size(px(theme::TEXT_CHAT))
+                                .line_height(relative(theme::LINE_CHAT))
+                                .child(text.clone()),
+                        ),
                 )
                 .when(*spoken, |d| {
                     d.child(
@@ -1052,7 +1256,7 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
                             .items_center()
                             .gap_1()
                             .text_size(px(theme::TEXT_TINY))
-                            .text_color(theme::text_faint())
+                            .text_color(theme::text_muted())
                             .child(icon("mic").size_3())
                             .child("Dicté"),
                     )
@@ -1061,46 +1265,44 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
         }
         FeedItem::Master { text, tokens, model, spoken_ms } => {
             let playing = ws.master.speaking.is_some_and(|(i, _)| i == ix);
-            let cost = match (tokens, model) {
-                (0, _) => "local · 0 token".to_string(),
-                (t, Some(m)) => format!("{m} · {} tokens", master::tokens_label(*t)),
-                (t, None) => format!("{} tokens", master::tokens_label(*t)),
-            };
+            // Local answers are free: nothing to say about them.
+            let cost = (*tokens > 0).then(|| {
+                let tokens = format!("{} tokens", master::tokens_label(*tokens));
+                model.map(|m| format!("{m} · {tokens}")).unwrap_or(tokens)
+            });
             let voice_label = if playing {
                 "Lecture…".to_string()
             } else {
                 spoken_ms.map(duration_label).unwrap_or_else(|| "Écouter".into())
             };
             div()
+                .group("master-reply")
                 .w_full()
                 .v_flex()
-                .gap_1p5()
+                .gap_1()
+                .child(formatted(ws, ix, text))
                 .child(
                     div()
-                        .max_w(relative(0.9))
-                        .text_size(px(theme::TEXT_CHAT))
-                        .line_height(relative(theme::LINE_CHAT))
-                        .text_color(theme::text())
-                        .child(text.clone()),
-                )
-                .child(
-                    div()
+                        // The first icon lines up with the text above.
+                        .ml(px(-6.))
                         .h_flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1()
+                        .when(!latest && !playing, |d| d.invisible().group_hover("master-reply", |d| d.visible()))
+                        .child(copy_button(("master-copy", ix), text))
                         .child(
                             div()
                                 .id(("master-replay", ix))
                                 .h_flex()
                                 .items_center()
                                 .gap_1()
-                                .h(px(22.))
+                                .h(px(26.))
                                 .px_1p5()
                                 .rounded(px(theme::RADIUS_CONTROL))
                                 .cursor_pointer()
-                                .text_size(px(theme::TEXT_TINY))
-                                .text_color(if playing { theme::primary() } else { theme::text_faint() })
-                                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
+                                .text_size(px(theme::TEXT_SMALL))
+                                .text_color(if playing { theme::primary() } else { theme::text_muted() })
+                                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
                                 .tooltip(ui::tip("Lire ou arrêter la réponse"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.master.speaking.is_some_and(|(i, _)| i == ix) {
@@ -1117,13 +1319,9 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
                                 })
                                 .child(voice_label),
                         )
-                        .child(
-                            div()
-                                .font_family(theme::MONO)
-                                .text_size(px(theme::TEXT_TINY))
-                                .text_color(theme::text_faint())
-                                .child(cost),
-                        ),
+                        .when_some(cost, |d, cost| {
+                            d.child(div().pl_1().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(cost))
+                        }),
                 )
                 .into_any_element()
         }
@@ -1132,33 +1330,13 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
             None => div().into_any_element(),
         },
         FeedItem::Call { recap, transcript, open } => call_card(ix, recap, transcript, *open, cx).into_any_element(),
-        FeedItem::From { pane, title, text } => {
-            let who = match pane {
-                Some(pane) => format!("Agent {} · {title}", pane + 1),
-                None => title.clone(),
-            };
-            div()
-                .w_full()
-                .v_flex()
-                .gap_1()
-                .child(marker(("master-from", ix), "corner-down-left", "Message de", *pane, &who, cx))
-                .child(
-                    div()
-                        .w_full()
-                        .h_flex()
-                        .justify_center()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_muted())
-                        .child(div().max_w(px(560.)).text_center().child(text.clone())),
-                )
-                .into_any_element()
-        }
+        FeedItem::From { pane, title, text } => agent_message(ws, ix, *pane, title, text, cx).into_any_element(),
         FeedItem::Event { kind, pane, text } => {
             let (glyph, lead) = match kind {
-                EventKind::Sent => ("send", "Message envoyé →"),
+                EventKind::Sent => ("send", "Message envoyé"),
                 EventKind::Finished => ("check", "Terminé"),
             };
-            marker(("master-event", ix), glyph, lead, *pane, text, cx).into_any_element()
+            marker(ix, glyph, lead, *pane, text, cx).into_any_element()
         }
         FeedItem::Proposal { actions, state } => proposal_card(ix, actions, state, cx).into_any_element(),
         FeedItem::Approval { pane, title, tool, description, request_id } => {
@@ -1173,7 +1351,7 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, cx: &mut Context<Work
             .text_size(px(theme::TEXT_SMALL))
             .text_color(theme::red())
             .child(icon("circle-alert").size_3p5().flex_none().mt(px(2.)))
-            .child(e.clone())
+            .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(e.clone()))
             .into_any_element(),
     }
 }
@@ -1239,7 +1417,7 @@ fn action_label(action: &MasterAction) -> (String, Option<String>) {
 }
 
 /// Yes / no of a pending proposal; shared with the call page.
-pub(crate) fn proposal_buttons(ix: usize, cx: &mut Context<Workspace>) -> Div {
+pub(crate) fn proposal_buttons(ix: usize, hint: &'static str, cx: &mut Context<Workspace>) -> Div {
     div()
         .h_flex()
         .items_center()
@@ -1249,7 +1427,7 @@ pub(crate) fn proposal_buttons(ix: usize, cx: &mut Context<Workspace>) -> Div {
                 .on_click(cx.listener(move |this, _, window, cx| this.run_proposal(ix, false, window, cx))),
         )
         .child(ghost_button(("master-cancel", ix), "Annuler").on_click(cx.listener(move |this, _, _, cx| this.cancel_proposal(ix, cx))))
-        .child(div().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child("ou dis « oui »"))
+        .child(div().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(hint))
 }
 
 fn proposal_card(ix: usize, actions: &[MasterAction], state: &ProposalState, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -1277,7 +1455,7 @@ fn proposal_card(ix: usize, actions: &[MasterAction], state: &ProposalState, cx:
         );
     }
     body.child(match state {
-        ProposalState::Pending => proposal_buttons(ix, cx),
+        ProposalState::Pending => proposal_buttons(ix, "ou écris « oui »", cx),
         ProposalState::Done => note("Lancé"),
         ProposalState::Cancelled => note("Annulé"),
     })
@@ -1364,25 +1542,8 @@ pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
         .gap_2()
         .min_w_0()
         .text_size(px(theme::TEXT_UI))
-        // The number is how the user names this agent, aloud or in writing.
         .when_some(pane, |d, pane| {
-            d.child(
-                div()
-                    .debug_selector(|| format!("job-number-{}", job.id))
-                    .flex_none()
-                    .min_w(px(18.))
-                    .h(px(18.))
-                    .px_1()
-                    .rounded(px(theme::RADIUS_SM))
-                    .h_flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::bg_hover())
-                    .font_family(theme::MONO)
-                    .text_size(px(theme::TEXT_TINY))
-                    .text_color(theme::text_muted())
-                    .child((pane + 1).to_string()),
-            )
+            d.child(agent_number(pane).debug_selector(|| format!("job-number-{}", job.id)))
         })
         .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(job.brief.title.clone()))
         .child(div().flex_none().text_color(theme::text_faint()).child(job.brief.project_name.clone()));
@@ -1470,6 +1631,8 @@ fn call_card(ix: usize, recap: &str, transcript: &[Turn], open: bool, cx: &mut C
                     d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(FeedItem::Call { open, .. }) = this.master.feed.get_mut(ix) {
                             *open = !*open;
+                            // Keep the card in place while it unfolds.
+                            this.master.away = true;
                             cx.notify();
                         }
                     }))
@@ -1491,7 +1654,6 @@ fn call_card(ix: usize, recap: &str, transcript: &[Turn], open: bool, cx: &mut C
 }
 
 fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &str, live: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let voice_ok = master::voice_approvable(tool);
     card()
         .when(!live, |d| d.opacity(0.72))
         .child(
@@ -1536,14 +1698,14 @@ fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &
                     div()
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child(if voice_ok { "ou dis « autorise »" } else { "validation au clic" }),
+                        .child(format!("ou écris « autorise l'agent {} »", pane + 1)),
                 )
         } else {
             div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Traitée")
         })
 }
 
-fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn composer(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let m = &ws.master;
     let has_text = !ws.master_input.read(cx).value().trim().is_empty();
     // Opens the Master settings (model, voice, sounds, cap).
@@ -1551,6 +1713,7 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         MouseButton::Left,
         cx.listener(|this, _, _, cx| {
             this.master.popover_open = !this.master.popover_open;
+            this.master.popover_low = true;
             cx.stop_propagation();
             cx.notify();
         }),
@@ -1573,8 +1736,16 @@ fn composer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             .text_color(theme::text_faint())
     };
 
-    // Same card as the chat composer.
-    let card = ui::composer_card(false)
+    // Same card as the chat composer. A click anywhere on it goes to the text.
+    let focused = ws.master_input.read(cx).focus_handle(cx).is_focused(window);
+    let card = ui::composer_card(focused)
+        .id("master-composer")
+        .cursor_text()
+        .on_click(cx.listener(|this, _, window, cx| {
+            if !this.master.in_call() {
+                this.master_input.update(cx, |s, cx| s.focus(window, cx));
+            }
+        }))
         .child(
             div()
                 .w_full()
@@ -1605,6 +1776,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
 
     let section = |title: &'static str, note: Option<String>| {
         div()
+            .min_w_0()
             .v_flex()
             .gap_0p5()
             .child(div().text_size(px(theme::TEXT_UI)).text_color(theme::text()).child(title))
@@ -1814,7 +1986,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     // Explicit imports: a glob would pull in gpui's own `test` attribute.
-    use super::{sink, turn_of, EventKind, FeedItem, MasterAction, MasterState, ProposalState, Sink};
+    use super::{gap_above, sink, turn_of, EventKind, FeedItem, MasterAction, MasterState, ProposalState, Sink};
     use crate::call::Speaker;
 
     fn user() -> FeedItem {
@@ -1869,5 +2041,13 @@ mod tests {
             m.remember((format!("{i}"), String::new(), false));
         }
         assert_eq!(m.memory.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["3", "4", "5", "6"]);
+    }
+
+    #[test]
+    fn a_request_opens_a_block_and_jobs_stay_together() {
+        let job = |id| FeedItem::Job { id };
+        assert_eq!(gap_above(None, &user()), 0.);
+        assert!(gap_above(Some(&job(1)), &user()) > gap_above(Some(&user()), &master()));
+        assert!(gap_above(Some(&job(1)), &job(2)) < gap_above(Some(&user()), &job(1)));
     }
 }

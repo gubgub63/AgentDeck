@@ -403,7 +403,7 @@ impl TranscriptView {
     }
 }
 
-fn markdown_block(state: Entity<TextViewState>) -> AnyElement {
+pub(crate) fn markdown_block(state: Entity<TextViewState>) -> AnyElement {
     markdown_view(state, false)
 }
 

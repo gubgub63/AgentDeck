@@ -1134,7 +1134,7 @@ fn call_stage(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     )
                 })
                 .when_some(m.pending_proposal(), |d, ix| {
-                    d.child(div().flex_none().child(master_panel::proposal_buttons(ix, cx)))
+                    d.child(div().flex_none().child(master_panel::proposal_buttons(ix, "ou dis « oui »", cx)))
                 })
                 .child(call_agents(ws, cx)),
         )

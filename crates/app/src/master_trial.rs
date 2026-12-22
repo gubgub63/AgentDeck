@@ -17,7 +17,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use agentdeck_core::AgentKind;
-use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{point, px, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use serde_json::json;
 
 use crate::attention::AttentionState;
@@ -487,6 +487,49 @@ fn the_master_talks_in_a_call_only_and_agents_outlive_it() {
         b.say("fais le point");
         b.step();
         assert_eq!(b.spoken(), said, "silent again after the call");
+    });
+}
+
+/// Someone who scrolled up to read is not pulled down by what arrives, only by what they write.
+#[test]
+fn reading_further_up_is_not_interrupted() {
+    trial("reading_further_up_is_not_interrupted", |b| {
+        let report = |b: &mut Bench, text: &str| {
+            let item = FeedItem::From { pane: None, title: "Agent".into(), text: text.into() };
+            b.ws.update_in(b.cx, |ws, _, cx| ws.master_push(item, cx));
+            b.step();
+            b.step();
+        };
+        let below = |b: &Bench| b.read(|ws| f32::from(ws.master.scroll.max_offset().y + ws.master.scroll.offset().y));
+        for i in 0..40 {
+            report(b, &format!("Travail {i} livré."));
+        }
+        assert!(b.read(|ws| f32::from(ws.master.scroll.max_offset().y)) > 500., "the feed does not overflow");
+        assert!(below(b) <= 1., "new items are followed");
+        assert!(b.cx.debug_bounds("master-latest").is_none());
+
+        let position = b.cx.debug_bounds("master-feed").unwrap().center();
+        b.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Pixels(point(px(0.), px(400.))), ..Default::default() });
+        b.step();
+        let offset = |b: &Bench| b.read(|ws| ws.master.scroll.offset().y);
+        let reading = offset(b);
+        assert!(below(b) > 300.);
+        report(b, "Encore un.");
+        assert_eq!(offset(b), reading, "the feed moved under the reader");
+        assert!(b.read(|ws| ws.master.unseen));
+
+        let latest = b.cx.debug_bounds("master-latest").expect("the way back");
+        b.cx.simulate_click(latest.center(), Modifiers::default());
+        b.step();
+        assert!(below(b) <= 1.);
+        assert!(b.cx.debug_bounds("master-latest").is_none());
+
+        b.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Pixels(point(px(0.), px(400.))), ..Default::default() });
+        b.step();
+        b.say("fais le point");
+        b.step();
+        b.step();
+        assert!(below(b) <= 1., "writing goes back to the end");
     });
 }
 
