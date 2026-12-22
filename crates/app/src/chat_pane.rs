@@ -2152,7 +2152,7 @@ impl ChatPane {
                 .px_2()
                 .rounded(px(theme::RADIUS_CONTROL))
                 .text_color(if active { theme::text() } else { theme::text_muted() })
-                .when(active, |d| d.bg(theme::bg_selected()).font_weight(FontWeight::MEDIUM))
+                .when(active, |d| d.bg(theme::bg_selected()))
                 .map(|d| {
                     if selectable {
                         d.cursor_pointer()
@@ -2305,7 +2305,6 @@ impl ChatPane {
                 .px_2p5()
                 .when(!open, |d| d.bg(theme::white(0.06)))
                 .text_color(theme::text())
-                .font_weight(FontWeight::MEDIUM)
                 .tooltip(ui::tip("Modèle  ⌘/"))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     this.toggle_model_popover(window, cx);

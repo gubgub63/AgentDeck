@@ -1127,7 +1127,7 @@ fn empty_state(cx: &mut Context<Workspace>) -> impl IntoElement {
         .justify_center()
         .px_6()
         .child(avatar::render(AVATAR_KIND, avatar::AvatarPose::default(), AvatarCue::None))
-        .child(div().pt_4().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Que veux-tu confier au Master ?"))
+        .child(div().pt_4().text_size(px(20.)).font_weight(FontWeight::MEDIUM).child("Que veux-tu confier au Master ?"))
         .child(
             div()
                 .pt_2()

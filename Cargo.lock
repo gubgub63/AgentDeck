@@ -199,6 +199,8 @@ dependencies = [
  "agentdeck-store",
  "agentdeck-voice-io",
  "anyhow",
+ "core-foundation",
+ "core-foundation-sys",
  "gpui-kit",
  "libc",
  "serde",

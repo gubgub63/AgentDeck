@@ -284,7 +284,6 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     .truncate()
                     .when(show_actions, |d| d.pr(px(ACTION_SLOT_W)))
                     .text_size(px(theme::TEXT_UI))
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if selected || open { theme::text() } else { theme::text_muted() })
                     .child(entry.project.name.clone()),
             )
@@ -548,7 +547,6 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .child(
                     div()
                         .text_size(px(theme::TEXT_UI))
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text())
                         .child("Master"),
                 )
@@ -789,7 +787,6 @@ fn conversation_row(
                 .truncate()
                 .when(show_delete, |d| d.pr(px(28.)))
                 .text_size(px(theme::TEXT_UI))
-                .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .text_color(if current { theme::text() } else { theme::text_muted() })
                 .child(conv.title.clone()),
         )
@@ -809,7 +806,6 @@ fn conversation_row(
                         .border_color(theme::amber())
                         .text_color(theme::amber())
                         .text_size(px(theme::TEXT_TINY))
-                        .font_weight(FontWeight::MEDIUM)
                         .child("Valider")
                         .into_any_element()
                 } else if state.busy {

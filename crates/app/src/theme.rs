@@ -33,10 +33,10 @@ pub const CHAT_MIN_W_TWO: f32 = 680.0;
 pub const UI_FONT: &str = ".AppleSystemUIFont";
 /// Ships with every macOS; "SF Mono" is only there when Xcode or Terminal installs it.
 pub const MONO: &str = "Menlo";
-pub const TEXT_UI: f32 = 13.0;
-pub const TEXT_SMALL: f32 = 12.0;
-pub const TEXT_TINY: f32 = 11.0;
-pub const TEXT_CHAT: f32 = 14.0;
+pub const TEXT_UI: f32 = 12.5;
+pub const TEXT_SMALL: f32 = 11.5;
+pub const TEXT_TINY: f32 = 10.5;
+pub const TEXT_CHAT: f32 = 13.0;
 pub const LINE_CHAT: f32 = 1.60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

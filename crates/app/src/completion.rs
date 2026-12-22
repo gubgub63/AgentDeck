@@ -257,7 +257,7 @@ pub fn popup(
                                 .flex_none()
                                 .max_w(px(260.))
                                 .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
                                 .child(format!("{ch}{}", item.name)),
                         )

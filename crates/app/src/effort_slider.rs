@@ -365,7 +365,7 @@ impl Render for EffortSlider {
                     .pl_3()
                     .text_size(px(theme::TEXT_SMALL))
                     .when(!compact, |d| d.child(div().text_color(theme::text_muted()).child("Effort")))
-                    .child(div().text_color(theme::text()).font_weight(FontWeight::MEDIUM).child(label)),
+                    .child(div().text_color(theme::text()).child(label)),
             )
     }
 }

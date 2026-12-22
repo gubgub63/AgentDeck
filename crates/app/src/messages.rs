@@ -87,9 +87,9 @@ fn markdown_style() -> TextViewStyle {
     TextViewStyle::default()
         .paragraph_gap(rems(0.8))
         .heading_font_size(|level, base| match level {
-            1 => px(20.),
-            2 => px(17.),
-            3 => px(15.),
+            1 => px(17.),
+            2 => px(15.),
+            3 => px(13.5),
             _ => base,
         })
         .code_block(
@@ -103,7 +103,7 @@ fn markdown_style() -> TextViewStyle {
                 .pb(px(12.))
                 .font_family(theme::MONO)
                 .line_height(relative(1.55))
-                .text_size(px(12.5)),
+                .text_size(px(11.5)),
         )
 }
 
@@ -1102,7 +1102,6 @@ impl ChatPane {
                     .child(
                         div()
                             .flex_none()
-                            .when(running, |d| d.font_weight(FontWeight::MEDIUM))
                             .text_color(if failed { theme::red() } else { accent.unwrap_or(theme::text_muted()) })
                             .child(
                         match verb {

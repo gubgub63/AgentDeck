@@ -227,7 +227,6 @@ pub fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .child(
                             div()
                                 .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_muted())
                                 .child(theme::agent_name(kind)),
                         )
@@ -271,7 +270,7 @@ fn window_row(w: &UsageWindow) -> impl IntoElement {
                         .h_flex()
                         .gap_1p5()
                         .child(div().text_color(theme::text()).child(w.label.clone()))
-                        .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(format!("{}%", pct.round() as i32))),
+                        .child(div().text_color(color).font_weight(FontWeight::MEDIUM).child(format!("{}%", pct.round() as i32))),
                 )
                 .when_some(resets, |d, r| d.child(div().text_color(theme::text_faint()).child(r))),
         )
@@ -326,7 +325,7 @@ fn agent_section(
             .items_center()
             .gap_2()
             .child(ui::agent_logo(kind, 16.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(theme::agent_name(kind)))
+            .child(div().font_weight(FontWeight::MEDIUM).child(theme::agent_name(kind)))
             .when_some(u.snapshot.as_ref().and_then(|s| s.plan.clone()), |d, plan| {
                 d.child(
                     div()
@@ -444,7 +443,7 @@ pub fn card(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .child(
                     div()
                         .text_size(px(theme::TEXT_TINY))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_faint())
                         .child("Quotas"),
                 )

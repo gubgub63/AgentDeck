@@ -67,9 +67,29 @@ use workspace::{
     OpenSettings, Quit, ToggleChanges, ToggleMaster, ToggleMissionControl, TogglePalette, ToggleSidebar, Workspace,
 };
 
+/// macOS thickens letters, light ones on dark most of all, unless `AppleFontSmoothing` is 0.
+/// Set it for this app only, before the first letter is drawn: text gets the thin look of
+/// `-webkit-font-smoothing: antialiased`.
+#[cfg(target_os = "macos")]
+fn draw_thin_text() {
+    use core_foundation::{base::TCFType, number::CFNumber, string::CFString};
+    use core_foundation_sys::preferences as prefs;
+    let (key, off) = (CFString::new("AppleFontSmoothing"), CFNumber::from(0));
+    // SAFETY: both objects outlive the call, and the last argument is a system constant.
+    unsafe {
+        prefs::CFPreferencesSetAppValue(
+            key.as_concrete_TypeRef(),
+            off.as_CFTypeRef(),
+            prefs::kCFPreferencesCurrentApplication,
+        );
+    }
+}
+
 fn main() {
     // First: later threads and child processes must see the login shell's PATH.
     env::hydrate();
+    #[cfg(target_os = "macos")]
+    draw_thin_text();
     logos::init();
     settings::load_startup();
     // Create the runtime up front: backends need it, and a failure should be immediate.

@@ -87,7 +87,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                             .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
                     )
                     .child(
-                        div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child("Réglages"),
+                        div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).text_color(theme::text()).child("Réglages"),
                     ),
             ),
         )
@@ -277,7 +277,6 @@ fn theme_card(color_theme: ColorTheme, active: bool, cx: &mut Context<Workspace>
                 .justify_between()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(if active { theme::text() } else { theme::text_muted() })
-                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                 .child(theme::color_theme_label(color_theme))
                 .when(active, |d| d.child(icon("check").size_3p5())),
         )

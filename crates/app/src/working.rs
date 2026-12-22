@@ -309,7 +309,6 @@ pub fn activity_row(kind: AvatarKind, activity: Activity) -> AnyElement {
                             div()
                                 .flex_none()
                                 .text_size(px(theme::TEXT_UI))
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(label_color)
                                 .child(activity.label)
                                 .with_animation(

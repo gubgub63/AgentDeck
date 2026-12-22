@@ -76,7 +76,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     .flex_1()
                     .min_w_0()
                     .v_flex()
-                    .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::SEMIBOLD).child(title(status)))
+                    .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child(title(status)))
                     .when(has_command, |d| {
                         d.child(
                             div()
