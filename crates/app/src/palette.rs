@@ -149,7 +149,7 @@ pub fn run_action(ws: &mut Workspace, id: &str, window: &mut Window, cx: &mut Co
             let pane = ws.panes[ws.focused].clone();
             ws.begin_interrogate(pane, window, cx);
         }
-        "switch-model" => ws.panes[ws.focused].update(cx, |p, cx| p.toggle_model_popover(cx)),
+        "switch-model" => ws.panes[ws.focused].update(cx, |p, cx| p.toggle_model_popover(window, cx)),
         "toggle-changes" => ws.toggle_changes(cx),
         "run-verify" => {
             ws.verify_drawer = true;

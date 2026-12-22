@@ -2351,8 +2351,8 @@ impl Render for Workspace {
                     this.new_session(pi, agentdeck_core::AgentKind::Codex, w, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &OpenModelSwitcher, _, cx| {
-                this.panes[this.focused].update(cx, |p, cx| p.toggle_model_popover(cx));
+            .on_action(cx.listener(|this, _: &OpenModelSwitcher, window, cx| {
+                this.panes[this.focused].update(cx, |p, cx| p.toggle_model_popover(window, cx));
             }))
             .on_action(cx.listener(|this, _: &CycleEffort, _, cx| {
                 this.panes[this.focused].update(cx, |p, cx| p.cycle_effort(cx));

@@ -17,6 +17,7 @@ mod composer_menu;
 mod data;
 mod dictation;
 mod diff_notes;
+mod effort_slider;
 mod env;
 mod git;
 mod history;

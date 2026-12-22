@@ -12,7 +12,9 @@ use agentdeck_core::{
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
 use std::time::Duration;
 use gpui_kit::component::button::*;
-use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
@@ -28,6 +30,7 @@ use crate::composer_menu::{
     toggle_overlay, ComposerOverlay,
 };
 use crate::dictation::{self, Dictation};
+use crate::effort_slider::{EffortPicked, EffortSlider};
 use crate::messages::TranscriptView;
 use crate::session::{ApprovalState, BashRun, BashStatus, Item, Status, Transcript};
 use crate::slash::{self, NativeCommand, SlashRoute};
@@ -147,7 +150,13 @@ pub struct ChatPane {
     pub(crate) effort: String,
     pub(crate) permission: PermissionLevel,
     pub(crate) overlay: ComposerOverlay,
-    pub(crate) model_filter: String,
+    /// Search field of the model menu.
+    model_search: Entity<InputState>,
+    _model_search_sub: Subscription,
+    /// Agent whose models the menu lists.
+    model_tab: Option<AgentKind>,
+    effort_slider: Entity<EffortSlider>,
+    _effort_sub: Subscription,
     /// Tool-group starts the user expanded after auto-collapse.
     pub(crate) expanded_groups: HashSet<usize>,
     pub(crate) approval_expanded: bool,
@@ -225,6 +234,17 @@ impl ChatPane {
             }
             _ => {}
         });
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un modèle"));
+        let model_search_sub = cx.subscribe_in(&model_search, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.confirm_model_search(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        let effort_slider = cx.new(|_| EffortSlider::new());
+        let effort_sub = cx.subscribe(&effort_slider, |this, _, ev: &EffortPicked, cx| {
+            this.effort = ev.0.clone();
+            this.apply_model(cx);
+        });
         Self {
             index,
             focused: false,
@@ -266,7 +286,11 @@ impl ChatPane {
             effort: String::new(),
             permission: PermissionLevel::Ask,
             overlay: ComposerOverlay::Closed,
-            model_filter: String::new(),
+            model_search,
+            _model_search_sub: model_search_sub,
+            model_tab: None,
+            effort_slider,
+            _effort_sub: effort_sub,
             expanded_groups: HashSet::new(),
             approval_expanded: false,
             deny_note: false,
@@ -488,12 +512,11 @@ impl ChatPane {
         self.history_ready = conversation.is_none();
         self.menu_sel = 0;
         self.menu_dismissed = None;
-        let placeholder = if conversation.is_some() {
-            FOLLOW_UP.to_string()
+        if conversation.is_some() {
+            self.input.update(cx, |s, cx| s.set_placeholder(FOLLOW_UP, window, cx));
         } else {
-            format!("Message à {}…  ( / pour les commandes )", theme::agent_name(kind))
-        };
-        self.input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+            self.name_model_in_placeholder(window, cx);
+        }
 
         let mut config = SessionConfig::new(cwd);
         config.resume = conversation.as_ref().map(|c| c.id.clone());
@@ -662,7 +685,10 @@ impl ChatPane {
         }
         let stick = self.near_bottom(cx);
         let activity = matches!(event, AgentEvent::SessionStarted { .. } | AgentEvent::TurnCompleted { .. });
-        if let AgentEvent::ModelChanged { model, effort } = &event {
+        // In a new chat the composer already shows the choice; a notice would end its centered layout.
+        if let AgentEvent::ModelChanged { model, effort } = &event
+            && !self.is_fresh_chat()
+        {
             let effort = effort.clone().unwrap_or_else(|| self.effort.clone());
             let kind = self.kind.map(theme::agent_name).unwrap_or("Agent");
             self.transcript.items.push(Item::SystemNotice(format!(
@@ -1062,12 +1088,9 @@ impl ChatPane {
                     self.begin(kind, project, None, window, cx);
                 }
             }
-            NativeCommand::Model(None) => {
-                self.overlay = ComposerOverlay::Model;
-                cx.notify();
-            }
+            NativeCommand::Model(None) => self.open_model_popover(window, cx),
             NativeCommand::Model(Some(name)) => match self.find_model(&name) {
-                Some(id) => self.pick_model(id, cx),
+                Some(id) => self.pick_model(id, window, cx),
                 None => {
                     let list = self.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>().join(", ");
                     self.push_notice(format!("Modèle « {name} » inconnu. Disponibles : {list}"), cx);
@@ -1572,11 +1595,78 @@ impl ChatPane {
         }
     }
 
-    pub fn toggle_model_popover(&mut self, cx: &mut Context<Self>) {
-        if self.kind.is_some() {
-            self.overlay = toggle_overlay(self.overlay, ComposerOverlay::Model);
-            cx.notify();
+    pub fn toggle_model_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind.is_none() {
+            return;
         }
+        match toggle_overlay(self.overlay, ComposerOverlay::Model) {
+            ComposerOverlay::Model => self.open_model_popover(window, cx),
+            next => {
+                self.overlay = next;
+                self.focus_input(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_model_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = ComposerOverlay::Model;
+        self.model_tab = self.kind;
+        self.model_search.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Models the menu lists: the tab's agent, narrowed by the search.
+    fn listed_models(&self, cx: &App) -> Vec<ModelInfo> {
+        let Some(tab) = self.model_tab.or(self.kind) else { return Vec::new() };
+        let models = if Some(tab) == self.kind { self.models.clone() } else { offered_models(tab) };
+        filter_models(models, &self.model_search.read(cx).value())
+    }
+
+    /// Enter in the search field takes the first match.
+    fn confirm_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == ComposerOverlay::Model
+            && let Some(first) = self.listed_models(cx).into_iter().next()
+        {
+            self.pick_listed_model(first.id, window, cx);
+        }
+    }
+
+    /// A row of the model menu. Another agent's model restarts the chat with that agent, which is
+    /// only possible while the chat is still empty.
+    fn pick_listed_model(&mut self, model: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.model_tab.or(self.kind) else { return };
+        if Some(tab) == self.kind {
+            self.pick_model(model, window, cx);
+            return;
+        }
+        let Some(project) = self.project.clone().filter(|_| self.is_fresh_chat()) else { return };
+        let images = std::mem::take(&mut self.pending_images);
+        let worktree = self.worktree.clone();
+        // The two agents do not share their effort levels.
+        self.effort.clear();
+        self.begin_with(tab, project, None, worktree, Some(model).filter(|m| m != "default"), window, cx);
+        self.pending_images = images;
+    }
+
+    /// "Demander à Opus 5.6…": the empty composer says who will answer.
+    fn name_model_in_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.kind else { return };
+        let name = self.model_name().unwrap_or_else(|| theme::agent_name(kind).to_string());
+        let text = format!("Demander à {name}…  ( / pour les commandes )");
+        self.input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
+    }
+
+    /// Display name of the session's model, once known.
+    fn model_name(&self) -> Option<String> {
+        let id = self.transcript.model.as_deref().filter(|m| !m.is_empty())?;
+        Some(match self.models.iter().find(|m| m.id == id) {
+            Some(m) => m.display_name.clone(),
+            None => readable_model(id),
+        })
     }
 
     pub fn toggle_permission_popover(&mut self, cx: &mut Context<Self>) {
@@ -1655,9 +1745,13 @@ impl ChatPane {
             })
     }
 
-    pub(crate) fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
+    pub(crate) fn pick_model(&mut self, model: String, window: &mut Window, cx: &mut Context<Self>) {
         self.transcript.model = Some(model);
         self.overlay = ComposerOverlay::Closed;
+        if self.is_fresh_chat() {
+            self.name_model_in_placeholder(window, cx);
+        }
+        self.focus_input(window, cx);
         self.apply_model(cx);
     }
 
@@ -2007,93 +2101,124 @@ impl ChatPane {
             return None;
         }
         let kind = self.kind?;
+        let tab = self.model_tab.unwrap_or(kind);
+        let selectable = tab == kind || self.is_fresh_chat();
         let current = self.transcript.model.clone().unwrap_or_default();
-        let filter = self.model_filter.to_lowercase();
-        let mut list = div().id("model-list").v_flex().gap_0p5().max_h(px(220.)).overflow_y_scroll();
-        list = list.child(
-            div()
-                .px_2()
-                .pt_1()
-                .text_size(px(theme::TEXT_TINY))
-                .text_color(theme::text_faint())
-                .child(theme::agent_name(kind)),
-        );
-        for (i, m) in self.models.iter().enumerate() {
-            if !filter.is_empty()
-                && !m.display_name.to_lowercase().contains(&filter)
-                && !m.id.to_lowercase().contains(&filter)
-            {
-                continue;
-            }
-            let active = m.id == current || short_model(&m.id) == short_model(&current);
-            let id = m.id.clone();
-            list = list.child(
+        let rail = div()
+            .flex_none()
+            .v_flex()
+            .gap_1()
+            .p_1p5()
+            .bg(theme::white(0.04))
+            .border_r_1()
+            .border_color(theme::border())
+            .children([AgentKind::Claude, AgentKind::Codex].into_iter().enumerate().map(|(i, k)| {
                 div()
-                    .id(("model-row", i))
+                    .id(("model-tab", i))
+                    .size(px(32.))
+                    .rounded(px(theme::RADIUS_CONTROL))
                     .h_flex()
                     .items_center()
-                    .justify_between()
-                    .h(px(30.))
-                    .flex_none()
-                    .px_2()
-                    .rounded(px(6.))
+                    .justify_center()
                     .cursor_pointer()
-                    .when(active, |d| d.bg(theme::bg_selected()))
-                    .hover(|d| d.bg(theme::bg_hover()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick_model(id.clone(), cx)))
-                    .child(m.display_name.clone())
-                    .when(active, |d| d.child(icon("check").size_3p5())),
-            );
-        }
-        let efforts = self.current_efforts();
-        let segs = efforts
-            .iter()
-            .enumerate()
-            .map(|(i, e)| ui::TextSegment {
-                id: effort_seg_id(i),
-                label: effort_label(e),
-                active: e == &self.effort,
-            })
-            .collect();
-        let pane = cx.entity().downgrade();
-        let effort_vals = efforts.clone();
+                    .when(k == tab, |d| d.bg(theme::bg_selected()))
+                    .when(k != tab, |d| d.hover(|d| d.bg(theme::bg_hover())))
+                    .tooltip(ui::tip(theme::agent_name(k)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model_tab = Some(k);
+                        cx.notify();
+                    }))
+                    .child(ui::agent_logo(k, 18.))
+            }));
+        let models = self.listed_models(cx);
+        let empty = models.is_empty();
+        let rows = models.into_iter().enumerate().map(|(i, m)| {
+            let active = tab == kind && (m.id == current || short_model(&m.id) == short_model(&current));
+            let id = m.id;
+            div()
+                .id(("model-row", i))
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .h(px(30.))
+                .flex_none()
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .text_color(if active { theme::text() } else { theme::text_muted() })
+                .when(active, |d| d.bg(theme::bg_selected()).font_weight(FontWeight::MEDIUM))
+                .map(|d| {
+                    if selectable {
+                        d.cursor_pointer()
+                            .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pick_listed_model(id.clone(), window, cx)
+                            }))
+                    } else {
+                        d.opacity(0.5)
+                    }
+                })
+                .child(div().min_w_0().truncate().child(m.display_name))
+                .when(active, |d| d.child(icon("check").size_3p5().flex_none()))
+        });
+        let note = |text: &'static str| {
+            div().px_2().py_1().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(text)
+        };
+        let list = div()
+            .id("model-list")
+            .flex_1()
+            .min_h_0()
+            .v_flex()
+            .gap_0p5()
+            .p_1p5()
+            .overflow_y_scroll()
+            .child(note(theme::agent_name(tab)))
+            .children(rows)
+            .when(empty, |d| d.child(note("Aucun modèle trouvé")))
+            .when(!selectable, |d| d.child(note("Ouvre un nouveau chat pour changer d'agent.")));
         Some(
             div()
                 .id(("model-popover", self.index))
                 .absolute()
-                .right_0()
+                .left_0()
                 .bottom(relative(1.))
                 .mb_2()
                 .w(px(320.))
+                .h(px(280.))
                 .max_w_full()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .v_flex()
-                .gap_2()
-                .p_2()
+                .flex()
+                .overflow_hidden()
                 .map(ui::floating)
-                .child(list)
-                .child(div().h(px(1.)).bg(theme::border()))
-                .child(div().px_2().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child("Effort de réflexion"))
-                .child(ui::segmented_text(segs, move |ix, _, cx| {
-                    pane.update(cx, |this, cx| {
-                        if let Some(e) = effort_vals.get(ix) {
-                            this.effort = e.clone();
-                            this.apply_model(cx);
-                        }
-                    })
-                    .ok();
-                }))
+                .child(rail)
                 .child(
                     div()
-                        .px_2()
-                        .text_size(px(theme::TEXT_TINY))
-                        .text_color(theme::text_faint())
-                        .child("⌘/ ouvre ce menu"),
+                        .flex_1()
+                        .min_w_0()
+                        .v_flex()
+                        .child(
+                            div()
+                                .flex_none()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .h(px(40.))
+                                .px_3()
+                                .border_b_1()
+                                .border_color(theme::border())
+                                .child(icon("search").size_3p5().flex_none().text_color(theme::text_faint()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.model_search).appearance(false).bordered(false).small()),
+                                )
+                                .child(ui::kbd("⌘/")),
+                        )
+                        .child(list),
                 )
                 .into_any_element(),
         )
     }
-
 
     fn render_permission_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.overlay != ComposerOverlay::Permission {
@@ -2157,34 +2282,37 @@ impl ChatPane {
         let has_text = !input_value.trim().is_empty() || !self.pending_images.is_empty();
         let bash_line = matches!(bash::parse_composer(&input_value), ComposerLine::Bash { .. }) && self.project.is_some();
         let kind = self.kind;
-        let model_name = self
-            .transcript
-            .model
-            .as_deref()
-            .filter(|m| !m.is_empty())
-            .map(|id| match self.models.iter().find(|m| m.id == id) {
-                Some(m) => m.display_name.clone(),
-                None => short_model(id),
-            });
-        // Nothing chosen yet: one plain label instead of "Modèle · Défaut".
-        let model_label = match (model_name, self.effort.as_str()) {
-            (None, "") => "Modèle par défaut".to_string(),
-            (None, e) => format!("Modèle par défaut · {}", effort_label(e)),
-            (Some(name), "") => name,
-            (Some(name), e) => format!("{name} · {}", effort_label(e)),
-        };
+        let model_label = self.model_name().unwrap_or_else(|| "Modèle par défaut".to_string());
 
         let model_pill = kind.map(|k| {
-            toolbar_button(("model-pill", self.index), self.overlay == ComposerOverlay::Model)
+            let open = self.overlay == ComposerOverlay::Model;
+            toolbar_button(("model-pill", self.index), open)
                 .min_w_0()
-                .tooltip(ui::tip("Modèle et effort  ⌘/"))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                    this.toggle_model_popover(cx);
+                .rounded_full()
+                .px_2p5()
+                .when(!open, |d| d.bg(theme::white(0.06)))
+                .text_color(theme::text())
+                .font_weight(FontWeight::MEDIUM)
+                .tooltip(ui::tip("Modèle  ⌘/"))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    this.toggle_model_popover(window, cx);
+                    // Keep the focus the menu just gave to its search field.
+                    window.prevent_default();
                     cx.stop_propagation();
                 }))
                 .child(ui::agent_logo(k, 14.))
                 .child(div().min_w_0().truncate().child(model_label))
                 .child(icon("chevron-down").size_3().flex_none().text_color(theme::text_faint()))
+        });
+        let accent = kind.map(theme::agent_color).unwrap_or_else(theme::violet);
+        let efforts = self.current_efforts();
+        let model_known = self.transcript.model.is_some();
+        let intensity = self.effort_slider.update(cx, |slider, _| {
+            slider.sync(efforts, &self.effort, model_known, busy, accent);
+            slider.intensity()
+        });
+        let effort = kind.is_some().then(|| {
+            div().flex_1().min_w(px(140.)).max_w(px(300.)).child(self.effort_slider.clone())
         });
         let attach = ui::icon_button(("attach", self.index), "plus", "Joindre une image")
             .on_click(cx.listener(|this, _, _, cx| this.pick_images(cx)));
@@ -2318,33 +2446,42 @@ impl ChatPane {
                     .when(listening, |d| {
                         d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Écoute…"))
                     })
-                    .children(context_pill)
-                    .children(model_pill),
+                    .children(context_pill),
             );
 
-        // Input card on one line: attach, text, dictation, send. Grows only with the text.
+        // Input card: the text, then one row with everything that shapes the answer. Its tint
+        // grows with the effort.
         let card = ui::composer_card(self.focused)
+            .relative()
+            .rounded(px(COMPOSER_RADIUS))
             .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(theme::primary()))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.handle_external_drop(paths, cx)))
+            .child(div().absolute().inset_0().rounded(px(COMPOSER_RADIUS - 1.)).bg(linear_gradient(
+                90.,
+                linear_color_stop(accent.opacity(0.03 + 0.11 * intensity), 0.),
+                linear_color_stop(accent.opacity(0.), 0.85),
+            )))
             .children(image_chips)
             .child(
                 div()
                     .w_full()
+                    .min_h(px(32.))
+                    .px_1()
                     .h_flex()
-                    .items_end()
-                    .gap_1()
-                    .child(attach)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h(px(32.))
-                            .h_flex()
-                            .items_center()
-                            .child(Textarea::new(&self.input).appearance(false).bordered(false)),
-                    )
-                    .child(mic)
-                    .child(button),
+                    .items_center()
+                    .child(Textarea::new(&self.input).appearance(false).bordered(false)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(attach.rounded_full().bg(theme::white(0.06)))
+                    .children(model_pill)
+                    .children(effort)
+                    .child(mic.ml_auto().rounded_full())
+                    .child(button.rounded_full()),
             );
 
         let field = div()
@@ -2397,6 +2534,8 @@ impl ChatPane {
         )
     }
 }
+const COMPOSER_RADIUS: f32 = 18.0;
+
 /// Borderless button of the context row above the composer.
 fn toolbar_button(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     ui::pill_button(id, active).h(px(28.)).px_2().gap_1p5()
@@ -2442,19 +2581,40 @@ fn with_builtin_models(kind: AgentKind, live: Vec<ModelInfo>) -> Vec<ModelInfo> 
     models
 }
 
-fn effort_seg_id(i: usize) -> &'static str {
-    ["eff-0", "eff-1", "eff-2", "eff-3", "eff-4"].get(i).copied().unwrap_or("eff-x")
+/// Models `kind` can start with, before a session reports its live catalog.
+fn offered_models(kind: AgentKind) -> Vec<ModelInfo> {
+    match default_models(kind) {
+        models if !models.is_empty() => models,
+        _ => settings::CODEX_MODELS
+            .iter()
+            .map(|m| ModelInfo {
+                id: m.id.into(),
+                display_name: m.label.into(),
+                is_default: m.id == settings::DEFAULT_CODEX_MODEL,
+                efforts: Vec::new(),
+            })
+            .collect(),
+    }
 }
 
-fn effort_label(e: &str) -> &'static str {
+fn filter_models(mut models: Vec<ModelInfo>, query: &str) -> Vec<ModelInfo> {
+    let query = query.trim().to_lowercase();
+    models.retain(|m| m.display_name.to_lowercase().contains(&query) || m.id.to_lowercase().contains(&query));
+    models
+}
+
+pub(crate) fn effort_label(e: &str) -> SharedString {
     match e {
-        "" => "Défaut",
-        "low" => "Faible",
-        "medium" => "Moyen",
-        "high" => "Élevé",
-        "xhigh" => "Très élevé",
-        "max" => "Max",
-        _ => "Élevé",
+        "" => "Défaut".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Faible".into(),
+        "medium" => "Moyen".into(),
+        "high" => "Élevé".into(),
+        "xhigh" => "Très élevé".into(),
+        "max" => "Max".into(),
+        "ultra" => "Ultra".into(),
+        // A level this version does not know: show it as the CLI names it.
+        other => other.to_string().into(),
     }
 }
 
@@ -2465,6 +2625,21 @@ fn short_model(model: &str) -> String {
         Some((head, tail)) if tail.len() == 8 && tail.chars().all(|c| c.is_ascii_digit()) => head.to_string(),
         _ => m.to_string(),
     }
+}
+
+/// "claude-opus-5-5" -> "Opus 5.5": the CLI answers an alias with the full id of its release.
+fn readable_model(id: &str) -> String {
+    let short = short_model(id);
+    if !id.starts_with("claude-") {
+        return short;
+    }
+    let (family, version) = short.split_once('-').unwrap_or((&short, ""));
+    let mut name: String = family.chars().take(1).flat_map(char::to_uppercase).chain(family.chars().skip(1)).collect();
+    if !version.is_empty() {
+        name.push(' ');
+        name.push_str(&version.replace('-', "."));
+    }
+    name
 }
 
 impl Render for ChatPane {
@@ -2494,7 +2669,9 @@ impl Render for ChatPane {
                     }
                     return;
                 }
+                // In the model menu, Enter belongs to the search field.
                 if ev.keystroke.key == "enter"
+                    && this.overlay != ComposerOverlay::Model
                     && let Some(id) = this.pending_approval()
                     && this.input.read(cx).value().trim().is_empty()
                 {
@@ -2546,6 +2723,7 @@ impl Render for ChatPane {
                 }
                 if let Some(next) = overlay_after_escape(this.overlay) {
                     this.overlay = next;
+                    this.focus_input(window, cx);
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -2647,6 +2825,28 @@ fn fake_completions(kind: AgentKind) -> Vec<CompletionItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn model_ids_read_as_names() {
+        assert_eq!(readable_model("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(readable_model("claude-haiku-4-5-20251001"), "Haiku 4.5");
+        assert_eq!(readable_model("gpt-6.2-sol"), "gpt-6.2-sol");
+    }
+
+    #[core::prelude::v1::test]
+    fn model_search_matches_name_or_id() {
+        let ids = |q: &str| filter_models(offered_models(AgentKind::Claude), q).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(" HAIKU "), ["haiku"]);
+        assert_eq!(ids("claude-opus"), ["claude-opus-5-6"]);
+        assert_eq!(ids("").len(), settings::CLAUDE_MODELS.len());
+        assert!(ids("gpt").is_empty());
+    }
+
+    #[core::prelude::v1::test]
+    fn both_agents_offer_a_model_before_their_session_starts() {
+        assert!(!offered_models(AgentKind::Claude).is_empty());
+        assert_eq!(offered_models(AgentKind::Codex)[0].id, "default");
+    }
 
     #[core::prelude::v1::test]
     fn live_catalog_keeps_builtin_models_it_does_not_list() {
