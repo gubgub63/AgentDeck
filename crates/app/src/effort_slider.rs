@@ -1,5 +1,6 @@
 //! Reasoning-effort slider of the session composer: one stop per level of the model, a fill in
-//! the agent's colour, and a braid of light that tightens on the two highest levels.
+//! the agent's colour, and a braid of light that starts at the medium level and
+//! gets denser up to the highest one.
 //!
 //! The braid only moves while the pointer is on the slider, right after a change, or while the
 //! agent works, so an idle window never repaints.
@@ -20,7 +21,12 @@ const HEIGHT: f32 = 28.0;
 const COMPACT_W: f32 = 230.0;
 const LABEL_W: f32 = 118.0;
 const LABEL_W_COMPACT: f32 = 80.0;
-const END_PAD: f32 = 14.0;
+/// Radius of the round knob, and the constant gap between it and the end of the fill.
+const KNOB_R: f32 = 10.0;
+const KNOB_GAP: f32 = HEIGHT / 2.0 - KNOB_R;
+const END_PAD: f32 = KNOB_R + KNOB_GAP;
+/// The braid starts a little before the first stop, so that it shows on the medium level.
+const BRAID_LEAD: f32 = 8.0;
 const CYCLE: Duration = Duration::from_millis(1_600);
 /// Share of the settle animation spent moving the knob to its stop.
 const GLIDE: f32 = 0.14;
@@ -55,12 +61,21 @@ fn nearest_level(count: usize, position: f32) -> usize {
     (position.clamp(0.0, 1.0) * count.saturating_sub(1) as f32).round() as usize
 }
 
-/// Strands of the braid: three on the highest level, two on the one below, none under that.
-fn strands(count: usize, position: f32) -> usize {
-    match count.saturating_sub(1) - nearest_level(count, position).min(count.saturating_sub(1)) {
-        0 if count > 0 => 3,
-        1 if count > 2 => 2,
-        _ => 0,
+/// First level that shows the braid: the medium one, or the second when the model has none.
+fn first_braided(levels: &[String]) -> usize {
+    levels.iter().position(|l| l == "medium").unwrap_or(1)
+}
+
+/// Strands of the braid: three on the highest level, two on the one below, one from level
+/// `first` on, none under it.
+fn strands(count: usize, first: usize, position: f32) -> usize {
+    let ix = nearest_level(count, position);
+    match count.saturating_sub(1) - ix {
+        _ if count == 0 => 0,
+        0 => 3,
+        _ if ix < first => 0,
+        1 => 2,
+        _ => 1,
     }
 }
 
@@ -159,6 +174,7 @@ impl EffortSlider {
 #[derive(Clone, Copy)]
 struct Frame {
     count: usize,
+    first_braided: usize,
     /// `None`: no level picked, so no knob and no fill.
     knob: Option<f32>,
     phase: f32,
@@ -174,7 +190,7 @@ fn paint_track(frame: Frame, bounds: Bounds<Pixels>, window: &mut Window) {
     let radius = bounds.size.height / 2.0;
 
     if let Some(p) = frame.knob {
-        let fill_w = x_of(p) - bounds.left() + px(END_PAD).min(px(8.0 + 6.0 * p));
+        let fill_w = x_of(p) - bounds.left() + px(END_PAD);
         window.paint_quad(quad(
             Bounds::new(bounds.origin, size(fill_w, bounds.size.height)),
             radius,
@@ -192,7 +208,7 @@ fn paint_track(frame: Frame, bounds: Bounds<Pixels>, window: &mut Window) {
     for i in 0..frame.count {
         let p = if frame.count < 2 { 1.0 } else { i as f32 / (frame.count - 1) as f32 };
         // Stops under the fill are passed: only the ones ahead stay visible.
-        if frame.knob.is_some_and(|k| p <= k + 0.02) {
+        if frame.knob.is_some_and(|k| x_of(p) < x_of(k) + px(END_PAD + 2.0)) {
             continue;
         }
         let dot = px(3.);
@@ -204,8 +220,8 @@ fn paint_track(frame: Frame, bounds: Bounds<Pixels>, window: &mut Window) {
 
     let Some(p) = frame.knob else { return };
     let ink = theme::text();
-    let strand_count = strands(frame.count, p);
-    let braid_w = span * p - 5.0;
+    let strand_count = strands(frame.count, frame.first_braided, p);
+    let braid_w = BRAID_LEAD + span * p - KNOB_R - 2.0;
     if strand_count > 0 && braid_w > 12.0 {
         let waves = braid_w / if strand_count == 3 { 34.0 } else { 52.0 };
         let steps = (braid_w / 2.0) as usize;
@@ -214,7 +230,7 @@ fn paint_track(frame: Frame, bounds: Bounds<Pixels>, window: &mut Window) {
             for i in 0..=steps {
                 let u = i as f32 / steps as f32;
                 let y = strand_offset(u, frame.phase, waves, strand, strand_count) * 6.5;
-                let at = point(x_of(0.0) + px(braid_w * u), center + px(y));
+                let at = point(x_of(0.0) + px(braid_w * u - BRAID_LEAD), center + px(y));
                 if i == 0 { path.move_to(at) } else { path.line_to(at) }
             }
             if let Ok(path) = path.build() {
@@ -229,16 +245,16 @@ fn paint_track(frame: Frame, bounds: Bounds<Pixels>, window: &mut Window) {
             }
         }
     }
-    let knob = size(px(3.), px(16.));
+    let r = px(KNOB_R);
     window.paint_quad(
-        fill(Bounds::new(point(x_of(p) - knob.width / 2.0, center - knob.height / 2.0), knob), ink)
-            .corner_radii(px(1.5)),
+        fill(Bounds::new(point(x_of(p) - r, center - r), size(r * 2.0, r * 2.0)), ink).corner_radii(r),
     );
 }
 
 impl Render for EffortSlider {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.levels.len();
+        let first_braided = first_braided(&self.levels);
         let target = self.drag.or_else(|| level_position(&self.levels, &self.current));
         let shown = match self.drag {
             Some(p) => self.levels.get(nearest_level(count, p)).map(String::as_str).unwrap_or(""),
@@ -247,13 +263,13 @@ impl Render for EffortSlider {
         let label = crate::chat_pane::effort_label(shown);
         let compact = self.bounds.get().is_some_and(|b| f32::from(b.size.width) < COMPACT_W);
         let dragging = self.drag.is_some();
-        let live = target.is_some_and(|p| strands(count, p) > 0) && (self.hovered || dragging || self.busy);
+        let live = target.is_some_and(|p| strands(count, first_braided, p) > 0) && (self.hovered || dragging || self.busy);
         let (from, accent) = (self.from, self.accent);
 
         let track = move |knob: Option<f32>, phase: f32| {
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _| paint_track(Frame { count, knob, phase, accent }, bounds, window),
+                move |bounds, _, window, _| paint_track(Frame { count, first_braided, knob, phase, accent }, bounds, window),
             )
             .absolute()
             .inset_0()
@@ -387,10 +403,15 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn braid_only_on_the_two_highest_levels() {
-        let at = |ix: usize| strands(4, ix as f32 / 3.0);
-        assert_eq!([at(0), at(1), at(2), at(3)], [0, 0, 2, 3]);
-        assert_eq!(strands(0, 0.0), 0);
+    fn braid_starts_at_medium_and_gets_denser() {
+        let counts = |names: &[&str]| {
+            let levels: Vec<String> = names.iter().map(|l| l.to_string()).collect();
+            let n = levels.len();
+            (0..n).map(|ix| strands(n, first_braided(&levels), ix as f32 / (n - 1) as f32)).collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&["low", "medium", "high", "max"]), [0, 1, 2, 3]);
+        assert_eq!(counts(&["minimal", "low", "medium", "high", "xhigh"]), [0, 0, 1, 2, 3]);
+        assert_eq!(strands(0, 1, 0.0), 0);
     }
 
     #[core::prelude::v1::test]

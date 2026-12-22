@@ -1157,7 +1157,18 @@ impl Workspace {
         self.select(project_ix, cx);
         let Some(pane) = self.pane_to_start_in(Some(&conv.id), window, cx) else { return };
         let kind = conv.agent;
-        self.start_in_pane(pane, project_ix, kind, Some(conv), window, cx);
+        if !agentdeck_store::is_unused(&conv) {
+            self.start_in_pane(pane, project_ix, kind, Some(conv), window, cx);
+            return;
+        }
+        // Nothing to resume: a new session takes the place of the empty chat, and keeps the
+        // `!` commands that were run in it.
+        let bash = data::load_bash_runs(&conv.id);
+        self.drop_conversations(&[conv.id]);
+        self.start_in_pane(pane.clone(), project_ix, kind, None, window, cx);
+        if !bash.is_empty() {
+            pane.update(cx, |p, cx| p.prepend_history(Vec::new(), bash, cx));
+        }
     }
 
     /// Sidebar trash: drop one AgentDeck conversation and keep focus coherent.

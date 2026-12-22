@@ -11,6 +11,9 @@ use agentdeck_core::{
 };
 use agentdeck_store::{ConversationSummary, Project, TranscriptEntry};
 use std::time::Duration;
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
@@ -149,6 +152,9 @@ pub struct ChatPane {
     pub(crate) models: Vec<ModelInfo>,
     pub(crate) effort: String,
     pub(crate) permission: PermissionLevel,
+    /// Where the permission button and the composer were last drawn, to open the menu above the button.
+    perm_pill_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    field_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) overlay: ComposerOverlay,
     /// Search field of the model menu.
     model_search: Entity<InputState>,
@@ -285,6 +291,8 @@ impl ChatPane {
             // Empty = the CLI's own effort setting, so a session never costs more than `claude`.
             effort: String::new(),
             permission: PermissionLevel::Ask,
+            perm_pill_bounds: Rc::default(),
+            field_bounds: Rc::default(),
             overlay: ComposerOverlay::Closed,
             model_search,
             _model_search_sub: model_search_sub,
@@ -580,7 +588,7 @@ impl ChatPane {
         cx.notify();
     }
 
-    fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, bash: Vec<BashRun>, cx: &mut Context<Self>) {
+    pub(crate) fn prepend_history(&mut self, entries: Vec<TranscriptEntry>, bash: Vec<BashRun>, cx: &mut Context<Self>) {
         let before = self.transcript.items.len();
         self.transcript.prepend_history_with_bash(entries, bash);
         let added = self.transcript.items.len().saturating_sub(before);
@@ -2220,6 +2228,12 @@ impl ChatPane {
         )
     }
 
+    /// Lined up with its button, or as close as the composer's right edge allows.
+    fn permission_popover_left(&self) -> f32 {
+        let (Some(pill), Some(field)) = (self.perm_pill_bounds.get(), self.field_bounds.get()) else { return 0.0 };
+        popover_left(f32::from(pill.left() - field.left()), f32::from(field.size.width), PERMISSION_POPOVER_W)
+    }
+
     fn render_permission_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.overlay != ComposerOverlay::Permission {
             return None;
@@ -2262,10 +2276,10 @@ impl ChatPane {
             div()
                 .id(("perm-popover", self.index))
                 .absolute()
-                .right_0()
+                .left(px(self.permission_popover_left()))
                 .bottom(relative(1.))
                 .mb_2()
-                .w(px(300.))
+                .w(px(PERMISSION_POPOVER_W))
                 .max_w_full()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .v_flex()
@@ -2435,7 +2449,7 @@ impl ChatPane {
                                 .child(div().min_w_0().truncate().child(b)),
                         )
                     })
-                    .child(perm_pill),
+                    .child(div().relative().flex_none().child(perm_pill).child(measure(&self.perm_pill_bounds))),
             )
             .child(
                 div()
@@ -2527,6 +2541,7 @@ impl ChatPane {
                         .relative()
                         .w_full()
                         .child(field)
+                        .child(measure(&self.field_bounds))
                         .children(menu)
                         .children(self.render_model_popover(cx))
                         .children(self.render_permission_popover(cx)),
@@ -2535,6 +2550,7 @@ impl ChatPane {
     }
 }
 const COMPOSER_RADIUS: f32 = 18.0;
+const PERMISSION_POPOVER_W: f32 = 300.0;
 
 /// Borderless button of the context row above the composer.
 fn toolbar_button(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
@@ -2640,6 +2656,17 @@ fn readable_model(id: &str) -> String {
         name.push_str(&version.replace('-', "."));
     }
     name
+}
+
+/// Left edge of a menu that opens above a button at `button`, kept inside a row `row_w` wide.
+fn popover_left(button: f32, row_w: f32, menu_w: f32) -> f32 {
+    button.min(row_w - menu_w).max(0.0)
+}
+
+/// Invisible layer that records where its parent was drawn.
+fn measure(cell: &Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement + use<> {
+    let cell = cell.clone();
+    canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0()
 }
 
 impl Render for ChatPane {
@@ -2825,6 +2852,13 @@ fn fake_completions(kind: AgentKind) -> Vec<CompletionItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn permission_menu_opens_at_its_button_and_never_overflows() {
+        assert_eq!(popover_left(104.0, 760.0, 300.0), 104.0);
+        assert_eq!(popover_left(180.0, 400.0, 300.0), 100.0);
+        assert_eq!(popover_left(120.0, 260.0, 300.0), 0.0);
+    }
 
     #[core::prelude::v1::test]
     fn model_ids_read_as_names() {

@@ -16,6 +16,7 @@ use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use agentdeck_core::AgentKind;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use serde_json::json;
 
@@ -43,6 +44,12 @@ finish() {
   printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Fini.\nRESULT: Travail de '"$name"' livré."}]}}'
   echo '{"type":"result","subtype":"success","is_error":false}'
 }
+# With a `sessions` file, chats have an id like in real life, and nothing is ever saved: Claude
+# only writes a conversation once it gets a message.
+if [ -f "$T/sessions" ]; then
+  case "$*" in *--resume*) echo "No conversation found with session ID: x" >&2; exit 1;; esac
+  echo '{"type":"system","subtype":"hook_started","session_id":"chat-'$$'"}'
+fi
 name=
 while IFS= read -r line; do
   case "$line" in
@@ -284,6 +291,48 @@ fn an_idle_window_stops_drawing() {
             b.step();
         }
         assert!(redraws.get() <= 2, "{} redraws while idle", redraws.get());
+    });
+}
+
+/// A chat that never got a message has nothing to resume: opening it again used to fail with
+/// "No conversation found".
+#[test]
+fn an_empty_chat_opens_again() {
+    trial("an_empty_chat_opens_again", |b| {
+        std::fs::write(b.dir.join("sessions"), "").unwrap();
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        let ids = |b: &Bench| b.read(|ws| ws.projects[project].conversations.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+        let shown = |b: &Bench| b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_id());
+        let open = |b: &mut Bench, id: &str| {
+            let conv = b.read(|ws| ws.projects[project].conversations.iter().find(|c| c.id == id).cloned()).unwrap();
+            b.ws.update_in(b.cx, |ws, window, cx| ws.open_conversation(project, conv, window, cx));
+        };
+        let new_chat = |b: &mut Bench| {
+            let before = shown(b);
+            b.ws.update_in(b.cx, |ws, window, cx| ws.new_session(project, AgentKind::Claude, window, cx));
+            b.until("the new chat", |b| shown(b).is_some_and(|id| Some(&id) != before.as_ref() && ids(b).contains(&id)));
+            shown(b).unwrap()
+        };
+        let first = new_chat(b);
+        // The chat on screen: a click on its row changes nothing.
+        open(b, &first);
+        for _ in 0..20 {
+            b.step();
+        }
+        assert_eq!(shown(b).as_ref(), Some(&first));
+        assert_eq!(b.log("agents.log").len(), 1);
+
+        let second = new_chat(b);
+        open(b, &first);
+        b.until("the first chat again", |b| shown(b).is_some_and(|id| id != second && ids(b).contains(&id)));
+        for _ in 0..20 {
+            b.step();
+        }
+        let items = b.ws.read_with(&*b.cx, |ws, cx| format!("{:?}", ws.panes[ws.focused].read(cx).transcript.items));
+        assert_eq!(items, "[]");
+        // It replaced the old row instead of adding one.
+        assert_eq!(ids(b).len(), 2, "{:?}", ids(b));
+        assert!(b.log("agents.log").iter().all(|l| !l.contains("--resume")));
     });
 }
 

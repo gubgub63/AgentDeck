@@ -311,6 +311,14 @@ fn locate_source(agent: AgentKind, id: &str) -> Option<PathBuf> {
     }
 }
 
+/// True for a chat that never got a message: the CLI saved nothing under its id, so it
+/// cannot be resumed. A titled chat whose file is gone is a lost one, not an unused one.
+pub fn is_unused(conv: &ConversationSummary) -> bool {
+    (is_placeholder_title(&conv.title) || conv.title == "Nouvelle conversation")
+        && !conv.source.is_file()
+        && locate_source(conv.agent, &conv.id).is_none()
+}
+
 /// Path of AgentDeck's `state.json`. Honors `AGENTDECK_STATE` when set.
 pub fn default_state_path() -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("AGENTDECK_STATE") {
@@ -612,6 +620,24 @@ mod tests {
         assert_eq!(reopened.conversations_for(&proj)[0].id, "keep-me");
         assert!(!state_dir(&state).join("bash/drop-me.json").exists());
         assert_eq!(std::fs::read_to_string(&claude).unwrap(), "cli\n");
+    }
+
+    #[test]
+    fn only_an_untitled_chat_without_a_file_is_unused() {
+        let t = TempDir::new("unused");
+        let conv = |title: &str, source: PathBuf| ConversationSummary {
+            agent: AgentKind::Claude,
+            id: "no-such-session".into(),
+            cwd: t.0.clone(),
+            title: title.into(),
+            updated_at_ms: 1,
+            source,
+            summary: None,
+        };
+        assert!(is_unused(&conv("New chat", PathBuf::new())));
+        assert!(is_unused(&conv("Nouvelle conversation", PathBuf::new())));
+        assert!(!is_unused(&conv("Corrige le login", PathBuf::new())), "lost, the user must know");
+        assert!(!is_unused(&conv("New chat", t.write("saved.jsonl", "x"))));
     }
 
     #[test]
