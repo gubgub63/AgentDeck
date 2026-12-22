@@ -159,7 +159,32 @@ pub fn speed_label(speed: f32) -> String {
     format!("{}x", s.replace('.', ","))
 }
 
-/// What `say` should read: no markdown, no code fences, single spaces.
+/// `[label](target)` read as its label, bare web addresses as "un lien".
+fn without_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let link = rest[open..].find("](").map(|i| open + i).and_then(|mid| {
+            let close = mid + rest[mid..].find(')')?;
+            // The label starts at the bracket nearest to its end.
+            let open = rest[..mid].rfind('[')?;
+            Some((open, mid, close))
+        });
+        let Some((open, mid, close)) = link else { break };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..mid]);
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    let words = out.split_whitespace().map(|word| {
+        let Some(at) = word.find("https://").or_else(|| word.find("http://")) else { return word.to_string() };
+        let end = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', '"', '»']).len().max(at);
+        format!("{}un lien{}", &word[..at], &word[end..])
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// What `say` should read: no markdown, no code fences, no addresses, a pause after each line.
 pub fn speakable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_fence = false;
@@ -171,11 +196,24 @@ pub fn speakable(text: &str) -> String {
         if in_fence {
             continue;
         }
-        out.push_str(line.trim_start_matches(['#', '>', '-', '*']).trim());
-        out.push(' ');
+        let line = without_links(line.trim_start().trim_start_matches(['#', '>', '-', '*']));
+        // "nom_de_fichier" is several words, not one.
+        let line: String =
+            line.chars().filter(|c| !matches!(c, '`' | '*' | '#')).map(|c| if c == '_' { ' ' } else { c }).collect();
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Titles and list items carry no full stop: without one they are read in one breath.
+        if out.trim_end().ends_with(char::is_alphanumeric) {
+            out.push('.');
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
     }
-    let cleaned: String = out.chars().filter(|c| !matches!(c, '`' | '*' | '_' | '#')).collect();
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The system voice. Tests never make a sound: they use their own fake, or nothing.
@@ -313,7 +351,18 @@ garbage line without locale
     #[test]
     fn speakable_strips_markdown_and_code() {
         let text = "## Fini\n- **3 fichiers** modifiés\n```rust\nfn main() {}\n```\nTests `verts`.";
-        assert_eq!(speakable(text), "Fini 3 fichiers modifiés Tests verts.");
+        assert_eq!(speakable(text), "Fini. 3 fichiers modifiés. Tests verts.");
+    }
+
+    #[test]
+    fn speakable_reads_no_address_and_splits_identifiers() {
+        assert_eq!(speakable("Voir [la doc](https://a.b/c_d) et [x]."), "Voir la doc et [x].");
+        assert_eq!(speakable("C'est sur https://github.com/a/b."), "C'est sur un lien.");
+        assert_eq!(speakable("(http://localhost:3000) ok"), "(un lien) ok");
+        assert_eq!(speakable("J'ai corrigé `master_call`"), "J'ai corrigé master call");
+        assert_eq!(speakable("  - un\n  - deux"), "un. deux");
+        assert_eq!(speakable("[a] puis [b](c)"), "[a] puis b");
+        assert_eq!(speakable("***"), "");
     }
 
     #[test]

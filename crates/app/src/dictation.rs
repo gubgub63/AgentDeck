@@ -19,10 +19,10 @@ pub enum Dictation {
 }
 
 pub const SPEECH_DENIED: &str =
-    "Speech recognition is denied. Enable it in System Settings > Privacy & Security.";
+    "La reconnaissance vocale est refusée. Autorise-la dans Réglages Système > Confidentialité et sécurité.";
 pub const MICROPHONE_DENIED: &str =
-    "Microphone access failed. Enable the microphone in System Settings > Privacy & Security.";
-pub const RECOGNIZER_UNAVAILABLE: &str = "Speech recognition is unavailable.";
+    "Le micro n'est pas accessible. Autorise-le dans Réglages Système > Confidentialité et sécurité.";
+pub const RECOGNIZER_UNAVAILABLE: &str = "La reconnaissance vocale est indisponible. Vérifie ta connexion, puis réessaie.";
 
 pub fn click(state: Dictation) -> Dictation {
     match state {
@@ -55,7 +55,7 @@ pub fn blocked_from_error(error: &SpeechError) -> String {
         SpeechError::NotAuthorized(_) => SPEECH_DENIED.into(),
         SpeechError::AudioLoadFailed(_) => MICROPHONE_DENIED.into(),
         SpeechError::RecognizerUnavailable(_) => RECOGNIZER_UNAVAILABLE.into(),
-        other => format!("Dictation failed: {other}"),
+        other => format!("La dictée a échoué : {other}"),
     }
 }
 
@@ -144,8 +144,8 @@ mod tests {
     fn speech_denial_maps_to_blocked_message() {
         let denied = blocked_from_auth(AuthorizationStatus::Denied).expect("denied");
         let restricted = blocked_from_auth(AuthorizationStatus::Restricted).expect("restricted");
-        assert!(denied.contains("denied"));
-        assert!(denied.contains("System Settings > Privacy & Security"));
+        assert!(denied.contains("refusée"));
+        assert!(denied.contains("Réglages Système > Confidentialité et sécurité"));
         assert_eq!(denied, restricted);
         assert_eq!(blocked_from_auth(AuthorizationStatus::Authorized), None);
         assert_eq!(
@@ -160,8 +160,8 @@ mod tests {
             blocked_from_error(&SpeechError::RecognizerUnavailable("offline".into())),
             RECOGNIZER_UNAVAILABLE
         );
-        assert!(MICROPHONE_DENIED.to_lowercase().contains("microphone"));
-        assert!(RECOGNIZER_UNAVAILABLE.to_lowercase().contains("unavailable"));
+        assert!(MICROPHONE_DENIED.contains("micro"));
+        assert!(RECOGNIZER_UNAVAILABLE.contains("indisponible"));
     }
 
     #[test]

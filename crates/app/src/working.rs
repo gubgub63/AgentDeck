@@ -60,7 +60,7 @@ pub fn phase_color(phase: Phase) -> Hsla {
 }
 
 /// Length of one loop of the phase animation. Busy phases loop faster.
-fn cycle(phase: Phase) -> Duration {
+pub(crate) fn cycle(phase: Phase) -> Duration {
     Duration::from_millis(match phase {
         Phase::Thinking => 2_400,
         Phase::Reading => 1_700,
@@ -231,7 +231,7 @@ fn visor(kind: AvatarKind, phase: Phase) -> AnyElement {
         .into_any_element()
 }
 
-fn motif(phase: Phase) -> AnyElement {
+pub(crate) fn motif(phase: Phase) -> AnyElement {
     let color = phase_color(phase);
     match phase {
         Phase::Thinking => div()

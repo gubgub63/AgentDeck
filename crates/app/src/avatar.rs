@@ -936,6 +936,10 @@ pub fn render_at(kind: AvatarKind, pose: AvatarPose, cue: AvatarCue, size: f32) 
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
+            // Scrolled out of sight: its curves are the dearest thing on the page.
+            if !bounds.dilate(px(size * 0.3)).intersects(&window.content_mask().bounds) {
+                return;
+            }
             let origin = bounds.origin;
             if cue == AvatarCue::NeedsApproval {
                 let amber: Hsla = rgb(0xE8A04A).into();

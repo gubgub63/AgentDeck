@@ -144,11 +144,18 @@ impl CallSession {
         } else if next != CallPhase::Speaking {
             self.speaking_since = None;
         }
+        // The call lasts from the moment the user can talk, not from the permission dialogs.
+        if self.phase == CallPhase::Ringing && next == CallPhase::Listening {
+            self.started = Instant::now();
+        }
         self.phase = next;
         fx
     }
 
     pub fn secs(&self) -> u64 {
+        if matches!(self.phase, CallPhase::Idle | CallPhase::Ringing) {
+            return 0;
+        }
         self.started.elapsed().as_secs()
     }
 
@@ -163,16 +170,23 @@ impl Default for CallSession {
     }
 }
 
-/// "Appel terminé · 4 min 12 · 2 agents lancés · 1,8k tokens Master".
+/// "4 min 12 · 2 agents lancés · 1,8k tokens". Zero counts are left out.
 pub fn recap_label(secs: u64, agents: u32, tokens: u64) -> String {
-    let dur = if secs < 60 { format!("{secs} s") } else { format!("{} min {:02}", secs / 60, secs % 60) };
-    let agents = match agents {
-        0 => "aucun agent lancé".to_string(),
-        1 => "1 agent lancé".to_string(),
-        n => format!("{n} agents lancés"),
-    };
-    let plural = if tokens > 1 { "s" } else { "" };
-    format!("Appel terminé · {dur} · {agents} · {} token{plural} Master", tokens_label(tokens))
+    let mut parts = vec![match secs {
+        0 => "Moins d'une seconde".to_string(),
+        1..=59 => format!("{secs} s"),
+        _ => format!("{} min {:02}", secs / 60, secs % 60),
+    }];
+    match agents {
+        0 => {}
+        1 => parts.push("1 agent lancé".to_string()),
+        n => parts.push(format!("{n} agents lancés")),
+    }
+    if tokens > 0 {
+        let plural = if tokens > 1 { "s" } else { "" };
+        parts.push(format!("{} token{plural}", tokens_label(tokens)));
+    }
+    parts.join(" · ")
 }
 
 /// Talking over the voice this soon after it started means "I was still talking":
@@ -262,11 +276,25 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_starts_once_connected() {
+        let mut s = CallSession::new();
+        s.started = Instant::now() - Duration::from_secs(30);
+        s.apply(I::Start);
+        assert_eq!(s.secs(), 0);
+        s.apply(I::ChimeDone);
+        assert_eq!(s.secs(), 0);
+        s.started = Instant::now() - Duration::from_secs(30);
+        s.apply(I::TurnEnded);
+        assert_eq!(s.secs(), 30);
+    }
+
+    #[test]
     fn recap_wording() {
-        assert_eq!(recap_label(252, 2, 1_800), "Appel terminé · 4 min 12 · 2 agents lancés · 1,8k tokens Master");
-        assert_eq!(recap_label(42, 1, 860), "Appel terminé · 42 s · 1 agent lancé · 860 tokens Master");
-        assert_eq!(recap_label(65, 0, 0), "Appel terminé · 1 min 05 · aucun agent lancé · 0 token Master");
-        assert_eq!(recap_label(10, 0, 1), "Appel terminé · 10 s · aucun agent lancé · 1 token Master");
+        assert_eq!(recap_label(252, 2, 1_800), "4 min 12 · 2 agents lancés · 1,8k tokens");
+        assert_eq!(recap_label(42, 1, 860), "42 s · 1 agent lancé · 860 tokens");
+        assert_eq!(recap_label(65, 0, 0), "1 min 05");
+        assert_eq!(recap_label(0, 0, 0), "Moins d'une seconde");
+        assert_eq!(recap_label(10, 0, 1), "10 s · 1 token");
     }
 
     #[test]

@@ -21,6 +21,11 @@ const FLOOR_RATE: f32 = 0.05;
 const SPEECH_START_MS: u32 = 300;
 const BARGE_IN_MS: u32 = 300;
 const BARGE_IN_NO_VP_MS: u32 = 450;
+/// Speech dips below the threshold between words; a sound that never does for this long is the
+/// room (fan, vacuum cleaner), and the floor learns it.
+const STEADY_NOISE_MS: u32 = 4_000;
+/// A sound that gave no word this long after it stopped was not a request.
+const FALSE_START_SECS: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VadState {
@@ -67,7 +72,9 @@ impl Vad {
         } else {
             self.voiced_ms = 0;
             self.silent_ms += self.frame_ms;
-            // Learn the room: EMA on unvoiced frames only, so speech never raises it.
+        }
+        // Learn the room: EMA on unvoiced frames, so speech does not raise it, and on steady noise.
+        if !voiced || self.voiced_ms >= STEADY_NOISE_MS {
             self.floor_db = (self.floor_db + FLOOR_RATE * (db.max(-80.0) - self.floor_db)).min(FLOOR_MAX_DB);
         }
         VadState { voiced, voiced_ms: self.voiced_ms, silent_ms: self.silent_ms }
@@ -112,6 +119,8 @@ pub enum TurnSignal {
     BargeIn,
     /// The user finished their request.
     EndOfTurn,
+    /// What started was no speech (cough, door): silence again and not a word.
+    FalseStart,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +188,14 @@ impl TurnDetector {
                 if phase == CallPhase::Listening && self.turn_over(t) {
                     self.reset();
                     return Some(TurnSignal::EndOfTurn);
+                }
+                if phase == CallPhase::Listening
+                    && self.in_speech
+                    && self.text.trim().is_empty()
+                    && t - self.last_voiced_t >= FALSE_START_SECS
+                {
+                    self.reset();
+                    return Some(TurnSignal::FalseStart);
                 }
                 None
             }
@@ -394,11 +411,32 @@ mod tests {
         let mut td = TurnDetector::new(true);
         let mut t = 0.0;
         feed(&mut td, &mut t, 0.5, -20.0, 0.0, CallPhase::Listening, false);
-        assert_eq!(feed(&mut td, &mut t, 3.0, -60.0, 0.0, CallPhase::Listening, false), vec![]);
+        assert_eq!(feed(&mut td, &mut t, 1.9, -60.0, 0.0, CallPhase::Listening, false), vec![]);
         td.on_partial(t, "go");
         // Partial just arrived: wait 0.6 * 0.6 s before ending.
         assert_eq!(feed(&mut td, &mut t, 0.2, -60.0, 0.0, CallPhase::Listening, false), vec![]);
         assert_eq!(feed(&mut td, &mut t, 0.3, -60.0, 0.0, CallPhase::Listening, false), vec![TurnSignal::EndOfTurn]);
+    }
+
+    #[test]
+    fn a_sound_without_words_is_a_false_start() {
+        let mut td = TurnDetector::new(true);
+        let mut t = 0.0;
+        feed(&mut td, &mut t, 0.5, -20.0, 0.0, CallPhase::Thinking, false);
+        assert_eq!(feed(&mut td, &mut t, 1.9, -60.0, 0.0, CallPhase::Listening, false), vec![]);
+        // Once, not on every frame after it.
+        assert_eq!(feed(&mut td, &mut t, 3.0, -60.0, 0.0, CallPhase::Listening, false), vec![TurnSignal::FalseStart]);
+    }
+
+    #[test]
+    fn a_fan_that_starts_does_not_keep_the_turn_open() {
+        let mut td = TurnDetector::new(true);
+        let mut t = 0.0;
+        feed(&mut td, &mut t, 1.0, -20.0, 0.0, CallPhase::Listening, false);
+        td.on_partial(t, "fais le point.");
+        assert_eq!(feed(&mut td, &mut t, 7.0, -40.0, 0.0, CallPhase::Listening, false), vec![TurnSignal::EndOfTurn]);
+        // The user is still heard over it.
+        assert_eq!(feed(&mut td, &mut t, 0.5, -20.0, 0.0, CallPhase::Listening, false), vec![TurnSignal::SpeechStarted]);
     }
 
     #[test]

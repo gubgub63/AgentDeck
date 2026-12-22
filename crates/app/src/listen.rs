@@ -45,6 +45,8 @@ pub enum Ear {
     BargeIn,
     Partial(String),
     Turn(String),
+    /// What started was no speech: silence again and not a word.
+    FalseStart,
     Failed(String),
 }
 
@@ -166,6 +168,7 @@ impl<R: Recognizer> Listener<R> {
         match signal {
             Some(TurnSignal::SpeechStarted) => out.push(Ear::SpeechStarted),
             Some(TurnSignal::BargeIn) => out.push(Ear::BargeIn),
+            Some(TurnSignal::FalseStart) => out.push(Ear::FalseStart),
             _ => {}
         }
         // No task while the Master thinks or speaks, unless the user starts talking.
@@ -364,6 +367,15 @@ mod tests {
         assert_eq!(say(&mut l, "fais le point."), Some(Ear::Partial("fais le point.".into())));
         assert_eq!(run(&mut l, 1.2, 0.0, CallPhase::Listening), vec![Ear::Turn("fais le point.".into())]);
         assert_eq!(fake.0.borrow().len(), 2, "one task per turn, a fresh one after it");
+    }
+
+    #[test]
+    fn a_cough_is_reported_and_the_task_goes_on() {
+        let fake = Fake::default();
+        let mut l = Listener::new(fake.clone(), true);
+        assert_eq!(run(&mut l, 0.4, 0.2, CallPhase::Thinking), vec![Ear::SpeechStarted]);
+        assert_eq!(run(&mut l, 2.5, 0.0, CallPhase::Listening), vec![Ear::FalseStart]);
+        assert_eq!(fake.0.borrow().len(), 1);
     }
 
     #[test]

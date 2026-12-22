@@ -17,11 +17,12 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use agentdeck_core::AgentKind;
-use gpui_kit::{point, px, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
+use gpui_kit::{point, px, size, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use serde_json::json;
 
 use crate::attention::AttentionState;
-use crate::call::CallPhase;
+use crate::call::{CallPhase, Speaker};
+use crate::listen::Ear;
 use crate::master_jobs::JobState;
 use crate::master_panel::FeedItem;
 use crate::settings::{self, Settings};
@@ -428,6 +429,43 @@ fn an_agent_is_redirected_mid_work() {
     });
 }
 
+/// The crew beside the chat: a click on an agent unfolds its card, which can stop it.
+#[test]
+fn the_crew_shows_each_agent_and_can_stop_it() {
+    trial("the_crew_shows_each_agent_and_can_stop_it", |b| {
+        b.cx.simulate_resize(size(px(1440.), px(900.)));
+        b.reply("Je lance.", json!([launch("a", "alpha", "Longue tâche", "wait"), launch("b", "beta", "Autre tâche", "wait")]));
+        b.say("Lance les deux dans alpha et beta");
+        b.until("both at work", |b| b.log("turns.log").len() == 2);
+        // Time for both to walk to their seat.
+        for _ in 0..80 {
+            b.step();
+        }
+        assert!(b.cx.debug_bounds("crew-panel").is_some());
+        assert!(b.cx.debug_bounds("crew-node-1").is_some());
+        assert!(b.cx.debug_bounds("crew-stop").is_none(), "cards start folded");
+        let node = b.cx.debug_bounds("crew-node-2").expect("the second agent");
+        b.cx.simulate_click(node.center(), Modifiers::default());
+        b.step();
+        let stop = b.cx.debug_bounds("crew-stop").expect("a way to stop it");
+        b.cx.simulate_click(stop.center(), Modifiers::default());
+        b.step();
+        let states = b.states();
+        assert_eq!(states[1], JobState::Stopped);
+        assert_ne!(states[0], JobState::Stopped);
+
+        // Hidden on demand, and reduced to one line when there is no room.
+        let toggle = b.cx.debug_bounds("master-crew").expect("a way to hide the crew");
+        b.cx.simulate_click(toggle.center(), Modifiers::default());
+        b.step();
+        assert!(b.cx.debug_bounds("crew-panel").is_none());
+        b.cx.simulate_resize(size(px(1000.), px(700.)));
+        b.step();
+        assert!(b.cx.debug_bounds("crew-panel").is_none());
+        assert!(b.cx.debug_bounds("crew-strip").is_some());
+    });
+}
+
 #[test]
 fn status_and_stop_are_free_and_the_card_can_stop_too() {
     trial("status_and_stop_are_free_and_the_card_can_stop_too", |b| {
@@ -497,6 +535,99 @@ fn the_master_talks_in_a_call_only_and_agents_outlive_it() {
     });
 }
 
+/// A cough while the Master thinks takes the request back; with no word after it, it is asked again.
+#[test]
+fn a_cough_does_not_lose_the_request() {
+    trial("a_cough_does_not_lose_the_request", |b| {
+        b.ws.update_in(b.cx, |ws, window, cx| ws.start_master_call(window, cx));
+        b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        // Whether or not the first request reached the model before the cough.
+        b.reply("Voici alpha.", json!([]));
+        b.reply("Voici alpha.", json!([]));
+        b.say("Explique alpha");
+        let ear = |b: &mut Bench, ear: Ear| b.ws.update_in(b.cx, |ws, window, cx| ws.master_on_ear(ear, window, cx));
+        ear(b, Ear::SpeechStarted);
+        assert_eq!(b.read(|ws| ws.master.call_phase()), Some(CallPhase::Listening));
+        ear(b, Ear::FalseStart);
+        b.until("the answer", |b| b.spoken().contains("Voici alpha."));
+        let asked = b.read(|ws| ws.master.call.as_ref().unwrap().transcript.iter().filter(|t| t.who == Speaker::User).count());
+        assert_eq!(asked, 1, "one line for one request");
+
+        // Recognition dies: the call ends, the transcript stays, the reason is shown.
+        b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        ear(b, Ear::Failed("panne".into()));
+        b.until("the call to end", |b| b.read(|ws| ws.master.call.is_none()));
+        assert_eq!(b.read(|ws| ws.master.blocked.clone()).as_deref(), Some("panne"));
+        assert!(b.read(|ws| ws.master.feed.iter().any(|i| matches!(i, FeedItem::Call { transcript, .. } if transcript.len() == 2))));
+    });
+}
+
+/// During a call: the agents sit beside the voice, a click opens a card that acts on them, and
+/// writing to one brings up the message field.
+#[test]
+fn the_call_shows_the_agents_beside_the_voice() {
+    trial("the_call_shows_the_agents_beside_the_voice", |b| {
+        b.cx.simulate_resize(size(px(1440.), px(900.)));
+        b.ws.update_in(b.cx, |ws, window, cx| ws.start_master_call(window, cx));
+        b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        b.step();
+        assert!(b.cx.debug_bounds("crew-guest-alpha").is_some(), "the projects keep company to an empty call");
+        b.reply("Je lance.", json!([launch("a", "alpha", "Longue tâche", "wait"), launch("b", "beta", "Autre tâche", "wait")]));
+        b.say("Lance les deux dans alpha et beta");
+        b.until("both at work", |b| b.log("turns.log").len() == 2);
+        for _ in 0..80 {
+            b.step();
+        }
+        let stage = b.cx.debug_bounds("master-call-stage").expect("the call page");
+        let (one, two) = (b.cx.debug_bounds("crew-node-1").expect("agent 1"), b.cx.debug_bounds("crew-node-2").expect("agent 2"));
+        assert!(one.left() > stage.center().x && two.right() < stage.center().x, "one on each side of the orb");
+        assert!(b.cx.debug_bounds("master-call-focus").is_none());
+        b.cx.simulate_click(two.center(), Modifiers::default());
+        // The page makes room for the card.
+        for _ in 0..20 {
+            b.step();
+        }
+        let card = b.cx.debug_bounds("master-call-focus").expect("the card of agent 2");
+        assert!(card.bottom() <= b.cx.debug_bounds("master-call-mute").expect("the dock").top());
+        let stop = b.cx.debug_bounds("crew-stop").expect("a way to stop it");
+        b.cx.simulate_click(stop.center(), Modifiers::default());
+        b.step();
+        assert_eq!(b.states()[1], JobState::Stopped);
+
+        b.ws.update_in(b.cx, |ws, window, cx| ws.master_answer(0, window, cx));
+        assert!(b.read(|ws| ws.master.transcript_open));
+        b.step();
+        let mute = b.cx.debug_bounds("master-call-mute").unwrap();
+        b.cx.simulate_click(mute.center(), Modifiers::default());
+        b.step();
+        assert!(b.read(|ws| ws.master.call.as_ref().unwrap().muted));
+        let hang_up = b.cx.debug_bounds("master-call-hangup").unwrap();
+        b.cx.simulate_click(hang_up.center(), Modifiers::default());
+        b.until("the end of the call", |b| b.read(|ws| !ws.master.in_call()));
+    });
+}
+
+/// "Interrompre" stops the voice at once and keeps the request answered.
+#[test]
+fn the_voice_can_be_cut_with_a_click() {
+    trial("the_voice_can_be_cut_with_a_click", |b| {
+        // A voice that takes its time.
+        script(&b.dir.join("bin/say"), "#!/bin/sh\ncat > /dev/null\nexec sleep 10\n");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.start_master_call(window, cx));
+        b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        b.say("fais le point");
+        b.until("the voice", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Speaking));
+        b.step();
+        let cut = b.cx.debug_bounds("master-call-cut").expect("a way to cut the voice");
+        b.cx.simulate_click(cut.center(), Modifiers::default());
+        b.step();
+        assert_eq!(b.read(|ws| ws.master.call_phase()), Some(CallPhase::Listening));
+        assert!(!b.read(|ws| ws.master_is_speaking()));
+        assert!(b.read(|ws| ws.master.call.as_ref().unwrap().pending_merge.is_none()));
+        assert!(b.read(|ws| ws.master.call.as_ref().unwrap().transcript.last().unwrap().interrupted));
+    });
+}
+
 /// Someone who scrolled up to read is not pulled down by what arrives, only by what they write.
 #[test]
 fn reading_further_up_is_not_interrupted() {
@@ -544,6 +675,8 @@ fn reading_further_up_is_not_interrupted() {
 #[test]
 fn any_sequence_of_orders_keeps_the_rules() {
     trial("any_sequence_of_orders_keeps_the_rules", |b| {
+        // Orders are what is tried here: a small window draws faster in a debug build.
+        b.cx.simulate_resize(size(px(1000.), px(700.)));
         b.agent("good", "echo x >> \"$(basename \"$PWD\").txt\"");
         b.agent("bad", "touch red");
         // Fixed seed (xorshift): a failure can be replayed.

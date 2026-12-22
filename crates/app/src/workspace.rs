@@ -165,7 +165,8 @@ pub struct Workspace {
     pub master: MasterState,
     pub master_input: Entity<TextareaState>,
     /// Level bars and timer of the call bar.
-    pub master_meter: Entity<crate::master_call::CallMeter>,
+    pub master_meter: Entity<crate::call_view::CallMeter>,
+    pub crew_stage: Entity<crate::crew_view::CrewStage>,
 }
 
 impl Workspace {
@@ -412,7 +413,11 @@ impl Workspace {
             master_open: false,
             master: MasterState::default(),
             master_input,
-            master_meter: cx.new(|_| crate::master_call::CallMeter::new()),
+            master_meter: cx.new(|_| crate::call_view::CallMeter::new()),
+            crew_stage: {
+                let ws = cx.weak_entity();
+                cx.new(|_| crate::crew_view::CrewStage::new(ws))
+            },
         };
         ws.apply_focus(cx);
         ws.load_projects(cx);
