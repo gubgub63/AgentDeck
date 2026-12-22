@@ -511,8 +511,23 @@ pub fn agent_letter(kind: AgentKind) -> &'static str {
 }
 
 /// Install the AgentDeck palette on top of the component theme.
+/// What `apply` last set: the colour theme, and dark or light.
+static APPLIED: RwLock<Option<(crate::settings::ColorTheme, bool)>> = RwLock::new(None);
+
+/// Follow the system's dark mode. Called on every render, so it must do nothing when nothing
+/// changed: applying a theme redraws the window, which would render again, forever.
+pub fn sync(cx: &mut App) {
+    let now = (crate::settings::color_theme(), resolve_dark(cx));
+    if APPLIED.read().ok().and_then(|a| *a) != Some(now) {
+        apply(cx);
+    }
+}
+
 pub fn apply(cx: &mut App) {
     let dark = resolve_dark(cx);
+    if let Ok(mut applied) = APPLIED.write() {
+        *applied = Some((crate::settings::color_theme(), dark));
+    }
     let p = palette_for(crate::settings::color_theme(), dark);
     if let Ok(mut slot) = PALETTE.write() {
         *slot = Some(p);

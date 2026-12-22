@@ -1,0 +1,489 @@
+//! End-to-end trials of the Master: the real workspace in a headless window, real git
+//! repositories, and fakes for everything that costs tokens or makes noise.
+//!
+//! Run them with `cargo test -p agentdeck-app master_trial`. No token, no sound, no microphone,
+//! and nothing of the user's is read or written: each trial runs in its own process, with its
+//! own HOME, projects and worktrees. The folder of a failed trial is kept and printed.
+//!
+//! - The Master's replies are given in advance, in order (`Bench::replies`).
+//! - The prompt of an agent names what the fake agent does: `do:NAME` runs the shell script given
+//!   to `Bench::agent` in the agent's folder; `do:wait` works until it is interrupted.
+//! - A project's check is `sh check.sh` when that file exists.
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use serde_json::json;
+
+use crate::attention::AttentionState;
+use crate::call::CallPhase;
+use crate::master_jobs::JobState;
+use crate::master_panel::FeedItem;
+use crate::settings::{self, Settings};
+use crate::workspace::Workspace;
+
+const DIR: &str = "AGENTDECK_TRIAL_DIR";
+const PATIENCE: Duration = Duration::from_secs(15);
+
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+T="$AGENTDECK_TRIAL_DIR"
+case "$*" in *--system-prompt*)
+  printf '%s\n=====\n' "$2" >> "$T/master.log"
+  n=$(grep -c '^=====$' "$T/master.log")
+  cat "$T/replies/$n"
+  exit;;
+esac
+case "$*" in *--permission-prompt-tool*) ;; *) exit;; esac
+printf '%s|%s\n' "$PWD" "$*" >> "$T/agents.log"
+finish() {
+  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Fini.\nRESULT: Travail de '"$name"' livré."}]}}'
+  echo '{"type":"result","subtype":"success","is_error":false}'
+}
+name=
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      new=$(printf '%s' "$line" | sed -n 's/.*do:\([a-z]*\).*/\1/p')
+      if [ -n "$new" ]; then name=$new; step=$name; else step=$name.again; fi
+      echo "$step" >> "$T/turns.log"
+      [ "$step" = wait ] && continue
+      [ -f "$T/scripts/$step" ] && sh "$T/scripts/$step" >&2
+      finish;;
+    *'"interrupt"'*) echo '{"type":"result","subtype":"error_during_execution","is_error":true}';;
+  esac
+done
+"#;
+
+const FAKE_SAY: &str = "#!/bin/sh\n{ cat; echo; } >> \"$AGENTDECK_TRIAL_DIR/say.log\"\n";
+
+/// Run `body` in a process of its own: the environment and settings are global to one.
+fn trial(name: &str, body: fn(&mut Bench)) {
+    if let Some(dir) = std::env::var_os(DIR) {
+        // A trial that hangs (say, a window that redraws forever) must not burn the processor.
+        std::thread::spawn(|| {
+            std::thread::sleep(PATIENCE * 2);
+            eprintln!("trial stopped: it was still running after {:?}", PATIENCE * 2);
+            std::process::exit(101);
+        });
+        return body(&mut Bench::open(PathBuf::from(dir)));
+    }
+    // Three at a time: these run a whole app each.
+    static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(3), Condvar::new());
+    let mut free = SLOTS.1.wait_while(SLOTS.0.lock().unwrap(), |free| *free == 0).unwrap();
+    *free -= 1;
+    drop(free);
+    let result = std::panic::catch_unwind(|| run_apart(name));
+    *SLOTS.0.lock().unwrap() += 1;
+    SLOTS.1.notify_one();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn run_apart(name: &str) {
+    let dir = std::env::temp_dir().join(format!("agentdeck-trial-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    for sub in ["bin", "home", "replies", "scripts", "repos"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    script(&dir.join("bin/claude"), FAKE_CLAUDE);
+    script(&dir.join("bin/say"), FAKE_SAY);
+    // Notifications and links go nowhere.
+    script(&dir.join("bin/osascript"), "#!/bin/sh\n");
+    script(&dir.join("bin/open"), "#!/bin/sh\n");
+    for repo in ["alpha", "beta", "gamma"] {
+        new_repo(&dir.join("repos").join(repo), repo != "gamma");
+    }
+    let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("master_trial::{name}"), "--nocapture", "--test-threads=1"])
+        .env(DIR, &dir)
+        .env("HOME", dir.join("home"))
+        .env("PATH", path)
+        .env("SHELL", "/bin/sh")
+        .env("AGENTDECK_CLAUDE_BIN", dir.join("bin/claude"))
+        .env("AGENTDECK_CODEX_BIN", "/usr/bin/false")
+        .env("AGENTDECK_SAY_BIN", dir.join("bin/say"))
+        .env("AGENTDECK_STATE", dir.join("state.json"))
+        .env("AGENTDECK_WORKTREES", dir.join("worktrees"))
+        .env("AGENTDECK_EXTRA_PROJECT", dir.join("repos/alpha"))
+        .env("AGENTDECK_FAKE_USAGE", "1")
+        .env_remove("AGENTDECK_AUTOSEND")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "trial kept in {}\n{}{}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn new_repo(dir: &Path, checked: bool) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.email", "trial@example.com"]);
+    git(dir, &["config", "user.name", "Trial"]);
+    std::fs::write(dir.join("README.md"), "trial\n").unwrap();
+    if checked {
+        // Red as long as a file named "red" exists.
+        std::fs::write(dir.join("check.sh"), "test ! -f red\n").unwrap();
+    }
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "init"]);
+}
+
+fn launch(id: &str, project: &str, title: &str, task: &str) -> serde_json::Value {
+    json!({"op": "launch", "id": id, "project": project, "title": title, "size": "s", "prompt": format!("do:{task}")})
+}
+
+struct Bench {
+    dir: PathBuf,
+    ws: Entity<Workspace>,
+    cx: &'static mut VisualTestContext,
+    replies: Cell<usize>,
+}
+
+impl Bench {
+    fn open(dir: PathBuf) -> Self {
+        let home = settings::default_path().unwrap();
+        assert!(home.starts_with(&dir), "a trial must not touch the user's settings");
+        let mut verify_commands = std::collections::HashMap::new();
+        for repo in ["alpha", "beta"] {
+            verify_commands.insert(dir.join("repos").join(repo).to_string_lossy().into_owned(), "sh check.sh".to_string());
+        }
+        settings::persist(Settings { verify_commands: verify_commands.into_iter().collect(), ..Settings::default() });
+        let cx: &'static mut TestAppContext = Box::leak(Box::new(TestAppContext::single()));
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(cx);
+        });
+        let (ws, cx) = cx.add_window_view(Workspace::new);
+        let bench = Self { dir, ws, cx, replies: Cell::new(0) };
+        bench.ws.update_in(bench.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        let mut bench = bench;
+        bench.until("the neighbour projects", |b| b.read(|ws| ws.master.neighbours.len() >= 2));
+        bench
+    }
+
+    /// What the Master will answer to its next model request.
+    fn reply(&self, say: &str, actions: serde_json::Value) {
+        let text = json!({"say": say, "do": actions}).to_string();
+        let delta = json!({"type": "stream_event", "event": {"delta": {"type": "text_delta", "text": text}}});
+        let result = json!({"type": "result", "subtype": "success", "is_error": false, "result": text,
+            "usage": {"input_tokens": 100, "output_tokens": 10}});
+        self.replies.set(self.replies.get() + 1);
+        std::fs::write(self.dir.join("replies").join(self.replies.get().to_string()), format!("{delta}\n{result}\n")).unwrap();
+    }
+
+    /// What the fake agent does for `do:NAME`; `NAME.again` when it is sent back to work.
+    fn agent(&self, name: &str, shell: &str) {
+        std::fs::write(self.dir.join("scripts").join(name), shell).unwrap();
+    }
+
+    /// Type in the Master's field and send.
+    fn say(&mut self, text: &str) {
+        self.ws.update_in(self.cx, |ws, window, cx| {
+            ws.master_input.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
+            ws.master_send_input(window, cx);
+        });
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&Workspace) -> R) -> R {
+        self.ws.read_with(&*self.cx, |ws, _| f(ws))
+    }
+
+    /// Let the app live: its clock is simulated, processes and files are real.
+    fn step(&mut self) {
+        self.cx.run_until_parked();
+        self.cx.executor().advance_clock(Duration::from_millis(50));
+        self.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < PATIENCE, "still waiting for {what}\njobs: {:#?}\nfeed: {:#?}", self.states(), self.read(|ws| format!("{:#?}", ws.master.feed)));
+            self.step();
+        }
+    }
+
+    fn states(&self) -> Vec<JobState> {
+        self.read(|ws| ws.master.board.jobs().iter().map(|j| j.state.clone()).collect())
+    }
+
+    fn settle(&mut self, jobs: usize) -> Vec<JobState> {
+        self.until("the jobs to end", |b| {
+            b.read(|ws| ws.master.board.jobs().len() == jobs && ws.master.board.jobs().iter().all(|j| j.state.settled()))
+        });
+        self.step();
+        self.states()
+    }
+
+    fn log(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join(name)).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
+    /// Requests that cost tokens in real life.
+    fn model_calls(&self) -> usize {
+        self.log("master.log").iter().filter(|l| *l == "=====").count()
+    }
+
+    fn spoken(&self) -> String {
+        self.log("say.log").join("\n")
+    }
+
+    fn repo(&self, name: &str) -> PathBuf {
+        self.dir.join("repos").join(name)
+    }
+
+    fn commits(&self, repo: &str) -> usize {
+        git(&self.repo(repo), &["rev-list", "--count", "main"]).parse().unwrap()
+    }
+
+    fn feed_has(&self, text: &str) -> bool {
+        self.read(|ws| format!("{:?}", ws.master.feed)).contains(text)
+    }
+}
+
+fn merged() -> JobState {
+    JobState::Merged { branch: "main".into() }
+}
+
+/// The window used to redraw forever: applying the theme on each render asked for another one.
+#[test]
+fn an_idle_window_stops_drawing() {
+    trial("an_idle_window_stops_drawing", |b| {
+        b.step();
+        let ws = b.ws.clone();
+        let redraws = std::rc::Rc::new(Cell::new(0));
+        let count = redraws.clone();
+        b.cx.update(|_, cx| cx.observe(&ws, move |_, _| count.set(count.get() + 1)).detach());
+        for _ in 0..20 {
+            b.step();
+        }
+        assert!(redraws.get() <= 2, "{} redraws while idle", redraws.get());
+    });
+}
+
+#[test]
+fn one_sentence_runs_two_agents_without_a_question() {
+    trial("one_sentence_runs_two_agents_without_a_question", |b| {
+        b.agent("add", "echo a > a.txt");
+        b.agent("bye", "echo b > b.txt");
+        b.reply("Je lance deux agents.", json!([launch("a", "alpha", "Corrige add", "add"), launch("b", "beta", "Ajoute bye", "bye")]));
+        b.say("Dans alpha corrige add, et dans beta ajoute bye");
+        assert_eq!(b.settle(2), [merged(), merged()]);
+        assert!(b.repo("alpha").join("a.txt").is_file() && b.repo("beta").join("b.txt").is_file());
+        // Nothing to approve, everything allowed, each in its own worktree.
+        assert!(b.read(|ws| !ws.master.feed.iter().any(|i| matches!(i, FeedItem::Proposal { .. } | FeedItem::Approval { .. }))));
+        let agents = b.log("agents.log");
+        assert_eq!(agents.len(), 2);
+        assert!(agents.iter().all(|l| l.contains("--permission-mode bypassPermissions")), "{agents:?}");
+        assert!(agents.iter().all(|l| Path::new(l).starts_with(b.dir.join("worktrees"))), "{agents:?}");
+        // The end is announced from the agent's own words, in writing, for one model request.
+        assert!(b.feed_has("Travail de add livré."));
+        assert_eq!((b.model_calls(), b.spoken().as_str()), (1, ""));
+    });
+}
+
+#[test]
+fn a_follow_up_waits_for_the_other_project() {
+    trial("a_follow_up_waits_for_the_other_project", |b| {
+        b.agent("shout", "echo s > shout.txt");
+        b.agent("doc", "echo d > doc.txt");
+        let mut doc = launch("b", "gamma", "Documente shout", "doc");
+        doc["after"] = json!("a");
+        b.reply("Je lance shout, puis la documentation.", json!([launch("a", "beta", "Fonction shout", "shout"), doc]));
+        b.say("Dans beta ajoute shout, puis documente-la dans gamma");
+        let states = b.settle(2);
+        assert_eq!(states[0], merged());
+        assert!(matches!(states[1], JobState::ToMerge { .. }));
+        assert_eq!(b.log("turns.log"), ["shout", "doc"]);
+        let (first_end, second_start) = b.read(|ws| (ws.master.board.jobs()[0].ended, ws.master.board.jobs()[1].started));
+        assert!(second_start.unwrap() >= first_end.unwrap(), "the second agent did not wait");
+    });
+}
+
+#[test]
+fn red_work_goes_back_once_and_is_never_merged() {
+    trial("red_work_goes_back_once_and_is_never_merged", |b| {
+        b.agent("broken", "touch red");
+        b.agent("fixable", "touch red");
+        b.agent("fixable.again", "rm red; echo ok > ok.txt");
+        b.reply("Je lance.", json!([launch("a", "alpha", "Reste rouge", "broken"), launch("b", "beta", "Se corrige", "fixable")]));
+        b.say("Fais les deux dans alpha et beta");
+        let states = b.settle(2);
+        assert!(matches!(&states[0], JobState::Failed { .. }), "{states:?}");
+        assert_eq!(states[1], merged());
+        assert_eq!((b.commits("alpha"), b.commits("beta") > 1), (1, true));
+        let turns = b.log("turns.log");
+        assert_eq!(turns.iter().filter(|t| *t == "broken.again").count(), 1, "{turns:?}");
+    });
+}
+
+#[test]
+fn without_checks_the_merge_waits_for_the_user() {
+    trial("without_checks_the_merge_waits_for_the_user", |b| {
+        b.agent("doc", "echo d > doc.txt");
+        b.reply("Je documente.", json!([launch("a", "gamma", "Documente", "doc")]));
+        b.say("Documente gamma");
+        assert!(matches!(&b.settle(1)[0], JobState::ToMerge { .. }));
+        assert_eq!(b.commits("gamma"), 1);
+        b.say("fusionne");
+        b.until("the merge", |b| b.states()[0] == merged());
+        assert!(b.repo("gamma").join("doc.txt").is_file());
+        assert_eq!(b.model_calls(), 1, "merging costs no token");
+    });
+}
+
+#[test]
+fn an_agent_is_redirected_mid_work() {
+    trial("an_agent_is_redirected_mid_work", |b| {
+        b.agent("whisper", "echo w > whisper.txt");
+        b.reply("Je lance reverse.", json!([launch("a", "beta", "Fonction reverse", "wait")]));
+        b.say("Dans beta ajoute reverse");
+        b.until("reverse at work", |b| b.log("turns.log") == ["wait"]);
+        b.reply("J'arrête reverse et je lance whisper.", json!([{"op": "stop", "agent": 1}, launch("b", "beta", "Fonction whisper", "whisper")]));
+        b.say("Stop pour reverse, fais plutôt une fonction whisper");
+        assert_eq!(b.settle(2), [JobState::Stopped, merged()]);
+        assert!(b.repo("beta").join("whisper.txt").is_file());
+    });
+}
+
+#[test]
+fn status_and_stop_are_free_and_the_card_can_stop_too() {
+    trial("status_and_stop_are_free_and_the_card_can_stop_too", |b| {
+        b.reply("Je lance.", json!([launch("a", "alpha", "Longue tâche", "wait"), launch("b", "beta", "Autre tâche", "wait")]));
+        b.say("Lance les deux dans alpha et beta");
+        b.until("both at work", |b| b.log("turns.log").len() == 2);
+        b.say("fais le point");
+        assert!(b.feed_has("L'agent 1 (Longue tâche) : en cours."));
+        b.say("arrête l'agent 1");
+        b.step();
+        assert_eq!(b.states()[0], JobState::Stopped);
+        // Card: room between the state and the number, and a square that stops the agent.
+        let sign = b.cx.debug_bounds("job-sign-2").expect("state sign");
+        let number = b.cx.debug_bounds("job-number-2").expect("number badge");
+        assert!(f32::from(number.left() - sign.right()) >= 8.);
+        assert!(b.cx.debug_bounds("job-stop-1").is_none(), "a stopped agent has no stop button");
+        let stop = b.cx.debug_bounds("job-stop-2").expect("stop square");
+        b.cx.simulate_click(stop.center(), Modifiers::default());
+        b.step();
+        assert_eq!(b.states(), [JobState::Stopped, JobState::Stopped]);
+        b.until("the interruptions", |b| {
+            b.ws.read_with(&*b.cx, |ws, cx| ws.session_snapshots(cx).iter().all(|s| s.state != AttentionState::Working))
+        });
+        // Stopped on purpose is not shown as an error.
+        assert!(b.ws.read_with(&*b.cx, |ws, cx| ws.session_snapshots(cx).iter().all(|s| s.state != AttentionState::Error)));
+        assert_eq!((b.model_calls(), b.spoken().as_str()), (1, ""));
+    });
+}
+
+#[test]
+fn two_quick_messages_are_both_answered() {
+    trial("two_quick_messages_are_both_answered", |b| {
+        b.reply("Première réponse.", json!([]));
+        b.reply("Seconde réponse.", json!([]));
+        b.say("Explique alpha en deux mots");
+        b.say("Explique beta en deux mots");
+        b.until("the second reply", |b| b.feed_has("Seconde réponse."));
+        assert!(b.feed_has("Première réponse."));
+        let requests = b.log("master.log").join("\n");
+        assert!(requests.find("REQUEST: Explique alpha") < requests.find("REQUEST: Explique beta"), "{requests}");
+    });
+}
+
+#[test]
+fn the_master_talks_in_a_call_only_and_agents_outlive_it() {
+    trial("the_master_talks_in_a_call_only_and_agents_outlive_it", |b| {
+        b.say("fais le point");
+        b.step();
+        assert_eq!(b.spoken(), "", "outside a call the Master writes");
+
+        b.ws.update_in(b.cx, |ws, window, cx| ws.start_master_call(window, cx));
+        b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        b.agent("repeat", "echo r > repeat.txt");
+        b.reply("Je lance repeat.", json!([launch("a", "beta", "Fonction repeat", "repeat"), launch("b", "alpha", "Longue tâche", "wait")]));
+        b.say("Dans beta ajoute repeat, et lance la longue tâche dans alpha");
+        b.until("the announcement", |b| b.spoken().contains("Travail de repeat livré."));
+        assert!(b.spoken().starts_with("Je lance repeat."), "{}", b.spoken());
+
+        b.ws.update_in(b.cx, |ws, window, cx| ws.hangup_master_call(window, cx));
+        b.until("the call to end", |b| b.read(|ws| ws.master.call.is_none()));
+        assert_eq!(b.states(), [merged(), JobState::Running], "hanging up stops no agent");
+        assert!(b.read(|ws| ws.master.feed.iter().any(|i| matches!(i, FeedItem::Call { transcript, .. } if transcript.len() >= 3))));
+        let said = b.spoken();
+        b.say("fais le point");
+        b.step();
+        assert_eq!(b.spoken(), said, "silent again after the call");
+    });
+}
+
+/// Random walk: whatever the order of the orders, these rules hold.
+#[test]
+fn any_sequence_of_orders_keeps_the_rules() {
+    trial("any_sequence_of_orders_keeps_the_rules", |b| {
+        b.agent("good", "echo x >> \"$(basename \"$PWD\").txt\"");
+        b.agent("bad", "touch red");
+        // Fixed seed (xorshift): a failure can be replayed.
+        let mut seed: u64 = 0x5EED_CAFE;
+        let mut pick = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for turn in 0..30 {
+            // Orders about an agent that does not exist are for the model: not what is tried here.
+            let agents = b.ws.read_with(&*b.cx, |ws, cx| ws.agent_lines(cx).len()) as u64;
+            match pick(6) {
+                0..=2 => {
+                    let project = ["alpha", "beta", "gamma"][pick(3) as usize];
+                    let task = ["good", "bad", "wait"][pick(3) as usize];
+                    b.reply("Je lance.", json!([launch("a", project, &format!("Tâche {turn}"), task)]));
+                    b.say(&format!("Dans {project} fais la tâche numéro {turn}"));
+                }
+                3 if agents > 0 => b.say(&format!("arrête l'agent {}", pick(agents) + 1)),
+                4 if agents > 0 => b.say(&format!("fusionne l'agent {}", pick(agents) + 1)),
+                _ => b.say("fais le point"),
+            }
+            for _ in 0..pick(20) {
+                b.step();
+            }
+            assert!(b.read(|ws| ws.master.board.active()) <= crate::master_jobs::MAX_ACTIVE);
+        }
+        b.say("arrête tout");
+        b.until("everything to settle", |b| b.read(|ws| ws.master.board.jobs().iter().all(|j| j.state.settled())));
+        assert!(b.states().contains(&merged()), "the walk merged nothing, it proves nothing: {:#?}", b.states());
+        for repo in ["alpha", "beta"] {
+            assert!(!b.repo(repo).join("red").exists(), "red work reached {repo}");
+        }
+        for repo in ["alpha", "beta", "gamma"] {
+            assert_eq!(git(&b.repo(repo), &["status", "--porcelain"]), "", "{repo} left dirty");
+        }
+        assert_eq!(b.spoken(), "");
+        assert_eq!(b.model_calls(), b.replies.get(), "only launches cost a model request");
+    });
+}

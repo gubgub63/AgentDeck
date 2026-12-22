@@ -2316,7 +2316,7 @@ fn sync_alpha_slider(slider: &Entity<SliderState>, window: &mut Window, cx: &mut
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::apply(cx);
+        theme::sync(cx);
         let window_w = f32::from(window.bounds().size.width);
         self.layout_changes(window_w);
         self.window_active = window.is_window_active();

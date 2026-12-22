@@ -1311,7 +1311,14 @@ fn job_sign(job: &Job) -> impl IntoElement {
         JobState::Failed { .. } => icon("x").size_3p5().text_color(color).into_any_element(),
         JobState::Stopped => ui::stop_glyph(8., color).into_any_element(),
     };
-    div().flex_none().size(px(JOB_LINE)).h_flex().items_center().justify_center().child(sign)
+    div()
+        .flex_none()
+        .size(px(JOB_LINE))
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .debug_selector(|| format!("job-sign-{}", job.id))
+        .child(sign)
 }
 
 /// Height of the first line of a job: its sign, number and title are centred on it.
@@ -1361,6 +1368,7 @@ pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
         .when_some(pane, |d, pane| {
             d.child(
                 div()
+                    .debug_selector(|| format!("job-number-{}", job.id))
                     .flex_none()
                     .min_w(px(18.))
                     .h(px(18.))
@@ -1418,7 +1426,8 @@ pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
                 .items_center()
                 .gap_1()
                 .when(!job.state.settled(), |d| {
-                    let square = ui::stop_glyph(9., theme::text_muted()).group_hover("job-action", |d| d.bg(theme::red()));
+                    let square = ui::stop_glyph(9., theme::text_muted()).group_hover("job-action", |d| d.bg(theme::red()))
+                        .debug_selector(|| format!("job-stop-{id}"));
                     d.child(
                         job_action(("job-stop", key), square, "Arrêter")
                             .on_click(cx.listener(move |this, _, window, cx| this.master_stop_job(id, window, cx))),

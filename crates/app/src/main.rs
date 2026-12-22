@@ -29,6 +29,8 @@ mod master_call;
 mod master_jobs;
 mod master_panel;
 mod master_run;
+#[cfg(test)]
+mod master_trial;
 mod messages;
 mod mission;
 mod notify;

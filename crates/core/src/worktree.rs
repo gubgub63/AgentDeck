@@ -102,6 +102,11 @@ pub fn is_git_repo(path: &Path) -> bool {
     git_ok(path, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|s| s.trim() == "true")
 }
 
+/// Same question without starting `git`, for code that runs on every frame.
+pub fn in_git_folder(path: &Path) -> bool {
+    path.ancestors().any(|p| p.join(".git").exists())
+}
+
 /// Create an isolated worktree from current `HEAD` of `repo`.
 ///
 /// `store` must lie outside the repository so the project's `git status` stays clean.

@@ -178,6 +178,10 @@ impl Workspace {
 
     /// Start the call engine in the background; the start chime waits for it.
     fn master_start_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Tests never open the microphone: the call runs without its engine.
+        if cfg!(test) {
+            return;
+        }
         let Some(generation) = self.master.call.as_ref().map(|c| c.generation) else { return };
         self.master.audio_starting = true;
         let vocabulary = self.master_vocabulary();
@@ -1333,7 +1337,27 @@ pub fn call_pill(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
 
 #[cfg(test)]
 mod tests {
-    use super::tail;
+    use std::sync::Arc;
+
+    use super::{tail, CallMeter};
+    use crate::call::CallPhase;
+    use crate::call_audio::CallLevels;
+
+    #[test]
+    fn the_waves_follow_whoever_speaks() {
+        let levels = Arc::new(CallLevels::default());
+        let meter = CallMeter { levels: Some(levels.clone()), ..CallMeter::new() };
+        levels.set_mic(0.6);
+        levels.set_phase(CallPhase::Listening);
+        assert_eq!(meter.current(), (0.6, false), "the user's voice");
+        levels.set_muted(true);
+        assert_eq!(meter.current(), (0.0, false), "flat when muted");
+        levels.set_out(0.8);
+        levels.set_phase(CallPhase::Speaking);
+        assert_eq!(meter.current(), (0.8, true), "the Master's voice");
+        levels.set_phase(CallPhase::Thinking);
+        assert_eq!(meter.current().0, 0.0, "flat while thinking");
+    }
 
     #[test]
     fn a_long_subtitle_keeps_its_end() {

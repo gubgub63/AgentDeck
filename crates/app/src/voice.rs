@@ -178,6 +178,14 @@ pub fn speakable(text: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The system voice. Tests never make a sound: they use their own fake, or nothing.
+fn say_bin() -> std::ffi::OsString {
+    if cfg!(test) {
+        return std::env::var_os("AGENTDECK_SAY_BIN").unwrap_or_else(|| "/usr/bin/true".into());
+    }
+    "/usr/bin/say".into()
+}
+
 /// A running `say`. Dropping it stops the voice.
 pub struct Utterance {
     child: Child,
@@ -186,7 +194,7 @@ pub struct Utterance {
 impl Utterance {
     /// Start speaking `text` with `voice` (system default when `None`) at `speed`.
     pub fn start(text: &str, voice: Option<&str>, speed: f32) -> std::io::Result<Self> {
-        let mut cmd = Command::new("/usr/bin/say");
+        let mut cmd = Command::new(say_bin());
         if let Some(v) = voice {
             cmd.args(["-v", v]);
         }

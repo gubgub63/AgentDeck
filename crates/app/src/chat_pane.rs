@@ -120,7 +120,7 @@ pub struct ChatPane {
     pub(crate) transcript_view: Entity<TranscriptView>,
     pub(crate) working: Entity<WorkingIndicator>,
     commands: Option<UnboundedSender<Command>>,
-    pub(crate) input: Entity<TextareaState>,
+    input: Entity<TextareaState>,
     #[allow(dead_code)]
     pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<usize>,
@@ -1901,7 +1901,7 @@ impl ChatPane {
                 .child(div().text_color(theme::text()).child(p.name.clone())),
             None => div().text_size(px(15.)).text_color(theme::text_muted()).child("Ajoute un projet pour commencer"),
         };
-        let git_ok = project.as_ref().is_some_and(|p| worktree::is_git_repo(&p.path));
+        let git_ok = project.as_ref().is_some_and(|p| worktree::in_git_folder(&p.path));
         let isolate = self.isolate_next;
         div().flex_1().min_h_0().v_flex().items_center().justify_center().gap_4().pb_10().child(line).child(
             div()
