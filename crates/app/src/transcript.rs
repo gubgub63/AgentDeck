@@ -40,13 +40,12 @@ impl<'a> TranscriptSnapshot<'a> {
     }
 }
 
-/// Rebuild the virtualized row list from a snapshot. Returns whether the row
-/// count changed (the list must be reset rather than spliced).
-pub fn apply_snapshot(rows: &mut Vec<Row>, snapshot: &TranscriptSnapshot<'_>) -> bool {
-    let next = snapshot.rows();
-    let changed = rows.len() != next.len();
-    *rows = next;
-    changed
+/// The rows of `old` that `new` replaces, and by how many. The last row always counts: its
+/// content grows without the row itself changing. `None` when there is nothing to show.
+pub fn changed_rows(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, usize)> {
+    let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let from = if same == old.len() && same == new.len() { same.checked_sub(1)? } else { same };
+    Some((from..old.len(), new.len() - from))
 }
 
 /// Group the transcript into display rows. Consecutive tools share one row so a
@@ -236,9 +235,7 @@ mod tests {
             agentdeck_store::TranscriptEntry::Tool { name: "Read".into(), summary: "a.rs".into() },
             agentdeck_store::TranscriptEntry::Assistant("done".into()),
         ]);
-        let snapshot = TranscriptSnapshot::from_transcript(&transcript, 1);
-        let mut rows = Vec::new();
-        assert!(apply_snapshot(&mut rows, &snapshot));
+        let rows = TranscriptSnapshot::from_transcript(&transcript, 1).rows();
         assert_eq!(
             rows,
             vec![
@@ -248,12 +245,16 @@ mod tests {
                 Row::Item { ix: 3 },
             ]
         );
-        // Same snapshot: row count is stable, so the list can splice instead of reset.
-        assert!(!apply_snapshot(&mut rows, &snapshot));
+        // Nothing new: only the last row, which may have grown.
+        assert_eq!(changed_rows(&rows, &rows), Some((3..4, 1)));
         transcript.streaming = "partial".into();
-        let streaming = TranscriptSnapshot::from_transcript(&transcript, 1);
-        assert!(apply_snapshot(&mut rows, &streaming));
-        assert_eq!(rows.last(), Some(&Row::Streaming));
+        let streaming = TranscriptSnapshot::from_transcript(&transcript, 1).rows();
+        assert_eq!(changed_rows(&rows, &streaming), Some((4..4, 1)));
+        assert_eq!(changed_rows(&streaming, &rows), Some((4..5, 0)));
+        // One more step in a group in the middle of the list: what comes before is kept.
+        let grown = [Row::Item { ix: 0 }, Row::Tools { start: 1, end: 3 }];
+        assert_eq!(changed_rows(&rows[..2], &grown), Some((1..2, 1)));
+        assert_eq!(changed_rows(&[], &[]), None);
     }
 
     #[test]

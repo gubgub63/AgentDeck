@@ -26,15 +26,39 @@ pub struct Brief {
     pub title: String,
     pub size: Size,
     pub prompt: String,
-    /// The project is a git repository: the agent works in its own worktree.
+    /// The agent works in a copy of its own, checked then merged. Else in the project folder.
     pub isolated: bool,
+    /// Branch the user named; none is the one the folder is on.
+    pub branch: Option<String>,
+    /// The branch may be made.
+    pub create_branch: bool,
+    /// Model the user named, as the CLI wants it.
+    pub model: Option<String>,
+    /// Effort the user named, over the one of `size`.
+    pub effort: Option<&'static str>,
+}
+
+impl Brief {
+    pub fn effort(&self) -> &'static str {
+        self.effort.unwrap_or(self.size.effort())
+    }
+
+    /// The agent that did `before` can go on with this one.
+    fn continues(&self, before: &Brief) -> bool {
+        self.project == before.project
+            && self.kind == before.kind
+            && self.isolated == before.isolated
+            && (self.branch.is_none() || self.branch == before.branch)
+            && (self.model.is_none() || self.model == before.model)
+            && (self.effort.is_none() || self.effort() == before.effort())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobState {
-    /// Waits for another job, a free agent or (without git) the project folder.
+    /// Waits for another job, a free agent or the folder to be free to change branch.
     Queued,
-    /// Its worktree is being created.
+    /// Its worktree is being created, or its branch checked out.
     Starting,
     Running,
     /// Work done: integrated, verified, then merged. `running` once the check began.
@@ -42,7 +66,7 @@ pub enum JobState {
     Merged { branch: String },
     /// Good work that was not merged; the user decides.
     ToMerge { reason: String },
-    /// Finished with nothing to merge (a question, a folder without git).
+    /// Finished with nothing to merge: the work is in the project folder.
     Done,
     Failed { reason: String },
     Stopped,
@@ -91,6 +115,10 @@ pub struct Job {
     pub pane: Option<usize>,
     /// Where the agent works; none before it started, or without git.
     pub worktree: Option<Worktree>,
+    /// Session of the pane it started in: another one there is not this agent any more.
+    pub session: Option<u64>,
+    /// Branch it works on, once started.
+    pub on: Option<String>,
     /// The user asked for the merge: a project without checks does not block it.
     pub forced: bool,
     pub state: JobState,
@@ -203,6 +231,8 @@ impl Board {
             after,
             pane: None,
             worktree: None,
+            session: None,
+            on: None,
             forced: false,
             state: JobState::Queued,
             retried: false,
@@ -290,17 +320,23 @@ impl Board {
             }
             // Same project: the agent that did the first part goes on.
             if let Some(b) = before
-                && b.brief.project == j.brief.project
-                && b.brief.kind == j.brief.kind
+                && j.brief.continues(&b.brief)
                 && let Some(pane) = b.pane
             {
                 let latest = self.on_pane(pane)?;
                 return latest.state.settled().then_some(Start::Continue { id: j.id, pane });
             }
-            // Without git everybody shares the folder: one agent at a time.
-            let shared = !j.brief.isolated
-                && self.jobs.iter().any(|o| o.state.active() && o.brief.project == j.brief.project);
-            (!shared).then_some(Start::Fresh(j.id))
+            (!self.folder_taken(j)).then_some(Start::Fresh(j.id))
+        })
+    }
+
+    /// Agents share the project folder, but it is on one branch at a time: `job` waits before
+    /// moving it under others. Those that take the branch as it is go first.
+    fn folder_taken(&self, job: &Job) -> bool {
+        let Some(branch) = job.brief.branch.as_ref().filter(|_| !job.brief.isolated) else { return false };
+        self.jobs.iter().filter(|o| o.id != job.id && !o.brief.isolated && o.brief.project == job.brief.project).any(|o| {
+            let first = o.state == JobState::Queued && o.brief.branch.is_none() && o.after.is_none();
+            first || (o.state.active() && o.brief.branch.as_ref() != Some(branch))
         })
     }
 
@@ -394,6 +430,10 @@ mod tests {
             size: Size::Medium,
             prompt: format!("Do {title}"),
             isolated: true,
+            branch: None,
+            create_branch: false,
+            model: None,
+            effort: None,
         }
     }
 
@@ -462,18 +502,40 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_without_git_is_never_checked_nor_shared() {
+    fn agents_share_the_folder_but_not_across_branches() {
         let mut b = Board::default();
-        let plain = |t: &str| Brief { isolated: false, ..brief("a", t) };
-        let one = b.add(plain("un"), None);
-        let two = b.add(plain("deux"), None);
-        let other = b.add(brief("b", "trois"), None);
+        let on = |t: &str, branch: Option<&str>| Brief { isolated: false, branch: branch.map(Into::into), ..brief("a", t) };
+        let dev = b.add(on("dev", Some("dev")), None);
+        let one = b.add(on("un", None), None);
+        let two = b.add(on("deux", None), None);
+        assert_eq!(b.next_start(), Some(Start::Fresh(one)), "the current branch goes first");
         run(&mut b, one, 0);
-        assert_eq!(b.next_start(), Some(Start::Fresh(other)), "the second one waits for the folder");
-        run(&mut b, other, 1);
-        assert_eq!(b.next_start(), None);
+        assert_eq!(b.next_start(), Some(Start::Fresh(two)), "both work in the folder");
+        run(&mut b, two, 1);
+        assert_eq!(b.next_start(), None, "the branch does not change under them");
+        // Nothing to check nor merge: the work is already there.
         assert_eq!(b.apply(one, V::TurnDone), JobEffect::Settled);
         assert_eq!(b.get(one).unwrap().state, S::Done);
+        b.apply(two, V::TurnDone);
+        assert_eq!(b.next_start(), Some(Start::Fresh(dev)));
+        run(&mut b, dev, 2);
+        let same = b.add(on("dev aussi", Some("dev")), None);
+        let main = b.add(on("main", Some("main")), None);
+        assert_eq!(b.next_start(), Some(Start::Fresh(same)));
+        run(&mut b, same, 3);
+        assert_eq!(b.next_start(), None);
+        b.apply(dev, V::TurnDone);
+        b.apply(same, V::TurnDone);
+        assert_eq!(b.next_start(), Some(Start::Fresh(main)));
+    }
+
+    #[test]
+    fn a_follow_up_on_another_model_gets_its_own_agent() {
+        let mut b = Board::default();
+        let one = b.add(brief("a", "Export"), None);
+        let two = b.add(Brief { model: Some("claude-opus-5-6".into()), ..brief("a", "Relecture") }, Some(one));
+        run(&mut b, one, 0);
+        finish(&mut b, one, merged());
         assert_eq!(b.next_start(), Some(Start::Fresh(two)));
     }
 

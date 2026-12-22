@@ -230,6 +230,56 @@ pub fn current_branch(repo: &Path) -> Result<String> {
     }
 }
 
+/// What asking for another branch in a checkout came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Switched {
+    On(String),
+    /// No branch has this name.
+    Missing,
+    /// Uncommitted changes would follow to the other branch: nothing was touched.
+    Dirty,
+    /// Already checked out in another folder.
+    Elsewhere(PathBuf),
+}
+
+/// Put the checkout of `repo` on the branch the user named. The name may be spoken, so case and
+/// punctuation do not count. `create` makes the branch when there is none.
+pub fn switch_branch(repo: &Path, wanted: &str, create: bool) -> Result<Switched> {
+    let repo = canonical_repo(repo)?;
+    let wanted = wanted.trim();
+    let tight = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let refs = |kind: &str| -> Result<Vec<String>> {
+        let text = git_allow_empty(&repo, &["for-each-ref", "--format=%(refname:lstrip=2)", kind])?;
+        Ok(text.lines().map(str::to_string).collect())
+    };
+    let local = refs("refs/heads")?;
+    let mut names = local.clone();
+    names.extend(refs("refs/remotes/origin")?.iter().filter_map(|n| n.strip_prefix("origin/")).filter(|n| *n != "HEAD").map(str::to_string));
+    let key = tight(wanted);
+    let exact = names.iter().find(|n| *n == wanted).or_else(|| names.iter().find(|n| !key.is_empty() && tight(n) == key));
+    let Some(name) = exact.cloned() else {
+        if !create {
+            return Ok(Switched::Missing);
+        }
+        let name = wanted.split_whitespace().collect::<Vec<_>>().join("-");
+        git(&repo, &["check-ref-format", "--branch", &name])?;
+        // The work in progress stays on the commit it was made on.
+        git(&repo, &["switch", "-c", &name])?;
+        return Ok(Switched::On(name));
+    };
+    if current_branch(&repo)? == name {
+        return Ok(Switched::On(name));
+    }
+    if let Some(other) = list(&repo)?.into_iter().find(|w| w.branch.as_deref() == Some(name.as_str())) {
+        return Ok(Switched::Elsewhere(other.path));
+    }
+    if has_tracked_changes(&repo)? {
+        return Ok(Switched::Dirty);
+    }
+    git(&repo, &["switch", &name])?;
+    Ok(Switched::On(name))
+}
+
 /// Commit any dirty files on the worktree branch so they can be merged.
 pub fn snapshot_commit(wt: &Worktree, message: &str) -> Result<bool> {
     let dirty = git_allow_empty(&wt.path, &["status", "--porcelain"])?;
@@ -595,6 +645,29 @@ branch refs/heads/agentdeck/wt-aa
         assert_eq!(list[0].branch.as_deref(), Some("main"));
         assert_eq!(list[1].path, PathBuf::from("/store/aa"));
         assert_eq!(list[1].branch.as_deref(), Some("agentdeck/wt-aa"));
+    }
+
+    #[test]
+    fn a_named_branch_is_found_made_or_refused_without_touching_the_work() {
+        let root = test_temp_root("switch");
+        let repo = test_init_repo(&root);
+        let main = current_branch(&repo).unwrap();
+        git(&repo, &["branch", "feature/mode-sombre"]).unwrap();
+        assert_eq!(switch_branch(&repo, "rien", false).unwrap(), Switched::Missing);
+        assert_eq!(switch_branch(&repo, "Feature mode sombre", false).unwrap(), Switched::On("feature/mode-sombre".into()));
+        assert_eq!(current_branch(&repo).unwrap(), "feature/mode-sombre");
+
+        std::fs::write(repo.join("README.md"), "mine\n").unwrap();
+        assert_eq!(switch_branch(&repo, &main, false).unwrap(), Switched::Dirty);
+        assert_eq!(current_branch(&repo).unwrap(), "feature/mode-sombre");
+        assert_eq!(switch_branch(&repo, "mode sombre feature", false).unwrap(), Switched::Missing);
+        assert_eq!(switch_branch(&repo, "essai deux", true).unwrap(), Switched::On("essai-deux".into()));
+        assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "mine\n");
+        assert!(switch_branch(&repo, "--force", true).is_err());
+
+        let wt = create(&repo, &root.join("store"), "job").unwrap();
+        assert!(matches!(switch_branch(&repo, &wt.branch, false).unwrap(), Switched::Elsewhere(_)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

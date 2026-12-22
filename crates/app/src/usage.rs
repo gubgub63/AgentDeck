@@ -385,7 +385,7 @@ fn agent_section(
                         div()
                             .text_size(px(theme::TEXT_SMALL))
                             .text_color(theme::text_faint())
-                            .child(format!("Connectez {} pour voir vos quotas", theme::agent_name(kind))),
+                            .child(format!("Connecte {} pour voir tes quotas", theme::agent_name(kind))),
                     )
                     .child(login_button(("usage-login", kind as usize), busy).when(!busy, |d| d.on_click(on_login))),
             );

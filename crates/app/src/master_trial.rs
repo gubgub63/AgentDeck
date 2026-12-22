@@ -163,6 +163,13 @@ fn launch(id: &str, project: &str, title: &str, task: &str) -> serde_json::Value
     json!({"op": "launch", "id": id, "project": project, "title": title, "size": "s", "prompt": format!("do:{task}")})
 }
 
+/// The user asked for a copy: checked, then merged.
+fn isolated(id: &str, project: &str, title: &str, task: &str) -> serde_json::Value {
+    let mut action = launch(id, project, title, task);
+    action["isolated"] = json!(true);
+    action
+}
+
 struct Bench {
     dir: PathBuf,
     ws: Entity<Workspace>,
@@ -341,11 +348,11 @@ fn one_sentence_runs_two_agents_without_a_question() {
     trial("one_sentence_runs_two_agents_without_a_question", |b| {
         b.agent("add", "echo a > a.txt");
         b.agent("bye", "echo b > b.txt");
-        b.reply("Je lance deux agents.", json!([launch("a", "alpha", "Corrige add", "add"), launch("b", "beta", "Ajoute bye", "bye")]));
+        b.reply("Je lance deux agents.", json!([isolated("a", "alpha", "Corrige add", "add"), isolated("b", "beta", "Ajoute bye", "bye")]));
         b.say("Dans alpha corrige add, et dans beta ajoute bye");
         assert_eq!(b.settle(2), [merged(), merged()]);
         assert!(b.repo("alpha").join("a.txt").is_file() && b.repo("beta").join("b.txt").is_file());
-        // Nothing to approve, everything allowed, each in its own worktree.
+        // Nothing to approve, everything allowed, each in its own copy as asked.
         assert!(b.read(|ws| !ws.master.feed.iter().any(|i| matches!(i, FeedItem::Proposal { .. } | FeedItem::Approval { .. }))));
         let agents = b.log("agents.log");
         assert_eq!(agents.len(), 2);
@@ -362,9 +369,9 @@ fn a_follow_up_waits_for_the_other_project() {
     trial("a_follow_up_waits_for_the_other_project", |b| {
         b.agent("shout", "echo s > shout.txt");
         b.agent("doc", "echo d > doc.txt");
-        let mut doc = launch("b", "gamma", "Documente shout", "doc");
+        let mut doc = isolated("b", "gamma", "Documente shout", "doc");
         doc["after"] = json!("a");
-        b.reply("Je lance shout, puis la documentation.", json!([launch("a", "beta", "Fonction shout", "shout"), doc]));
+        b.reply("Je lance shout, puis la documentation.", json!([isolated("a", "beta", "Fonction shout", "shout"), doc]));
         b.say("Dans beta ajoute shout, puis documente-la dans gamma");
         let states = b.settle(2);
         assert_eq!(states[0], merged());
@@ -381,7 +388,7 @@ fn red_work_goes_back_once_and_is_never_merged() {
         b.agent("broken", "touch red");
         b.agent("fixable", "touch red");
         b.agent("fixable.again", "rm red; echo ok > ok.txt");
-        b.reply("Je lance.", json!([launch("a", "alpha", "Reste rouge", "broken"), launch("b", "beta", "Se corrige", "fixable")]));
+        b.reply("Je lance.", json!([isolated("a", "alpha", "Reste rouge", "broken"), isolated("b", "beta", "Se corrige", "fixable")]));
         b.say("Fais les deux dans alpha et beta");
         let states = b.settle(2);
         assert!(matches!(&states[0], JobState::Failed { .. }), "{states:?}");
@@ -396,7 +403,7 @@ fn red_work_goes_back_once_and_is_never_merged() {
 fn without_checks_the_merge_waits_for_the_user() {
     trial("without_checks_the_merge_waits_for_the_user", |b| {
         b.agent("doc", "echo d > doc.txt");
-        b.reply("Je documente.", json!([launch("a", "gamma", "Documente", "doc")]));
+        b.reply("Je documente.", json!([isolated("a", "gamma", "Documente", "doc")]));
         b.say("Documente gamma");
         assert!(matches!(&b.settle(1)[0], JobState::ToMerge { .. }));
         assert_eq!(b.commits("gamma"), 1);
@@ -411,10 +418,10 @@ fn without_checks_the_merge_waits_for_the_user() {
 fn an_agent_is_redirected_mid_work() {
     trial("an_agent_is_redirected_mid_work", |b| {
         b.agent("whisper", "echo w > whisper.txt");
-        b.reply("Je lance reverse.", json!([launch("a", "beta", "Fonction reverse", "wait")]));
+        b.reply("Je lance reverse.", json!([isolated("a", "beta", "Fonction reverse", "wait")]));
         b.say("Dans beta ajoute reverse");
         b.until("reverse at work", |b| b.log("turns.log") == ["wait"]);
-        b.reply("J'arrête reverse et je lance whisper.", json!([{"op": "stop", "agent": 1}, launch("b", "beta", "Fonction whisper", "whisper")]));
+        b.reply("J'arrête reverse et je lance whisper.", json!([{"op": "stop", "agent": 1}, isolated("b", "beta", "Fonction whisper", "whisper")]));
         b.say("Stop pour reverse, fais plutôt une fonction whisper");
         assert_eq!(b.settle(2), [JobState::Stopped, merged()]);
         assert!(b.repo("beta").join("whisper.txt").is_file());
@@ -474,7 +481,7 @@ fn the_master_talks_in_a_call_only_and_agents_outlive_it() {
         b.ws.update_in(b.cx, |ws, window, cx| ws.start_master_call(window, cx));
         b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
         b.agent("repeat", "echo r > repeat.txt");
-        b.reply("Je lance repeat.", json!([launch("a", "beta", "Fonction repeat", "repeat"), launch("b", "alpha", "Longue tâche", "wait")]));
+        b.reply("Je lance repeat.", json!([isolated("a", "beta", "Fonction repeat", "repeat"), isolated("b", "alpha", "Longue tâche", "wait")]));
         b.say("Dans beta ajoute repeat, et lance la longue tâche dans alpha");
         b.until("the announcement", |b| b.spoken().contains("Travail de repeat livré."));
         assert!(b.spoken().starts_with("Je lance repeat."), "{}", b.spoken());
@@ -554,7 +561,7 @@ fn any_sequence_of_orders_keeps_the_rules() {
                 0..=2 => {
                     let project = ["alpha", "beta", "gamma"][pick(3) as usize];
                     let task = ["good", "bad", "wait"][pick(3) as usize];
-                    b.reply("Je lance.", json!([launch("a", project, &format!("Tâche {turn}"), task)]));
+                    b.reply("Je lance.", json!([isolated("a", project, &format!("Tâche {turn}"), task)]));
                     b.say(&format!("Dans {project} fais la tâche numéro {turn}"));
                 }
                 3 if agents > 0 => b.say(&format!("arrête l'agent {}", pick(agents) + 1)),
@@ -577,5 +584,194 @@ fn any_sequence_of_orders_keeps_the_rules() {
         }
         assert_eq!(b.spoken(), "");
         assert_eq!(b.model_calls(), b.replies.get(), "only launches cost a model request");
+    });
+}
+
+/// By default agents work where the user is: same folder, same branch, side by side.
+#[test]
+fn agents_work_in_the_folder_on_its_branch() {
+    trial("agents_work_in_the_folder_on_its_branch", |b| {
+        git(&b.repo("alpha"), &["switch", "-q", "-c", "dev"]);
+        b.agent("one", "echo 1 > one.txt");
+        b.reply("Je lance deux agents.", json!([launch("a", "alpha", "Un", "one"), launch("b", "alpha", "Attente", "wait")]));
+        b.say("Dans alpha fais un, et lance la longue tâche");
+        b.until("the first one to end", |b| b.states().first() == Some(&JobState::Done));
+        assert_eq!(b.states()[1], JobState::Running, "both ran at once");
+        let agents = b.log("agents.log");
+        assert!(agents.iter().all(|l| l.starts_with(&format!("{}|", b.repo("alpha").display()))), "{agents:?}");
+        assert!(b.repo("alpha").join("one.txt").is_file());
+        assert_eq!(git(&b.repo("alpha"), &["branch", "--show-current"]), "dev");
+        assert!(!b.dir.join("worktrees").exists(), "no worktree was asked for");
+        assert_eq!(b.read(|ws| ws.master.board.jobs()[0].on.clone()).as_deref(), Some("dev"));
+    });
+}
+
+#[test]
+fn the_named_branch_model_and_effort_are_used() {
+    trial("the_named_branch_model_and_effort_are_used", |b| {
+        git(&b.repo("alpha"), &["branch", "feature/login"]);
+        let mut action = launch("a", "alpha", "Login", "login");
+        action["branch"] = json!("feature login");
+        action["model"] = json!("Opus 5.6");
+        action["effort"] = json!("très élevé");
+        let mut lost = launch("b", "beta", "Perdu", "login");
+        lost["branch"] = json!("nulle part");
+        let mut unknown = launch("c", "beta", "Inconnu", "login");
+        unknown["model"] = json!("mistral");
+        b.agent("login", "git branch --show-current > where.txt");
+        b.reply("Je lance.", json!([action, lost, unknown]));
+        b.say("Lance Opus 5.6 en très élevé sur la branche feature login de alpha, et le reste");
+        let states = b.settle(2);
+        assert_eq!(states[0], JobState::Done);
+        assert!(matches!(&states[1], JobState::Failed { reason } if reason.contains("n'existe pas")), "{states:?}");
+        assert_eq!(std::fs::read_to_string(b.repo("alpha").join("where.txt")).unwrap().trim(), "feature/login");
+        let agents = b.log("agents.log");
+        assert_eq!(agents.len(), 1, "{agents:?}");
+        assert!(agents[0].contains("--model claude-opus-5-6") && agents[0].contains("--effort xhigh"), "{agents:?}");
+        assert!(b.feed_has("Je ne connais pas le modèle « mistral »"));
+    });
+}
+
+/// "Raccroche" ends the call by itself. What the agents do next is written, never said, and can
+/// be answered with "dis-lui".
+#[test]
+fn hanging_up_by_voice_leaves_the_news_in_the_chat() {
+    trial("hanging_up_by_voice_leaves_the_news_in_the_chat", |b| {
+        let call = |b: &mut Bench| {
+            b.ws.update_in(b.cx, |ws, window, cx| ws.start_master_call(window, cx));
+            b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        };
+        call(b);
+        b.agent("slow", "while [ ! -f \"$AGENTDECK_TRIAL_DIR/go\" ]; do sleep 0.05; done; echo s > slow.txt");
+        b.agent("slow.again", "echo again > again.txt");
+        b.reply("Je lance.", json!([launch("a", "alpha", "Longue tâche", "slow")]));
+        b.say("Lance la longue tâche dans alpha");
+        b.until("the agent at work", |b| b.log("turns.log") == ["slow"]);
+        b.until("the Master to be quiet", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        b.say("Merci, tu peux raccrocher.");
+        b.until("the call to end", |b| b.read(|ws| ws.master.call.is_none()));
+        let said = b.spoken();
+        // The user is elsewhere when it ends.
+        b.ws.update_in(b.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        std::fs::write(b.dir.join("go"), "").unwrap();
+        b.settle(1);
+        assert!(b.read(|ws| ws.master.news && matches!(ws.master.feed.last(), Some(FeedItem::From { pane: Some(0), .. }))));
+        assert!(b.feed_has("Travail de slow livré."));
+        assert_eq!(b.spoken(), said, "no voice after the call");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        assert!(!b.read(|ws| ws.master.news));
+        b.step();
+        let answer = b.cx.debug_bounds("master-answer-1").expect("a way to answer");
+        b.cx.simulate_click(answer.center(), Modifiers::default());
+        assert_eq!(b.ws.read_with(&*b.cx, |ws, cx| ws.master_input.read(cx).value().to_string()), "@1 ");
+        b.say("Dis-lui de recommencer");
+        b.until("the second round", |b| b.repo("alpha").join("again.txt").is_file());
+        assert_eq!(b.model_calls(), 1, "hanging up and answering are free");
+
+        // Asked in one breath, or while the Master still thinks: the work is launched all the same.
+        b.settle(1);
+        call(b);
+        b.agent("last", "echo l > last.txt");
+        b.reply("Je lance et je raccroche.", json!([launch("b", "beta", "Dernière", "last"), {"op": "hangup"}]));
+        b.say("Lance la dernière tâche dans beta puis raccroche");
+        b.until("the call to end", |b| b.read(|ws| ws.master.call.is_none()));
+        assert!(b.spoken().contains("Je lance et je raccroche."));
+        b.settle(2);
+        call(b);
+        b.reply("Je lance.", json!([launch("c", "gamma", "Oubliée", "last")]));
+        b.reply("Je lance.", json!([launch("c", "gamma", "Pas oubliée", "last")]));
+        b.say("Lance une tâche dans gamma");
+        b.say("raccroche");
+        b.until("the call to end", |b| b.read(|ws| ws.master.call.is_none()));
+        b.until("the work in gamma", |b| b.repo("gamma").join("last.txt").is_file());
+        assert_eq!(b.read(|ws| ws.master.board.jobs().iter().filter(|j| j.state != JobState::Stopped).count()), 3);
+    });
+}
+
+/// Details stay closed until they are asked for, close again, and never move the reader. The blue
+/// dot is for what finished out of sight.
+#[test]
+fn tool_details_open_and_close() {
+    use agentdeck_core::AgentEvent as E;
+    trial("tool_details_open_and_close", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.step();
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        let feed = |b: &mut Bench, events: Vec<E>| {
+            pane.update(b.cx, |p, cx| events.into_iter().for_each(|e| p.feed_event(e, cx)));
+            b.step();
+        };
+        let tool = |id: &str| {
+            [
+                E::ToolCall { id: id.into(), name: "Bash".into(), input: json!({"command": format!("echo {id}")}) },
+                E::ToolResult { id: id.into(), output: "sortie\n".repeat(30), is_error: false },
+            ]
+        };
+        let say = |text: String| E::AssistantMessage { text };
+        feed(b, (0..30).map(|i| say(format!("Message {i}"))).chain(tool("a")).collect());
+        assert!(b.cx.debug_bounds("tool-30").is_some());
+        assert!(b.cx.debug_bounds("tool-close-30").is_none(), "nothing opens by itself");
+        let click = |b: &mut Bench, name: &'static str| {
+            let at = b.cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not on screen"));
+            b.cx.simulate_click(at.center(), Modifiers::default());
+            b.step();
+        };
+        click(b, "tool-30");
+        assert!(b.cx.debug_bounds("tool-close-30").is_some());
+        click(b, "tool-close-30");
+        assert!(b.cx.debug_bounds("tool-close-30").is_none());
+        click(b, "tool-30");
+        click(b, "tool-30");
+        assert!(b.cx.debug_bounds("tool-close-30").is_none(), "the row closes what it opened");
+
+        // Three steps fold under one heading, which opens and closes them.
+        feed(b, tool("b").into_iter().chain(tool("c")).collect());
+        assert!(b.cx.debug_bounds("tool-31").is_none());
+        click(b, "tool-group-30");
+        assert!(b.cx.debug_bounds("tool-31").is_some());
+        click(b, "tool-group-30");
+        assert!(b.cx.debug_bounds("tool-31").is_none());
+
+        // Someone reading further up is left where they are when something arrives.
+        let scroll = |b: &Bench| pane.read_with(&*b.cx, |p, cx| p.transcript_view.read(cx).scroll_top());
+        let position = b.cx.debug_bounds("tool-group-30").unwrap().center();
+        b.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Pixels(point(px(0.), px(300.))), ..Default::default() });
+        b.step();
+        let reading = scroll(b);
+        feed(b, vec![say("Encore un".into())]);
+        assert_eq!(scroll(b), reading, "the chat moved under the reader");
+
+        // An edited message starts its turn again at the same place: the old reply is not shown.
+        pane.update(b.cx, |p, cx| {
+            p.transcript.truncate_from(1);
+            p.feed_event(say("Nouvelle réponse".into()), cx);
+        });
+        b.step();
+        let shown = pane.read_with(&*b.cx, |p, cx| p.transcript_view.read(cx).shown_reply(1).map(str::to_string));
+        assert_eq!(shown.as_deref(), Some("Nouvelle réponse"));
+
+        // The blue dot: only for a turn that ended out of sight, and gone once it is looked at.
+        let done = || vec![E::TurnStarted, E::TurnCompleted { is_error: false, error: None }];
+        let unread = |b: &Bench| b.read(|ws| ws.is_unread(ws.focused));
+        b.cx.update(|window, _| window.activate_window());
+        b.step();
+        feed(b, done());
+        assert!(!unread(b), "the chat was on screen");
+        b.cx.deactivate_window();
+        feed(b, done());
+        assert!(unread(b));
+        b.cx.update(|window, _| window.activate_window());
+        b.step();
+        assert!(!unread(b), "coming back to the window reads the chat");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        feed(b, done());
+        assert!(unread(b), "the Master covers the chat");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        b.step();
+        assert!(!unread(b), "closing the Master shows the chat again");
     });
 }

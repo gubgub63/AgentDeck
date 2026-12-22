@@ -113,4 +113,18 @@ pub fn ago(ms: i64) -> String {
         86_400..=2_591_999 => format!("il y a {} j", secs / 86_400),
         _ => format!("il y a {} mois", secs / 2_592_000),
     }
+}/// Branch checked out in `dir`, read from git's own files: cheap enough for the UI thread.
+/// `None` without git or on a detached commit.
+pub fn head_branch(dir: &std::path::Path) -> Option<String> {
+    let dot = dir.join(".git");
+    let git = if dot.is_dir() {
+        dot
+    } else {
+        // A worktree: the file says where its own git folder is.
+        dir.join(std::fs::read_to_string(&dot).ok()?.trim().strip_prefix("gitdir:")?.trim())
+    };
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    head.trim().strip_prefix("ref: refs/heads/").map(str::to_string)
 }
+
+

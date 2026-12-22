@@ -118,6 +118,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         })
         .collect();
 
+    // Conversations that finished while the user was looking elsewhere.
+    let unread: Vec<String> =
+        ws.panes.iter().enumerate().filter(|(i, _)| ws.is_unread(*i)).filter_map(|(_, p)| p.read(cx).session_id()).collect();
+
     // Titlebar band: room for the traffic lights, collapse button on the right.
     let top = div()
         .h_flex()
@@ -357,6 +361,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         busy,
                         awaiting,
                         failed,
+                        unread: unread.contains(&conv.id),
                         pane_badge,
                         show_pane_badge: ws.layout.count() > 1,
                         show_delete,
@@ -557,6 +562,8 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         )
         .child(if live {
             icon("audio-lines").size_4().flex_none().text_color(theme::red()).into_any_element()
+        } else if m.news {
+            div().flex_none().size(px(8.)).rounded_full().bg(theme::blue()).into_any_element()
         } else {
             ui::kbd("⌘⇧M").into_any_element()
         })
@@ -703,6 +710,8 @@ struct ChatRowState {
     busy: bool,
     awaiting: bool,
     failed: bool,
+    /// Finished while the user was elsewhere; opening the chat clears it.
+    unread: bool,
     pane_badge: Option<usize>,
     show_pane_badge: bool,
     show_delete: bool,
@@ -764,7 +773,7 @@ fn conversation_row(
                     .rounded(px(theme::RADIUS_CONTROL))
                     .text_color(theme::text_faint())
                     .hover(|d| d.text_color(theme::text()))
-                    .tooltip(ui::tip("Files changed"))
+                    .tooltip(ui::tip("Fichiers modifiés"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_summary(&toggle_id, cx);
@@ -810,7 +819,7 @@ fn conversation_row(
                         .into_any_element()
                 } else if state.failed {
                     icon("circle-alert").size(px(12.)).text_color(theme::red()).into_any_element()
-                } else if current {
+                } else if state.unread {
                     div().size(px(6.)).rounded_full().bg(theme::blue()).into_any_element()
                 } else {
                     div().into_any_element()
@@ -857,8 +866,8 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
             .into_any_element()
     };
     let body = match &conv.summary {
-        None => note("Summary unavailable"),
-        Some(s) if s.files.is_empty() => note("No file changes"),
+        None => note("Résumé indisponible"),
+        Some(s) if s.files.is_empty() => note("Aucun fichier modifié"),
         Some(s) => {
             let (adds, dels) = summary::totals(&s.files);
             let (shown, hidden) = summary::visible_rows(&s.files, summary::MAX_ROWS);
@@ -885,7 +894,7 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
                                     .px_1p5()
                                     .text_size(px(theme::TEXT_TINY))
                                     .text_color(theme::text_faint())
-                                    .child(format!("+{hidden} more")),
+                                    .child(format!("+{hidden} autres")),
                             )
                         }),
                 )
@@ -894,7 +903,7 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
                         .font_family(theme::MONO)
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child(format!("{} files  +{adds} -{dels}", s.files.len())),
+                        .child(format!("{} fichier{}  +{adds} -{dels}", s.files.len(), if s.files.len() > 1 { "s" } else { "" })),
                 )
                 .into_any_element()
         }

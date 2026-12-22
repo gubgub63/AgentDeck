@@ -1443,7 +1443,15 @@ impl Workspace {
     }
 
     fn pane_is_focused(&self, ix: usize) -> bool {
-        ix == self.focused && self.layout.contains(ix) && self.window_active && !self.mission_control
+        ix == self.focused
+            && self.layout.contains(ix)
+            && self.window_active
+            && !(self.mission_control || self.master_open || self.settings_open)
+    }
+
+    /// The turn of pane `ix` ended and the user has not looked at it yet.
+    pub(crate) fn is_unread(&self, ix: usize) -> bool {
+        self.done_unread.get(ix).copied().unwrap_or(false)
     }
 
     fn clear_unread_if_focused(&mut self, ix: usize) {

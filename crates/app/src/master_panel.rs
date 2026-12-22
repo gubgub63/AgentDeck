@@ -61,13 +61,6 @@ pub enum ProposalState {
     Cancelled,
 }
 
-/// What an agent-side chip in the feed reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventKind {
-    Sent,
-    Finished,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeedItem {
     User { text: String, spoken: bool },
@@ -79,8 +72,8 @@ pub enum FeedItem {
     Job { id: JobId },
     /// A finished voice call: its recap, and the transcript once unfolded.
     Call { recap: String, transcript: Vec<Turn>, open: bool },
-    /// One-line chip: what happened, with the pane to jump to when there is one.
-    Event { kind: EventKind, pane: Option<usize>, text: String },
+    /// One-line chip: a message went to an agent, with the pane to jump to.
+    Event { pane: Option<usize>, text: String },
     /// Sensitive actions waiting for a yes.
     Proposal { actions: Vec<MasterAction>, state: ProposalState },
     Approval { pane: usize, title: String, tool: String, description: String, request_id: String },
@@ -132,6 +125,12 @@ pub struct MasterState {
     popover_low: bool,
     /// Panes the Master launched or messaged: it follows and announces them.
     pub followed: HashSet<usize>,
+    /// The agent last launched, written to or heard from: who "dis-lui" is about.
+    pub(crate) latest: Option<usize>,
+    /// An agent reported while the Master was closed.
+    pub(crate) news: bool,
+    /// Hang up as soon as the current reply was heard.
+    pub(crate) hang_up_next: bool,
     /// The last exchanges, oldest first.
     pub(crate) memory: Vec<Exchange>,
     /// What the Master delegated.
@@ -203,11 +202,21 @@ impl Workspace {
         if self.master_open {
             self.settings_open = false;
             self.mission_control = false;
+            self.master.news = false;
             self.master_discover(cx);
             self.master_input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.master.popover_open = false;
         }
+        cx.notify();
+    }
+
+    /// Start a message to the agent of `pane` in the Master's field.
+    fn master_answer(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.master_input.update(cx, |s, cx| {
+            s.set_value(format!("@{} ", pane + 1), window, cx);
+            s.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -334,6 +343,8 @@ impl Workspace {
                 let reply = self.master_decide(target, allow, spoken, &agents, cx);
                 self.master_say_local(reply, speak, window, cx);
             }
+            Route::HangUp if self.master.in_call() => self.hangup_master_call(window, cx),
+            Route::HangUp => self.master_say_local("Aucun appel en cours.".into(), speak, window, cx),
             Route::Status => {
                 let reply = master::status_briefing(&agents, &self.master.board.waiting());
                 self.master_say_local(reply, speak, window, cx);
@@ -363,8 +374,14 @@ impl Workspace {
             }
             Route::SendTo { pane, text } => {
                 let reply = match self.master_send_to_pane(pane, text, false, cx) {
-                    Ok(false) => format!("Transmis à l'agent {}.", pane + 1),
-                    Ok(true) => format!("L'agent {} est occupé, je lui transmets dès qu'il a fini.", pane + 1),
+                    Ok(waits) => {
+                        let line = agents.iter().find(|a| a.pane == pane);
+                        let who = line.map(master::spoken_name).unwrap_or_else(|| format!("l'agent {}", pane + 1));
+                        match waits {
+                            false => format!("Transmis à {who}."),
+                            true => format!("{} est occupé, je lui transmets dès qu'il a fini.", master::capitalize(&who)),
+                        }
+                    }
                     Err(e) => e,
                 };
                 self.master_say_local(reply, speak, window, cx);
@@ -1119,7 +1136,7 @@ fn empty_state(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .text_size(px(theme::TEXT_CHAT))
                 .line_height(relative(1.5))
                 .text_color(theme::text_muted())
-                .child("Il délègue à tes agents sur tous tes projets, vérifie leur travail, le fusionne si tout passe et te prévient."),
+                .child("Il délègue à tes agents sur tous tes projets, dans le dossier et sur la branche en cours, puis te prévient quand c'est fini."),
         )
         .child(div().pt_6().w_full().max_w(px(440.)).v_flex().gap_1p5().children(examples))
 }
@@ -1202,6 +1219,15 @@ fn agent_message(ws: &Workspace, ix: usize, pane: Option<usize>, title: &str, te
                 }),
         )
         .child(formatted(ws, ix, text))
+        .when_some(pane, |d, pane| {
+            d.child(
+                div().h_flex().ml(px(-10.)).child(
+                    ghost_button(("master-answer", ix), "Répondre")
+                        .debug_selector(|| format!("master-answer-{}", pane + 1))
+                        .on_click(cx.listener(move |this, _, window, cx| this.master_answer(pane, window, cx))),
+                ),
+            )
+        })
 }
 
 /// Text of item `ix` with its formatting, selectable.
@@ -1331,13 +1357,7 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mu
         },
         FeedItem::Call { recap, transcript, open } => call_card(ix, recap, transcript, *open, cx).into_any_element(),
         FeedItem::From { pane, title, text } => agent_message(ws, ix, *pane, title, text, cx).into_any_element(),
-        FeedItem::Event { kind, pane, text } => {
-            let (glyph, lead) = match kind {
-                EventKind::Sent => ("send", "Message envoyé"),
-                EventKind::Finished => ("check", "Terminé"),
-            };
-            marker(ix, glyph, lead, *pane, text, cx).into_any_element()
-        }
+        FeedItem::Event { pane, text } => marker(ix, "send", "Message envoyé", *pane, text, cx).into_any_element(),
         FeedItem::Proposal { actions, state } => proposal_card(ix, actions, state, cx).into_any_element(),
         FeedItem::Approval { pane, title, tool, description, request_id } => {
             let live = ws.panes.get(*pane).and_then(|p| p.read(cx).pending_approval()).as_deref() == Some(request_id.as_str());
@@ -1412,6 +1432,7 @@ fn action_label(action: &MasterAction) -> (String, Option<String>) {
         }
         MasterAction::Send { pane, prompt, .. } => (format!("Message pour l'agent {}", pane + 1), Some(prompt.clone())),
         MasterAction::Stop { pane } => (format!("Arrêter l'agent {}", pane + 1), None),
+        MasterAction::HangUp => ("Raccrocher".into(), None),
         MasterAction::Merge { pane } => (format!("Fusionner l'agent {}", pane + 1), None),
     }
 }
@@ -1522,6 +1543,17 @@ fn job_action(id: (&'static str, usize), glyph: impl IntoElement, label: &'stati
         .child(label)
 }
 
+/// Where a job runs, and the model and reasoning the user asked for: "app · main · Opus 5.6 · Élevé".
+fn job_place(job: &Job) -> String {
+    let b = &job.brief;
+    let on = job.on.clone().or_else(|| b.branch.clone()).or_else(|| b.isolated.then(|| "copie isolée".into()));
+    let mut parts = vec![b.project_name.clone()];
+    parts.extend(on);
+    parts.extend(b.model.as_deref().map(master::agent_model_label));
+    parts.extend(b.effort.map(|e| crate::chat_pane::effort_label(e).to_string()));
+    parts.join(" · ")
+}
+
 /// One delegated job: state, number, project, running time, and what can be done about it.
 pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
     let (id, key, pane) = (job.id, job.id as usize, job.pane);
@@ -1546,7 +1578,7 @@ pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
             d.child(agent_number(pane).debug_selector(|| format!("job-number-{}", job.id)))
         })
         .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(job.brief.title.clone()))
-        .child(div().flex_none().text_color(theme::text_faint()).child(job.brief.project_name.clone()));
+        .child(div().min_w_0().truncate().text_color(theme::text_faint()).child(job_place(job)));
     let state = div()
         .h_flex()
         .items_center()
@@ -1986,7 +2018,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     // Explicit imports: a glob would pull in gpui's own `test` attribute.
-    use super::{gap_above, sink, turn_of, EventKind, FeedItem, MasterAction, MasterState, ProposalState, Sink};
+    use super::{gap_above, sink, turn_of, FeedItem, MasterAction, MasterState, ProposalState, Sink};
     use crate::call::Speaker;
 
     fn user() -> FeedItem {
@@ -1995,8 +2027,8 @@ mod tests {
     fn master() -> FeedItem {
         FeedItem::Master { text: "Compris.".into(), tokens: 0, model: None, spoken_ms: None }
     }
-    fn event(kind: EventKind) -> FeedItem {
-        FeedItem::Event { kind, pane: Some(0), text: "Agent 1".into() }
+    fn event() -> FeedItem {
+        FeedItem::Event { pane: Some(0), text: "Agent 1".into() }
     }
 
     #[test]
@@ -2009,7 +2041,7 @@ mod tests {
     fn in_a_call_actionable_items_stay_in_the_feed() {
         let actions = vec![MasterAction::Send { pane: 0, prompt: "go".into(), now: false }];
         for item in [
-            event(EventKind::Finished),
+            event(),
             FeedItem::Job { id: 1 },
             FeedItem::Call { recap: "Appel terminé".into(), transcript: vec![], open: false },
             FeedItem::Error("boom".into()),
@@ -2022,7 +2054,7 @@ mod tests {
 
     #[test]
     fn outside_a_call_everything_is_in_the_feed() {
-        for item in [user(), master(), event(EventKind::Finished)] {
+        for item in [user(), master(), event()] {
             assert_eq!(sink(false, &item), Sink::Feed);
         }
     }
@@ -2031,7 +2063,7 @@ mod tests {
     fn only_spoken_items_have_a_turn() {
         assert_eq!(turn_of(&user()).map(|t| t.who), Some(Speaker::User));
         assert_eq!(turn_of(&master()).map(|t| t.who), Some(Speaker::Master));
-        assert!(turn_of(&event(EventKind::Sent)).is_none());
+        assert!(turn_of(&event()).is_none());
     }
 
     #[test]

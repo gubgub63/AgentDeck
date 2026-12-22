@@ -120,6 +120,8 @@ pub struct ChatPane {
     pub(crate) transcript: Transcript,
     /// Generation of the conversation shown here; markdown cache keys include it.
     pub(crate) conv_gen: u64,
+    /// By conversation, item and text length.
+    pub(crate) message_facts: std::cell::RefCell<HashMap<(u64, usize, usize), std::rc::Rc<crate::messages::MessageFacts>>>,
     pub(crate) transcript_view: Entity<TranscriptView>,
     pub(crate) working: Entity<WorkingIndicator>,
     commands: Option<UnboundedSender<Command>>,
@@ -267,6 +269,7 @@ impl ChatPane {
             last_activity_ms: None,
             transcript: Transcript::default(),
             conv_gen: 0,
+            message_facts: Default::default(),
             transcript_view,
             working,
             commands: None,
@@ -501,6 +504,7 @@ impl ChatPane {
         self.pending_edit = None;
         self.copied_user = None;
         let conv_gen = self.conv_gen;
+        self.message_facts.borrow_mut().clear();
         self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
         self.kind = Some(kind);
         self.project = Some(project.clone());
@@ -645,6 +649,11 @@ impl ChatPane {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn feed_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
+        self.on_event(event, cx);
+    }
+
     fn on_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
         if std::env::var_os("AGENTDECK_DEBUG").is_some() {
             eprintln!("[pane {}] {event:?}", self.index);
@@ -706,19 +715,7 @@ impl ChatPane {
             )));
         }
         let started = matches!(event, AgentEvent::SessionStarted { .. });
-        let open_tool_id = match &event {
-            AgentEvent::ToolOutput { id, chunk } if !chunk.is_empty() => Some(id.clone()),
-            AgentEvent::ToolResult { id, output, .. } if !output.trim().is_empty() => Some(id.clone()),
-            _ => None,
-        };
         self.transcript.apply(event);
-        if let Some(id) = open_tool_id
-            && let Some(ix) = self.transcript.items.iter().rposition(|item| {
-                matches!(item, Item::Tool { id: tid, output, .. } if tid == &id && output.as_ref().is_some_and(|o| !o.is_empty()))
-            })
-        {
-            self.expanded.insert(ix);
-        }
         if started {
             self.persist_bash();
         }
@@ -1042,6 +1039,7 @@ impl ChatPane {
         };
         crate::user_message::drop_checkpoints_from(&mut self.checkpoints, prepared.ix);
         self.transcript.truncate_from(prepared.ix);
+        self.message_facts.borrow_mut().retain(|k, _| k.1 < prepared.ix);
         self.expanded.retain(|i| *i < prepared.ix);
         self.expanded_groups.retain(|i| *i < prepared.ix);
         self.tool_output_show_all.retain(|i| *i < prepared.ix);
@@ -1392,6 +1390,7 @@ impl ChatPane {
         self.transcript = Transcript::default();
         self.conv_gen = self.conv_gen.wrapping_add(1);
         let conv_gen = self.conv_gen;
+        self.message_facts.borrow_mut().clear();
         self.transcript_view.update(cx, |t, cx| t.reset_conversation(conv_gen, cx));
         self.sync_timer(cx);
         cx.notify();

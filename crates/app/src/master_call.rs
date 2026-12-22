@@ -265,6 +265,7 @@ impl Workspace {
     /// The call is over: drop everything it owns.
     pub(crate) fn master_drop_call(&mut self, cx: &mut Context<Self>) {
         self.master_cancel_call_ask();
+        self.master.hang_up_next = false;
         self.master.call = None;
         // Stale renders of this call must not match the next call's voice generation.
         let voice_gen = self.master.cv.voice_gen.wrapping_add(1);
@@ -528,16 +529,22 @@ impl Workspace {
         if self.master.call_phase() != Some(CallPhase::Listening) {
             return;
         }
+        // They go on talking: the call goes on too.
+        self.master.hang_up_next = false;
         let pending = self.master.call.as_mut().and_then(|c| c.pending_merge.take());
         let text = match pending {
-            // "stop", "go" and the other direct orders stand on their own.
-            Some(previous)
-                if matches!(
-                    master::route(&text, &self.agent_lines(cx), self.master.pending_proposal().is_some()),
-                    Route::Ask(_)
-                ) =>
-            {
-                merge_resume(&previous, &text)
+            Some(previous) => {
+                match master::route(&text, &self.agent_lines(cx), self.master.pending_proposal().is_some()) {
+                    Route::Ask(_) => merge_resume(&previous, &text),
+                    // "Fais ceci." "Raccroche." while it was thinking: what was asked is still done.
+                    Route::HangUp => {
+                        self.master_call_turn(text, window, cx);
+                        self.master_submit(previous, false, window, cx);
+                        return;
+                    }
+                    // "stop", "go" and the other direct orders stand on their own.
+                    _ => text,
+                }
             }
             _ => text,
         };
@@ -807,6 +814,10 @@ impl Workspace {
     /// Settle the call after a reply, an error or the end of the voice.
     pub(crate) fn master_resume_listening(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(phase) = self.master.call_phase() else { return };
+        if self.master.hang_up_next && !self.master_is_speaking() && !self.master_reply_streaming() {
+            self.hangup_master_call(window, cx);
+            return;
+        }
         match phase {
             CallPhase::Thinking if self.master.status != MasterStatus::Thinking && !self.master_is_speaking() => {
                 self.master_call_input(CallInput::Failed, window, cx)
@@ -1271,7 +1282,7 @@ fn transcript_panel(ws: &Workspace) -> impl IntoElement {
                 div()
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(theme::text_faint())
-                    .child("Ce que vous dites s'écrit ici."),
+                    .child("Ce que tu dis s'écrit ici."),
             );
         }
     }

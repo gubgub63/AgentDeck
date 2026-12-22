@@ -1,6 +1,7 @@
 //! Transcript rendering: virtualized list, cached markdown, tool steps, approval cards.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use agentdeck_core::ApprovalDecision;
 use gpui_kit::component::button::*;
@@ -65,6 +66,21 @@ fn tool_group_summary(items: &[Item]) -> String {
         parts.push(plural(other, "autre", "autres"));
     }
     format!("{} étapes · {}", items.len(), parts.join(", "))
+}
+
+/// From this many steps in a row, they share a heading that folds them.
+const GROUPED: usize = 3;
+
+/// Steps of the group `[start, end)` on screen: all of them once unfolded, else the latest
+/// ones while the agent works and none afterwards.
+fn shown_steps(start: usize, end: usize, expanded: bool, running: bool) -> std::ops::Range<usize> {
+    if expanded || end - start < GROUPED {
+        start..end
+    } else if running {
+        end - GROUPED..end
+    } else {
+        end..end
+    }
 }
 
 fn markdown_style() -> TextViewStyle {
@@ -178,6 +194,22 @@ fn tool_rail(running: bool) -> Div {
         .border_color(if running { theme::border_strong() } else { theme::border() })
 }
 
+/// Quiet text button of a tool output's bar.
+fn output_button(id: (&'static str, usize), label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(22.))
+        .px_2()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .h_flex()
+        .items_center()
+        .cursor_pointer()
+        .text_color(theme::text_muted())
+        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+        .child(label)
+}
+
 fn delta_label(adds: u32, dels: u32) -> Div {
     div()
         .h_flex()
@@ -187,14 +219,57 @@ fn delta_label(adds: u32, dels: u32) -> Div {
         .child(div().text_color(theme::diff_del()).child(format!("\u{2212}{dels}")))
 }
 
+/// What a message shows besides its text. Looking for it reads the disk, so it is done once per
+/// message and not on every frame of a scroll.
+pub(crate) struct MessageFacts {
+    /// Images the message points at.
+    images: Vec<std::path::PathBuf>,
+    /// Files changed in the turn, with their added and removed lines.
+    files: Vec<(String, Option<(u32, u32)>)>,
+    /// Text of the bubble, without the lines shown as images.
+    shown: SharedString,
+}
+
+/// Images the model pointed at (paths in its reply, image files it read this turn), and the
+/// files the turn changed.
+fn reply_facts(items: &[Item], ix: usize, text: &str, cwd: Option<&std::path::Path>) -> MessageFacts {
+    let turn_start = items[..ix].iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |p| p + 1);
+    let mut images = crate::images::paths_in(text, cwd);
+    let mut files: Vec<(String, Option<(u32, u32)>)> = Vec::new();
+    for item in &items[turn_start..ix] {
+        let Item::Tool { name, summary, delta, .. } = item else { continue };
+        if name == "Read" {
+            for p in crate::images::paths_in(summary, cwd) {
+                if !images.contains(&p) {
+                    images.push(p);
+                }
+            }
+        }
+        if tool_icon(name) != "file-pen" || summary.contains(' ') || summary.is_empty() {
+            continue;
+        }
+        match files.iter_mut().find(|(p, _)| p == summary) {
+            Some((_, d)) => {
+                *d = match (*d, delta) {
+                    (Some(a), Some(b)) => Some((a.0 + b.0, a.1 + b.1)),
+                    (a, b) => a.or(*b),
+                }
+            }
+            None => files.push((summary.clone(), *delta)),
+        }
+    }
+    MessageFacts { images, files, shown: SharedString::default() }
+}
+
 /// Virtualized transcript. Owns the list state and the markdown cache so ChatPane
 /// ticks (composer, hover) do not rebuild historical messages.
 pub struct TranscriptView {
     pane: WeakEntity<ChatPane>,
     list: ListState,
     conv_gen: u64,
-    rows: Vec<Row>,
-    markdown: HashMap<(u64, usize), Entity<TextViewState>>,
+    rows: Rc<[Row]>,
+    /// Parsed replies by item, with the text each was made from: an edited turn reuses the index.
+    markdown: HashMap<usize, (SharedString, Entity<TextViewState>)>,
     stream: Option<Entity<TextViewState>>,
     stream_text: String,
 }
@@ -207,7 +282,7 @@ impl TranscriptView {
             pane,
             list,
             conv_gen: 0,
-            rows: Vec::new(),
+            rows: Rc::from([]),
             markdown: HashMap::new(),
             stream: None,
             stream_text: String::new(),
@@ -225,14 +300,14 @@ impl TranscriptView {
         self.markdown.clear();
         self.stream = None;
         self.stream_text.clear();
-        self.rows.clear();
+        self.rows = Rc::from([]);
         self.list.reset(0);
         self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
     }
 
-    /// Rebuild row layout after the transcript changed. Markdown entities for
-    /// unchanged `(conv_gen, ix)` keys are kept.
+    /// Rebuild row layout after the transcript changed. Parsed replies whose text is the same
+    /// are kept.
     ///
     /// Callers must pass the snapshot. Reading `ChatPane` through `cx` here
     /// double-leases the pane whenever sync runs from inside a `ChatPane` update
@@ -241,15 +316,16 @@ impl TranscriptView {
         if snapshot.conv_gen != self.conv_gen {
             self.reset_conversation(snapshot.conv_gen, cx);
         }
-        let old = self.rows.len();
-        transcript::apply_snapshot(&mut self.rows, &snapshot);
-        let new = self.rows.len();
-        if old != new {
-            self.list.reset(new);
+        let next = snapshot.rows();
+        if self.rows.is_empty() {
+            // First load: every row is measured once, so the scroll range is right from the start.
+            self.list.reset(next.len());
             self.list.set_follow_mode(FollowMode::Tail);
-        } else if new > 0 {
-            self.list.splice(new.saturating_sub(1)..new, 1);
+        } else if let Some((old, count)) = transcript::changed_rows(&self.rows, &next) {
+            // Only what changed is measured again, and whoever scrolled up to read stays there.
+            self.list.splice(old, count);
         }
+        self.rows = next.into();
         self.push_stream(snapshot.streaming, cx);
         cx.notify();
     }
@@ -277,20 +353,38 @@ impl TranscriptView {
         cx.notify();
     }
 
-    fn markdown_entity(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) -> Entity<TextViewState> {
-        let key = (self.conv_gen, ix);
-        if let Some(existing) = self.markdown.get(&key) {
-            return existing.clone();
+    /// The parsed reply at `item_ix`, or `None` when that item is not a reply.
+    fn reply_state(&mut self, item_ix: usize, pane: &Entity<ChatPane>, cx: &mut Context<Self>) -> Option<Entity<TextViewState>> {
+        let Some(Item::Assistant(text)) = pane.read(cx).transcript.items.get(item_ix) else { return None };
+        if let Some((_, state)) = self.markdown.get(&item_ix).filter(|(made_from, _)| made_from.as_ref() == text) {
+            return Some(state.clone());
         }
-        let owned = text.to_string();
-        let entity = cx.new(|cx| TextViewState::markdown(&owned, cx).selectable(true));
-        self.markdown.insert(key, entity.clone());
-        entity
+        let text = SharedString::from(text.clone());
+        let state = cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true));
+        self.markdown.insert(item_ix, (text, state.clone()));
+        Some(state)
     }
 
     pub fn follow_tail(&self) {
         self.list.set_follow_mode(FollowMode::Tail);
         self.list.scroll_to_end();
+    }
+
+    /// The user opened or closed something: what they clicked stays under the pointer instead of
+    /// being pushed away by the end of the chat.
+    pub fn hold_position(&self) {
+        self.list.pause_following_tail();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_reply(&self, item_ix: usize) -> Option<&str> {
+        self.markdown.get(&item_ix).map(|(text, _)| text.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_top(&self) -> (usize, Pixels) {
+        let top = self.list.logical_scroll_top();
+        (top.item_ix, top.offset_in_item)
     }
 
     pub fn is_following(&self) -> bool {
@@ -345,22 +439,14 @@ impl TranscriptView {
                 pane_ent.update(cx, |p, cx| p.render_tool_group(start, end, cx))
             }
             Row::Item { ix: item_ix } => {
-                let (is_reply, text) = {
+                if let Some(state) = self.reply_state(item_ix, &pane_ent, cx) {
                     let p = pane_ent.read(cx);
-                    let reply = transcript::is_final_reply(
+                    let is_reply = transcript::is_final_reply(
                         &p.transcript.items,
                         item_ix,
                         !p.transcript.streaming.is_empty(),
                         p.transcript.status,
                     );
-                    let text = match p.transcript.items.get(item_ix) {
-                        Some(Item::Assistant(t)) => Some(t.clone()),
-                        _ => None,
-                    };
-                    (reply, text)
-                };
-                if let Some(text) = text {
-                    let state = self.markdown_entity(item_ix, &text, cx);
                     if is_reply {
                         pane_ent.update(cx, |p, cx| p.render_reply_cached(item_ix, state, cx))
                     } else {
@@ -436,51 +522,82 @@ impl ChatPane {
             .child(div().w_full().h_flex().justify_center().child(self.working.clone()))
     }
 
-    pub(crate) fn render_tool_group(&self, start: usize, end: usize, cx: &mut Context<Self>) -> AnyElement {
-        let count = end.saturating_sub(start);
-        let tools: Vec<&Item> = self.transcript.items[start..end].iter().collect();
-        let running = tools.iter().any(|i| matches!(i, Item::Tool { state: ToolState::Running, .. }));
-        let failed = tools.iter().any(|i| matches!(i, Item::Tool { state: ToolState::Failed, .. }));
-        let expanded = self.expanded_groups.contains(&start);
-        if count >= 3 && !expanded && !running && !failed {
-            let summary = tool_group_summary(&self.transcript.items[start..end]);
-            return tool_rail(running).child(div()
-                .id(("tool-group", self.index * 100_000 + start))
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .h(px(28.))
-                .px_2()
-                .rounded(px(theme::RADIUS_CONTROL))
-                .cursor_pointer()
-                .hover(|d| d.bg(theme::bg_hover()))
-                .text_size(px(theme::TEXT_UI))
-                .text_color(theme::text_muted())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.expanded_groups.insert(start);
-                    this.sync_transcript_view(cx);
-                    cx.notify();
-                }))
-                .child(icon("chevron-right").size_3())
-                .child(summary))
-                .into_any_element();
+    /// Open or close the output of the tool at `ix`.
+    pub(crate) fn toggle_tool(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&ix) {
+            self.expanded.insert(ix);
+        } else {
+            self.tool_output_show_all.remove(&ix);
         }
-        let show_from = if count >= 3 && running && !expanded { end.saturating_sub(3).max(start) } else { start };
+        self.tool_layout_changed(cx);
+    }
+
+    /// Open or close the steps `[start, end)`. Closing folds their outputs too.
+    pub(crate) fn toggle_tool_group(&mut self, start: usize, end: usize, cx: &mut Context<Self>) {
+        if !self.expanded_groups.insert(start) {
+            self.expanded_groups.remove(&start);
+            self.expanded.retain(|i| !(start..end).contains(i));
+            self.tool_output_show_all.retain(|i| !(start..end).contains(i));
+        }
+        self.tool_layout_changed(cx);
+    }
+
+    fn tool_layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.transcript_view.update(cx, |t, cx| {
+            t.hold_position();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn render_tool_group(&self, start: usize, end: usize, cx: &mut Context<Self>) -> AnyElement {
+        let items = &self.transcript.items[start..end];
+        let count = |wanted: ToolState| items.iter().filter(|i| matches!(i, Item::Tool { state, .. } if *state == wanted)).count();
+        let running = count(ToolState::Running) > 0;
+        let expanded = self.expanded_groups.contains(&start);
+        let shown = shown_steps(start, end, expanded, running);
         let mut group = tool_rail(running).gap_0p5();
-        if show_from > start {
+        if items.len() >= GROUPED {
+            let failed = count(ToolState::Failed);
             group = group.child(
                 div()
-                    .text_size(px(theme::TEXT_TINY))
-                    .text_color(theme::text_faint())
-                    .child(format!("+{} earlier", show_from - start)),
+                    .id(("tool-group", self.index * 100_000 + start))
+                    .debug_selector(|| format!("tool-group-{start}"))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .px_2()
+                    .ml(px(-8.))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                    .text_size(px(theme::TEXT_UI))
+                    .text_color(theme::text_muted())
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool_group(start, end, cx)))
+                    .child(icon(if expanded { "chevron-down" } else { "chevron-right" }).size_3().flex_none())
+                    .child(div().min_w_0().truncate().child(tool_group_summary(items)))
+                    .when(failed > 0, |d| {
+                        d.child(div().flex_none().text_color(theme::red()).child(plural(failed, "échec", "échecs")))
+                    }),
             );
         }
-        for k in show_from..end {
+        for k in shown {
             if let Some(tool) = self.transcript.items.get(k) {
                 group = group.child(self.render_tool(k, tool, cx));
             }
         }
         group.into_any_element()
+    }
+
+    fn facts(&self, ix: usize, text: &str, find: impl FnOnce(Option<&std::path::Path>) -> MessageFacts) -> Rc<MessageFacts> {
+        let key = (self.conv_gen, ix, text.len());
+        if let Some(known) = self.message_facts.borrow().get(&key) {
+            return known.clone();
+        }
+        let found = Rc::new(find(self.session_cwd().as_deref()));
+        self.message_facts.borrow_mut().insert(key, found.clone());
+        found
     }
 
     pub(crate) fn render_reply_cached(
@@ -493,38 +610,9 @@ impl ChatPane {
         let Item::Assistant(text) = &items[ix] else { return div().into_any_element() };
         let is_last = ix + 1 == items.len();
 
-        let turn_start = items[..ix].iter().rposition(|i| matches!(i, Item::User(_))).map_or(0, |p| p + 1);
-        // Images the model pointed at: paths in its reply and image files it read this turn.
-        let cwd = self.session_cwd();
-        let mut image_paths = crate::images::paths_in(text, cwd.as_deref());
-        for item in &items[turn_start..ix] {
-            if let Item::Tool { name, summary, .. } = item
-                && name == "Read"
-            {
-                for p in crate::images::paths_in(summary, cwd.as_deref()) {
-                    if !image_paths.contains(&p) {
-                        image_paths.push(p);
-                    }
-                }
-            }
-        }
-        let thumbs = crate::images::thumbnails(self.index * 100_000 + ix, &image_paths);
-        let mut files: Vec<(String, Option<(u32, u32)>)> = Vec::new();
-        for item in &items[turn_start..ix] {
-            let Item::Tool { name, summary, delta, .. } = item else { continue };
-            if tool_icon(name) != "file-pen" || summary.contains(' ') || summary.is_empty() {
-                continue;
-            }
-            match files.iter_mut().find(|(p, _)| p == summary) {
-                Some((_, d)) => {
-                    *d = match (*d, delta) {
-                        (Some(a), Some(b)) => Some((a.0 + b.0, a.1 + b.1)),
-                        (a, b) => a.or(*b),
-                    }
-                }
-                None => files.push((summary.clone(), *delta)),
-            }
-        }
+        let facts = self.facts(ix, text, |cwd| reply_facts(items, ix, text, cwd));
+        let thumbs = crate::images::thumbnails(self.index * 100_000 + ix, &facts.images);
+        let files = &facts.files;
 
         let copy_text = text.clone();
         let actions = div()
@@ -570,12 +658,12 @@ impl ChatPane {
                         .child(if files.len() == 1 { "1 fichier modifié".to_string() } else { format!("{} fichiers modifiés", files.len()) })
                         .when(has_delta, |d| d.child(delta_label(adds, dels))),
                 );
-            for (path, delta) in &files {
+            for (path, delta) in files {
                 let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path).to_string();
                 let path_open = path.clone();
                 card = card.child(
                     div()
-                        .id(("changed-file", self.index * 100_000 + ix + name.len()))
+                        .id(SharedString::from(format!("changed-file-{}-{ix}-{path}", self.index)))
                         .h_flex()
                         .items_center()
                         .justify_between()
@@ -632,9 +720,11 @@ impl ChatPane {
     }
 
     fn render_user_message(&self, ix: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
-        let cwd = self.session_cwd();
-        let image_paths = crate::images::paths_in(text, cwd.as_deref());
-        let shown_text = crate::images::without_path_lines(text, cwd.as_deref());
+        let facts = self.facts(ix, text, |cwd| MessageFacts {
+            images: crate::images::paths_in(text, cwd),
+            files: Vec::new(),
+            shown: crate::images::without_path_lines(text, cwd).into(),
+        });
         let can_rewind = self.has_checkpoint(ix);
         let editing = self.user_edit.as_ref().is_some_and(|e| e.ix == ix);
         let copied = self.copied_user == Some(ix);
@@ -726,8 +816,8 @@ impl ChatPane {
                 )
                 .into_any_element()
         } else {
-            let thumbs = crate::images::thumbnails(self.index * 100_000 + ix, &image_paths);
-            let bubble = (!shown_text.trim().is_empty()).then(|| {
+            let thumbs = crate::images::thumbnails(self.index * 100_000 + ix, &facts.images);
+            let bubble = (!facts.shown.trim().is_empty()).then(|| {
                 user_bubble(div(), settings::user_bubble(), theme::is_dark())
                     .max_w(relative(0.80))
                     .min_w_0()
@@ -735,7 +825,7 @@ impl ChatPane {
                     .line_height(relative(theme::LINE_CHAT))
                     .child(gpui_kit::base::SelectableText::new(
                         ("user-text", self.index * 100_000 + ix),
-                        shown_text.clone(),
+                        facts.shown.clone(),
                     ))
             });
             div().w_full().v_flex().items_end().gap_1().children(thumbs).children(bubble).into_any_element()
@@ -959,7 +1049,7 @@ impl ChatPane {
         let Item::Tool { name, summary, state, output, delta, .. } = item else { return div().into_any_element() };
         let can_expand = output.as_ref().is_some_and(|o| !o.trim().is_empty());
         let running = *state == ToolState::Running;
-        let open = (running && can_expand) || self.expanded.contains(&ix);
+        let open = can_expand && self.expanded.contains(&ix);
         let failed = *state == ToolState::Failed;
         let ic = tool_icon(name);
         let verb = tool_verb(ic, running);
@@ -980,11 +1070,15 @@ impl ChatPane {
             .child(
                 div()
                     .id(("tool", self.index * 100_000 + ix))
+                    .debug_selector(|| format!("tool-{ix}"))
                     .group(group.clone())
                     .h_flex()
                     .gap_2()
                     .items_center()
-                    .h(px(24.))
+                    .h(px(26.))
+                    .px_2()
+                    .ml(px(-8.))
+                    .rounded(px(theme::RADIUS_CONTROL))
                     .text_size(px(theme::TEXT_UI))
                     .text_color(theme::text_muted())
                     .tooltip({
@@ -994,18 +1088,13 @@ impl ChatPane {
                     .when(can_expand || (ic == "file-pen" && !summary.contains(' ')), |d| {
                         let path = summary.clone();
                         let open_diff = ic == "file-pen" && !summary.contains(' ');
-                        d.cursor_pointer().hover(|d| d.text_color(theme::text())).on_click(cx.listener(
+                        d.cursor_pointer().hover(|d| d.bg(theme::bg_hover()).text_color(theme::text())).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if open_diff {
                                     this.open_changed_file(path.clone(), cx);
+                                } else {
+                                    this.toggle_tool(ix, cx);
                                 }
-                                if can_expand {
-                                    if !this.expanded.remove(&ix) {
-                                        this.expanded.insert(ix);
-                                    }
-                                    this.sync_transcript_view(cx);
-                                }
-                                cx.notify();
                             },
                         ))
                     })
@@ -1025,7 +1114,7 @@ impl ChatPane {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_color(theme::text_faint())
+                            .text_color(theme::text_muted())
                             .when(mono, |d| d.font_family(theme::MONO).text_size(px(theme::TEXT_SMALL)))
                             .when(ic == "file-pen" && !summary.contains(' '), |d| {
                                 d.cursor_pointer()
@@ -1034,72 +1123,89 @@ impl ChatPane {
                     )
                     .when_some(*delta, |d, (a, r)| d.child(delta_label(a, r)))
                     .when(can_expand, |d| {
+                        // Its own target: on a modified file the row itself opens the diff.
                         d.child(
                             div()
+                                .id(("tool-toggle", self.index * 100_000 + ix))
                                 .flex_none()
-                                .opacity(if open { 1. } else { 0. })
-                                .group_hover(group, |s| s.opacity(1.))
-                                .child(
-                                    icon(if open { "chevron-up" } else { "chevron-down" })
-                                        .size_3()
-                                        .text_color(theme::text_faint()),
-                                ),
+                                .size(px(18.))
+                                .h_flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme::text_faint())
+                                .group_hover(group, |s| s.text_color(theme::text()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_tool(ix, cx);
+                                }))
+                                .child(icon(if open { "chevron-down" } else { "chevron-right" }).size_3()),
                         )
                     }),
             )
-            .when(open, |d| {
-                let full = output.clone().unwrap_or_default();
-                let (visible, voir_tout) = session::visible_tool_output(&full, self.tool_output_show_all.contains(&ix));
-                d.child(
-                    div()
-                        .id(("tool-out", self.index * 100_000 + ix))
-                        .ml(px(22.))
-                        .px_3()
-                        .py_2()
-                        .max_h(px(240.))
-                        .overflow_y_scroll()
-                        .rounded(px(8.))
-                        .bg(theme::bg_field())
-                        .border_1()
-                        .border_color(theme::border())
-                        .font_family(theme::MONO)
-                        .text_size(px(theme::TEXT_SMALL))
-                        .line_height(relative(1.45))
-                        .text_color(theme::text_muted())
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .when(voir_tout, |d| {
-                                    d.justify_between().child(
-                                        div()
-                                            .id(("tool-voir-tout", self.index * 100_000 + ix))
-                                            .text_size(px(theme::TEXT_TINY))
-                                            .text_color(theme::text_muted())
-                                            .cursor_pointer()
-                                            .hover(|d| d.text_color(theme::text()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.tool_output_show_all.insert(ix);
-                                                this.sync_transcript_view(cx);
-                                                cx.notify();
-                                            }))
-                                            .child("Voir tout"),
-                                    )
-                                })
-                                .when(!voir_tout, |d| d.justify_end())
-                                .child(
-                                    ui::icon_button(("copy-out", self.index * 100_000 + ix), "copy", "Copier la sortie")
-                                        .size(px(22.))
-                                        .on_click({
-                                            let full = full.clone();
-                                            move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(full.clone()))
-                                        }),
-                                ),
-                        )
-                        .child(visible),
-                )
-            })
+            .when(open, |d| d.child(self.render_tool_output(ix, output.as_deref().unwrap_or_default(), cx)))
             .into_any_element()
+    }
+
+    /// Output of an opened tool. Its bar does not scroll away, so it can always be closed.
+    fn render_tool_output(&self, ix: usize, full: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = self.index * 100_000 + ix;
+        let all = self.tool_output_show_all.contains(&ix);
+        let (visible, cut) = session::visible_tool_output(full, all);
+        let copy = full.to_string();
+        div()
+            .v_flex()
+            .ml(px(22.))
+            .mb_1()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(theme::bg_field())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(30.))
+                    .pl_3()
+                    .pr_1()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(theme::text_faint())
+                    .child(div().flex_1().child("Sortie"))
+                    .when(cut || all, |d| {
+                        d.child(output_button(("tool-voir-tout", key), if all { "Voir moins" } else { "Voir tout" }).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if !this.tool_output_show_all.remove(&ix) {
+                                    this.tool_output_show_all.insert(ix);
+                                }
+                                this.tool_layout_changed(cx);
+                            }),
+                        ))
+                    })
+                    .child(
+                        ui::icon_button(("copy-out", key), "copy", "Copier la sortie")
+                            .size(px(24.))
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                    )
+                    .child(
+                        output_button(("tool-close", key), "Fermer")
+                            .debug_selector(|| format!("tool-close-{ix}"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(ix, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("tool-out", key))
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_2()
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::TEXT_SMALL))
+                    .line_height(relative(1.45))
+                    .text_color(theme::text_muted())
+                    .child(visible),
+            )
     }
 
     fn render_approval(

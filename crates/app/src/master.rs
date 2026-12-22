@@ -76,6 +76,8 @@ pub struct AgentLine {
     pub snippet: String,
     pub state: AttentionState,
     pub isolated: bool,
+    /// The agent last launched, written to or heard from: "dis-lui" means this one.
+    pub latest: bool,
     /// Tool waiting for approval, when `state` is `NeedsApproval`.
     pub approval_tool: Option<String>,
     /// Where the Master's job stands once the agent stopped working ("fusionné dans main").
@@ -130,6 +132,8 @@ pub enum Route {
     Deny(Option<usize>),
     /// Spoken status of every session, built locally.
     Status,
+    /// End the voice call.
+    HangUp,
     /// Forward `text` verbatim to the session in `pane`.
     SendTo { pane: usize, text: String },
     /// Open request: one model call.
@@ -175,6 +179,24 @@ const STOP_ALL: &[&str] = &[
     "arrete les agents", "stoppe les agents",
 ];
 const MERGE: &[&str] = &["fusionne", "merge", "fusionner"];
+
+/// What is left of a goodbye once its polite words are gone.
+const HANG_UP: &[&str] = &[
+    "raccroche", "raccrocher", "raccrochez", "raccroche le telephone", "raccroche l'appel", "termine l'appel", "terminer l'appel",
+    "arrete l'appel", "arreter l'appel", "coupe l'appel", "couper l'appel", "fin de l'appel", "fin d'appel", "au revoir",
+];
+const POLITE: &[&str] = &[
+    "ok", "okay", "oui", "allez", "bon", "c'est", "tout", "voila", "parfait", "super", "merci", "beaucoup", "master", "tu", "peux", "on",
+    "vas", "y", "maintenant", "la", "stp", "s'il", "te", "plait", "et", "alors", "donc", "puis", "je", "vais",
+];
+
+/// "Merci, tu peux raccrocher" and the like, never "ne raccroche pas".
+fn is_hang_up(norm: &str) -> bool {
+    let words: Vec<&str> = norm.split(' ').collect();
+    let start = words.iter().take_while(|w| POLITE.contains(w)).count();
+    let end = words[start..].iter().rev().take_while(|w| POLITE.contains(w)).count();
+    HANG_UP.contains(&words[start..words.len() - end].join(" ").as_str())
+}
 
 fn starts_with_word(text: &str, word: &str) -> bool {
     text == word || text.strip_prefix(word).is_some_and(|rest| rest.starts_with(' '))
@@ -224,11 +246,18 @@ fn target_in(words: &str, agents: &[AgentLine]) -> Option<usize> {
     best.map(|(p, _)| p)
 }
 
+const HIM: &[&str] = &["dis lui ", "demande lui ", "reponds lui ", "ecris lui "];
+
 /// Split "dis à l'agent 2 de lancer les tests" into (target words, message).
 fn split_addressed(norm: &str, raw: &str) -> Option<(String, String)> {
     if let Some(rest) = raw.trim().strip_prefix('@') {
         let (target, msg) = rest.split_once(char::is_whitespace)?;
         return Some((normalize(target), msg.trim().to_string()));
+    }
+    // "Dis-lui de ..." names nobody: the caller knows who it is about.
+    if let Some(rest) = HIM.iter().find_map(|l| norm.strip_prefix(l)) {
+        let msg = ["de ", "d'", "que ", "qu'"].iter().find_map(|sep| rest.strip_prefix(sep)).unwrap_or(rest).trim();
+        return (!msg.is_empty()).then(|| ("lui".to_string(), original_tail(raw, msg).unwrap_or_else(|| msg.to_string())));
     }
     const LEADS: &[&str] = &["dis a ", "demande a ", "dites a ", "envoie a ", "ecris a "];
     let lead = LEADS.iter().find(|l| norm.starts_with(**l))?;
@@ -255,7 +284,12 @@ fn original_tail(raw: &str, norm_tail: &str) -> Option<String> {
         return None;
     }
     let tail = words[words.len() - want..].join(" ");
-    (normalize(&tail) == norm_tail).then_some(tail)
+    if normalize(&tail) == norm_tail {
+        return Some(tail);
+    }
+    // "d'ajouter": the message starts after the apostrophe.
+    let (_, tail) = tail.split_once(['\'', '’'])?;
+    (normalize(tail) == norm_tail).then(|| tail.to_string())
 }
 
 /// Decide what an utterance means without calling a model.
@@ -264,6 +298,9 @@ pub fn route(text: &str, agents: &[AgentLine], has_proposal: bool) -> Route {
     let bare = norm.trim_end_matches(" merci").trim_end_matches(" stp").trim_end_matches(" s'il te plait");
     if SILENCE.contains(&bare) {
         return Route::Silence;
+    }
+    if is_hang_up(&norm) {
+        return Route::HangUp;
     }
     if has_proposal {
         if CONFIRM.contains(&bare) {
@@ -306,7 +343,10 @@ pub fn route(text: &str, agents: &[AgentLine], has_proposal: bool) -> Route {
         return Route::Status;
     }
     if let Some((target, msg)) = split_addressed(&norm, text)
-        && let Some(pane) = target_in(&target, agents)
+        && let Some(pane) = match target.as_str() {
+            "lui" => agents.iter().find(|a| a.latest).map(|a| a.pane),
+            target => target_in(target, agents),
+        }
     {
         return Route::SendTo { pane, text: msg };
     }
@@ -494,17 +534,21 @@ OUTPUT: one JSON object on one line, nothing else:
 {"say":"...","do":[...]}
 "say": spoken French, max 20 words, what you are doing. No markdown, no IDs read aloud.
 "do": 0 to 6 of
-{"op":"launch","id":"a","project":"P1","title":"2-5 French words","size":"s|m|l","after":"b","prompt":"..."}
+{"op":"launch","id":"a","project":"P1","title":"2-5 French words","size":"s|m|l","after":"b","model":"opus 5.6","effort":"low|medium|high|xhigh|max","branch":"name","prompt":"..."}
 {"op":"send","agent":2,"prompt":"..."}
 {"op":"stop","agent":2}
 {"op":"merge","agent":2}
+{"op":"hangup"}
 
 RULES
 - Split a request into independent agents when its parts touch different projects or unrelated areas: they run in parallel. One agent when parts share files.
 - "after": id of the launch this one must wait for, only when it needs its result. Else omit it.
 - size: s = question or tiny edit, m = normal feature or fix, l = architecture or hard bug.
 - The request is about work a listed session does or did: "send" to it. Add "now":true only to make it drop its current work.
-- Merging is automatic once checks pass: "merge" only when the user asks.
+- Agents work in the project folder, on the branch it is on. "branch" only when the user names one, with "create":true if it must be new. "isolated":true only when the user asks for a separate copy or worktree; such work is merged once checks pass, "merge" only when the user asks.
+- "model" and "effort" (faible low, moyen medium, élevé high, très élevé xhigh, maximum max) only when the user names them, on every launch they apply to. Copy the model name and version as said, never correct it.
+- "Lui" is the session tagged latest.
+- The user wants the call to end: "hangup", last.
 - Add "cli":"codex" only when the user names Codex.
 - Project unclear among several: ask which one, "do":[]. Decide everything else yourself.
 - Deploy, publish, delete data, force-push: keep "do", add "confirm":true at top level, and "say" asks for a yes.
@@ -610,6 +654,9 @@ pub fn user_message(
             tags.push(a.project.clone());
         }
         tags.extend(a.job.clone());
+        if a.latest {
+            tags.push("latest".into());
+        }
         out.push_str(&format!(
             "{}. [{}] {} — {}\n",
             a.pane + 1,
@@ -636,15 +683,19 @@ pub fn user_message(
 }
 
 /// Agents run without approvals: what leaves the machine stays out unless it was asked for.
-const RESULT_FOOTER: &str = "Work alone to the end: decide, do not ask. Do not push, deploy, publish, or touch anything outside this folder unless the task says so. Your work is committed and merged for you: do not mention git.
-End your final message with one line: RESULT: <what changed, one French sentence to be read aloud, max 20 words, no code or file names>.";
+const ALONE: &str = "Work alone to the end: decide, do not ask. Do not push, deploy, publish, or touch anything outside this folder unless the task says so.";
+/// In the project folder, next to the user and maybe other agents.
+const SHARED: &str = "You work directly in the user's folder; others may be working in it too. Change only what your task needs, never undo changes you did not make, and do not commit, stash, reset or switch branch unless the task says so. Run the checks that cover your change and fix what you broke.";
+const ISOLATED: &str = "Your work is committed and merged for you: do not mention git.";
+const RESULT: &str = "End your final message with one line: RESULT: <what changed, one French sentence to be read aloud, max 20 words, no code or file names>.";
 
-/// The brief sent to an agent, ending with the RESULT instruction (added once).
-pub fn with_result_footer(prompt: &str) -> String {
+/// The brief sent to an agent, ending with the RESULT instruction (added once). `isolated`: it
+/// has its own copy of the project.
+pub fn with_result_footer(prompt: &str, isolated: bool) -> String {
     if prompt.contains("RESULT:") {
         return prompt.to_string();
     }
-    format!("{}\n\n{RESULT_FOOTER}", prompt.trim_end())
+    format!("{}\n\n{ALONE} {}\n{RESULT}", prompt.trim_end(), if isolated { ISOLATED } else { SHARED })
 }
 
 /// The last `RESULT:` line of an agent's final message, markdown stripped.
@@ -689,6 +740,54 @@ impl Size {
     }
 }
 
+/// The model the user named for an agent, as its CLI wants it: "Opus 5.6" is `claude-opus-5-6`,
+/// "Opus" alone the latest one. `None` when it names no model of `kind`.
+pub fn agent_model(raw: &str, kind: AgentKind) -> Option<String> {
+    let norm = normalize(raw);
+    let words: Vec<&str> = norm.split(' ').filter(|w| !matches!(*w, "claude" | "codex" | "modele" | "version")).collect();
+    match kind {
+        AgentKind::Codex => {
+            let name = raw.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
+            (!words.is_empty()).then_some(name)
+        }
+        AgentKind::Claude => {
+            let (family, version) = words.split_first()?;
+            if !["opus", "sonnet", "haiku", "fable"].contains(family) {
+                return None;
+            }
+            // Spoken versions come in many shapes: "5.6", "5 6", "5 point 6".
+            let version: Vec<&str> = version.iter().copied().filter(|w| *w != "point").collect();
+            if !version.iter().all(|w| w.chars().all(|c| c.is_ascii_digit())) {
+                return None;
+            }
+            Some(if version.is_empty() { family.to_string() } else { format!("claude-{family}-{}", version.join("-")) })
+        }
+    }
+}
+
+/// `claude-opus-5-6` as people say it: "Opus 5.6".
+pub fn agent_model_label(id: &str) -> String {
+    let mut words = id.strip_prefix("claude-").unwrap_or(id).split('-');
+    let family = capitalize(words.next().unwrap_or_default());
+    if id.starts_with("gpt") {
+        return id.to_string();
+    }
+    let version = words.collect::<Vec<_>>().join(".");
+    if version.is_empty() { family } else { format!("{family} {version}") }
+}
+
+/// The reasoning level the user named, in French or as the CLI calls it.
+pub fn agent_effort(raw: &str) -> Option<&'static str> {
+    Some(match normalize(raw).as_str() {
+        "low" | "faible" | "bas" | "leger" | "minimal" => "low",
+        "medium" | "moyen" | "normal" => "medium",
+        "high" | "eleve" | "haut" | "fort" => "high",
+        "xhigh" | "x high" | "extra high" | "tres eleve" | "tres haut" => "xhigh",
+        "max" | "maximum" | "maximal" | "ultra" => "max",
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MasterAction {
     Launch {
@@ -699,12 +798,29 @@ pub enum MasterAction {
         title: String,
         size: Size,
         after: Option<String>,
+        options: LaunchOptions,
         prompt: String,
     },
     /// `now`: drop the current work first.
     Send { pane: usize, prompt: String, now: bool },
     Stop { pane: usize },
     Merge { pane: usize },
+    /// End the call once the reply was heard.
+    HangUp,
+}
+
+/// What the user asked for beyond the task itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaunchOptions {
+    /// As the user said it: see `agent_model`.
+    pub model: Option<String>,
+    pub effort: Option<&'static str>,
+    /// Else the branch the folder is on.
+    pub branch: Option<String>,
+    /// The branch may be made.
+    pub create: bool,
+    /// In a copy of its own, merged afterwards.
+    pub isolated: bool,
 }
 
 /// Actions taken from one reply.
@@ -745,6 +861,16 @@ struct RawAction {
     #[serde(default)]
     after: serde_json::Value,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    create: bool,
+    #[serde(default)]
+    isolated: bool,
+    #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     agent: Option<usize>,
@@ -767,19 +893,30 @@ fn parse_action(raw: serde_json::Value) -> Option<MasterAction> {
                 serde_json::Value::Array(list) => list.into_iter().next(),
                 other => Some(other),
             };
+            let model = filled(a.model);
+            let codex = a.cli.as_deref() == Some("codex")
+                || model.as_deref().map(normalize).is_some_and(|m| m.starts_with("gpt") || m.contains("codex"));
             Some(MasterAction::Launch {
                 id: filled(a.id),
-                kind: if a.cli.as_deref() == Some("codex") { AgentKind::Codex } else { AgentKind::Claude },
+                kind: if codex { AgentKind::Codex } else { AgentKind::Claude },
                 project: filled(a.project),
                 title: filled(a.title).unwrap_or_else(|| crate::session::one_line(&prompt, 40)),
                 size: Size::parse(a.size.as_deref()),
                 after: filled(after.and_then(|v| v.as_str().map(str::to_string))),
+                options: LaunchOptions {
+                    model,
+                    effort: a.effort.as_deref().and_then(agent_effort),
+                    branch: filled(a.branch),
+                    create: a.create,
+                    isolated: a.isolated,
+                },
                 prompt,
             })
         }
         "send" => Some(MasterAction::Send { pane: pane?, prompt: filled(a.prompt)?, now: a.now }),
         "stop" => Some(MasterAction::Stop { pane: pane? }),
         "merge" => Some(MasterAction::Merge { pane: pane? }),
+        "hangup" => Some(MasterAction::HangUp),
         _ => None,
     }
 }
@@ -1100,6 +1237,7 @@ mod tests {
             snippet: "J'ai ajouté le bouton.".into(),
             state,
             isolated: true,
+            latest: false,
             approval_tool: (state == AttentionState::NeedsApproval).then(|| "Bash".into()),
             job: None,
         }
@@ -1173,6 +1311,43 @@ mod tests {
             assert!(matches!(route(open, &agents, false), Route::Ask(_)), "{open}");
         }
         assert_eq!(route("arrête", &agents, false), Route::Silence);
+    }
+
+    #[test]
+    fn hanging_up_is_understood_in_many_words_and_never_by_mistake() {
+        for text in [
+            "Raccroche.", "raccroché", "Tu peux raccrocher.", "Ok merci, tu peux raccrocher maintenant", "C'est bon, raccroche !",
+            "Allez, au revoir", "termine l'appel", "Merci beaucoup, au revoir",
+        ] {
+            assert_eq!(route(text, &[], false), Route::HangUp, "{text}");
+        }
+        for text in ["ne raccroche pas", "lance les tests puis raccroche", "corrige le bouton raccrocher", "merci", "ajoute un bouton pour terminer l'appel"] {
+            assert!(matches!(route(text, &[], false), Route::Ask(_)), "{text}");
+        }
+    }
+
+    #[test]
+    fn dis_lui_means_the_latest_agent() {
+        let mut agents = [agent(0, "Export PDF", AttentionState::Idle), agent(1, "Login", AttentionState::Idle)];
+        assert!(matches!(route("Dis-lui d'ajouter un test", &agents, false), Route::Ask(_)), "nobody to tell");
+        agents[1].latest = true;
+        assert_eq!(route("Dis-lui d'ajouter un test à l'écran", &agents, false), Route::SendTo { pane: 1, text: "ajouter un test à l'écran".into() });
+        assert_eq!(route("demande-lui de relancer", &agents, false), Route::SendTo { pane: 1, text: "relancer".into() });
+        assert_eq!(route("dis à l'agent 1 de relancer", &agents, false), Route::SendTo { pane: 0, text: "relancer".into() });
+    }
+
+    #[test]
+    fn a_named_model_and_effort_are_what_the_cli_expects() {
+        let claude = |raw: &str| agent_model(raw, AgentKind::Claude);
+        for raw in ["Opus 5.6", "claude-opus-5-6", "Claude Opus 5 point 6", "opus 5 6"] {
+            assert_eq!(claude(raw).as_deref(), Some("claude-opus-5-6"), "{raw}");
+        }
+        assert_eq!(claude("sonnet").as_deref(), Some("sonnet"));
+        assert_eq!(claude("Fable 5.2").as_deref(), Some("claude-fable-5-2"));
+        assert_eq!((claude("mistral"), claude("opus rapide"), claude("")), (None, None, None));
+        assert_eq!(agent_model("GPT 5.5 Codex", AgentKind::Codex).as_deref(), Some("gpt-5.5-codex"));
+        assert_eq!((agent_model_label("claude-opus-5-6"), agent_model_label("sonnet")), ("Opus 5.6".into(), "Sonnet".into()));
+        assert_eq!((agent_effort("Très élevé"), agent_effort("max"), agent_effort("bof")), (Some("xhigh"), Some("max"), None));
     }
 
     #[test]
@@ -1273,10 +1448,11 @@ mod tests {
 
     #[test]
     fn result_footer_is_added_once() {
-        let once = with_result_footer("Fix the bug.\n");
+        let once = with_result_footer("Fix the bug.\n", false);
+        assert!(once.contains("do not commit") && with_result_footer("x", true).contains("merged for you"));
         assert!(once.starts_with("Fix the bug.\n\nWork alone to the end") && once.contains("with one line: RESULT:"));
-        assert_eq!(with_result_footer(&once), once);
-        assert_eq!(with_result_footer("Do X. RESULT: done"), "Do X. RESULT: done");
+        assert_eq!(with_result_footer(&once, false), once);
+        assert_eq!(with_result_footer("Do X. RESULT: done", false), "Do X. RESULT: done");
     }
 
     #[test]
@@ -1331,7 +1507,7 @@ mod tests {
         let r = parse_reply(
             r#"```json
 {"say":"Je lance deux agents.","do":[
-{"op":"launch","id":"a","project":" P2 ","title":"Export PDF","size":"l","prompt":"Add it."},
+{"op":"launch","id":"a","project":" P2 ","title":"Export PDF","size":"l","model":"Opus 5.6","effort":"très élevé","branch":"dev","prompt":"Add it."},
 {"op":"launch","project":"nourino","cli":"codex","after":["a"],"prompt":"Then announce it."},
 {"op":"send","agent":2,"prompt":"Relance","now":true},
 {"op":"stop","agent":1},{"op":"merge","agent":3}]}
@@ -1349,6 +1525,12 @@ mod tests {
                     title: "Export PDF".into(),
                     size: Size::Large,
                     after: None,
+                    options: LaunchOptions {
+                        model: Some("Opus 5.6".into()),
+                        effort: Some("xhigh"),
+                        branch: Some("dev".into()),
+                        ..LaunchOptions::default()
+                    },
                     prompt: "Add it.".into(),
                 },
                 MasterAction::Launch {
@@ -1358,6 +1540,7 @@ mod tests {
                     title: "Then announce it.".into(),
                     size: Size::Medium,
                     after: Some("a".into()),
+                    options: LaunchOptions::default(),
                     prompt: "Then announce it.".into(),
                 },
                 MasterAction::Send { pane: 1, prompt: "Relance".into(), now: true },

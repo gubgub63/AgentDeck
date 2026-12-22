@@ -1,18 +1,19 @@
-//! Runs what the Master decided: starts agents in their own worktree, with every permission,
-//! forwards messages, checks finished work and merges it. The rules live in `master_jobs`.
+//! Runs what the Master decided: starts agents in the project folder (or in a worktree when the
+//! user asks for one), with every permission, forwards messages, checks and merges the isolated
+//! work. The rules live in `master_jobs`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agentdeck_core::worktree::{self, Integrated, Landed, Worktree};
+use agentdeck_core::worktree::{self, Integrated, Landed, Switched, Worktree};
 use agentdeck_core::PermissionLevel;
 use gpui_kit::*;
 
 use crate::attention::AttentionState;
 use crate::master::{self, AgentLine, MasterAction, ProjectLine, ProjectPick};
 use crate::master_jobs::{settled_briefing, Brief, JobEffect, JobEvent, JobId, JobState, Outcome, Start};
-use crate::master_panel::{EventKind, FeedItem};
+use crate::master_panel::FeedItem;
 use crate::session::SubagentStatus;
 use crate::settings;
 use crate::verify;
@@ -153,6 +154,21 @@ fn check(wt: &Worktree, title: &str, command: impl FnOnce() -> Result<String, St
     }
 }
 
+/// Put the project folder on the branch the user named, or say why not.
+/// Blocking: run on a background executor.
+fn go_to_branch(project: &Path, branch: &str, create: bool, busy: bool) -> Result<String, String> {
+    if busy && crate::data::head_branch(project).as_deref() != Some(branch) {
+        return Err(format!("un autre agent travaille dans ce dossier, je ne passe pas sur la branche {branch}"));
+    }
+    match worktree::switch_branch(project, branch, create) {
+        Ok(Switched::On(name)) => Ok(name),
+        Ok(Switched::Missing) => Err(format!("la branche « {branch} » n'existe pas")),
+        Ok(Switched::Dirty) => Err(format!("{DIRTY}, je ne passe pas sur la branche {branch}")),
+        Ok(Switched::Elsewhere(path)) => Err(format!("la branche {branch} est déjà ouverte dans {}", path.display())),
+        Err(e) => Err(crate::session::one_line(&format!("git a refusé la branche {branch} : {e:#}"), 160)),
+    }
+}
+
 const DIRTY: &str = "le dossier du projet a des modifications non enregistrées";
 
 /// Second half: the outcome, or `None` when the branch moved and all must be checked again.
@@ -214,7 +230,7 @@ impl Workspace {
         let (mut launched, mut problems) = (Vec::new(), Vec::new());
         for action in actions {
             match action {
-                MasterAction::Launch { id, kind, project, title, size, after, prompt } => {
+                MasterAction::Launch { id, kind, project, title, size, after, options, prompt } => {
                     let Some(path) = project.map(PathBuf::from).filter(|p| p.is_dir()) else {
                         problems.push(format!("Le dossier du projet de « {title} » est introuvable."));
                         continue;
@@ -226,11 +242,35 @@ impl Workspace {
                         .map(|e| e.project.name.clone())
                         .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
                         .unwrap_or_default();
-                    let isolated = is_repo(&path);
-                    if !isolated {
-                        problems.push(format!("{project_name} n'est pas un dépôt git : un seul agent à la fois, directement dans le dossier."));
+                    let model = match &options.model {
+                        None => None,
+                        Some(raw) => match master::agent_model(raw, kind) {
+                            Some(model) => Some(model),
+                            // Another model than the one asked for would be a costly surprise.
+                            None => {
+                                problems.push(format!("Je ne connais pas le modèle « {raw} » : je n'ai pas lancé « {title} »."));
+                                continue;
+                            }
+                        },
+                    };
+                    let repo = is_repo(&path);
+                    if !repo && (options.isolated || options.branch.is_some()) {
+                        problems.push(format!("{project_name} n'est pas un dépôt git : l'agent travaille directement dans le dossier."));
                     }
-                    let brief = Brief { kind, project: path, project_name, title, size, prompt, isolated };
+                    let branch = options.branch.filter(|_| repo);
+                    let brief = Brief {
+                        kind,
+                        project: path,
+                        project_name,
+                        title,
+                        size,
+                        prompt,
+                        isolated: options.isolated && repo && branch.is_none(),
+                        branch,
+                        create_branch: options.create,
+                        model,
+                        effort: options.effort,
+                    };
                     let job = self.master.board.add(brief, after.and_then(|a| names.get(&a).copied()));
                     if let Some(id) = id {
                         names.insert(id, job);
@@ -248,6 +288,8 @@ impl Workspace {
                         problems.push(e);
                     }
                 }
+                // Once the reply is heard: see `master_resume_listening`.
+                MasterAction::HangUp => self.master.hang_up_next = self.master.in_call(),
                 MasterAction::Merge { pane } => {
                     if let Err(e) = self.master_merge_pane(Some(pane), window, cx) {
                         problems.push(e);
@@ -280,7 +322,8 @@ impl Workspace {
         }
         self.master.followed.insert(pane_ix);
         let text = format!("Agent {} · {}", pane_ix + 1, crate::session::one_line(&title, 60));
-        self.master_push(FeedItem::Event { kind: EventKind::Sent, pane: Some(pane_ix), text }, cx);
+        self.master.latest = Some(pane_ix);
+        self.master_push(FeedItem::Event { pane: Some(pane_ix), text }, cx);
         Ok(!now && (working || checking))
     }
 
@@ -291,7 +334,8 @@ impl Workspace {
         if let Some(id) = self.master.board.on_pane(pane_ix).map(|j| j.id) {
             self.master.board.apply(id, JobEvent::Reopened);
         }
-        pane.update(cx, |p, cx| p.autosend(master::with_result_footer(&text), cx));
+        let isolated = pane.read(cx).worktree.is_some();
+        pane.update(cx, |p, cx| p.autosend(master::with_result_footer(&text, isolated), cx));
         true
     }
 
@@ -401,14 +445,17 @@ impl Workspace {
         while let Some(start) = self.master.board.next_start() {
             match start {
                 Start::Continue { id, pane } => {
-                    if let Some(prev) = self.master.board.on_pane(pane).map(|j| j.worktree.clone())
+                    if let Some(prev) = self.master.board.on_pane(pane).cloned()
                         && let Some(job) = self.master.board.get_mut(id)
                     {
                         job.pane = Some(pane);
-                        job.worktree = prev;
+                        job.worktree = prev.worktree;
+                        job.session = prev.session;
+                        job.on = prev.on;
                     }
                     self.master.board.apply(id, JobEvent::Began);
-                    let prompt = master::with_result_footer(&self.master.board.prompt(id));
+                    let isolated = self.master.board.get(id).is_some_and(|j| j.brief.isolated);
+                    let prompt = master::with_result_footer(&self.master.board.prompt(id), isolated);
                     self.panes[pane].clone().update(cx, |p, cx| p.autosend(prompt, cx));
                 }
                 Start::Fresh(id) => {
@@ -452,14 +499,31 @@ impl Workspace {
         self.master.board.apply(id, JobEvent::Starting);
         let Some(job) = self.master.board.get_mut(id) else { return };
         job.pane = Some(pane);
-        if !job.brief.isolated {
+        let brief = job.brief.clone();
+        // The chats of the user are in that folder too: their branch does not change mid-work.
+        let busy = brief.branch.is_some() && self.panes.iter().enumerate().any(|(i, p)| {
+            let p = p.read(cx);
+            i != pane
+                && p.worktree.is_none()
+                && p.project.as_ref().is_some_and(|x| x.path == brief.project)
+                && p.has_live_work()
+                && self.master.board.on_pane(i).is_none_or(|j| j.brief.branch != brief.branch)
+        });
+        if !brief.isolated && brief.branch.is_none() {
             self.master_begin_job(id, Ok(None), window, cx);
             return;
         }
-        let (project, title) = (job.brief.project.clone(), job.brief.title.clone());
-        let task = cx.background_spawn(async move { create_session_worktree(&project, &title) });
+        let task = cx.background_spawn(async move {
+            let gist = |e: anyhow::Error| crate::session::one_line(&format!("{e:#}"), 160);
+            match &brief.branch {
+                Some(branch) => go_to_branch(&brief.project, branch, brief.create_branch, busy).map(|_| None),
+                None => create_session_worktree(&brief.project, &brief.title)
+                    .map(Some)
+                    .map_err(|e| format!("la copie isolée n'a pas pu être créée ({})", gist(e))),
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let made = task.await.map(Some).map_err(|e| crate::session::one_line(&format!("{e:#}"), 160));
+            let made = task.await;
             this.update_in(cx, |ws, window, cx| ws.master_begin_job(id, made, window, cx)).ok();
         })
         .detach();
@@ -480,7 +544,7 @@ impl Workspace {
         let wt = match made {
             Ok(wt) => wt,
             Err(e) => {
-                self.master_job_lost(id, format!("la copie isolée n'a pas pu être créée ({e})"), window, cx);
+                self.master_job_lost(id, e, window, cx);
                 return;
             }
         };
@@ -497,9 +561,15 @@ impl Workspace {
         let focus = window.focused(cx);
         pane.update(cx, |p, cx| {
             p.permission = PermissionLevel::AllowAll;
-            p.effort = job.brief.size.effort().into();
-            p.begin_with(job.brief.kind, project, None, wt, None, window, cx);
+            p.effort = job.brief.effort().into();
+            p.begin_with(job.brief.kind, project, None, wt.clone(), job.brief.model.clone(), window, cx);
         });
+        let session = pane.read(cx).conv_gen;
+        let on = wt.is_none().then(|| crate::data::head_branch(&job.brief.project)).flatten();
+        if let Some(job) = self.master.board.get_mut(id) {
+            job.session = Some(session);
+            job.on = on;
+        }
         if let Some(focus) = focus {
             window.focus(&focus, cx);
         }
@@ -509,7 +579,8 @@ impl Workspace {
         }
         self.master.board.apply(id, JobEvent::Began);
         self.master.followed.insert(pane_ix);
-        let prompt = master::with_result_footer(&self.master.board.prompt(id));
+        self.master.latest = Some(pane_ix);
+        let prompt = master::with_result_footer(&self.master.board.prompt(id), job.brief.isolated);
         pane.update(cx, |p, cx| p.autosend(prompt, cx));
         cx.notify();
     }
@@ -519,6 +590,7 @@ impl Workspace {
         let wt = self.master.board.on_pane(pane_ix).and_then(|j| j.worktree.clone());
         self.master.board.release(pane_ix);
         self.master.followed.remove(&pane_ix);
+        self.master.latest.take_if(|p| *p == pane_ix);
         if let Some(wt) = wt {
             // Kept on disk unless everything in it is merged.
             cx.background_spawn(async move {
@@ -544,7 +616,7 @@ impl Workspace {
             return;
         }
         let pane = self.panes[pane_ix].read(cx);
-        if pane.kind.is_none() || pane.worktree.as_ref().map(|w| &w.id) != job.worktree.as_ref().map(|w| &w.id) {
+        if pane.kind.is_none() || job.session != Some(pane.conv_gen) {
             self.master_release_pane(pane_ix, cx);
             self.master_pump(window, cx);
         }
@@ -648,16 +720,17 @@ impl Workspace {
         self.master_report(job.pane, job.brief.title.clone(), settled_briefing(&job), window, cx);
     }
 
-    /// Write `text` in the feed; during a call, say it too at the next quiet moment.
+    /// Write `text` in the chat, where it can be answered; during a call, say it too at the next
+    /// quiet moment.
     fn master_report(&mut self, pane: Option<usize>, title: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.master.in_call() {
-            self.master_push(FeedItem::Event { kind: EventKind::Finished, pane, text: text.clone() }, cx);
-            if settings::current().master_announce {
-                self.master_call_announce(text, window, cx);
-            }
-            return;
+        self.master_push(FeedItem::From { pane, title, text: text.clone() }, cx);
+        if pane.is_some() {
+            self.master.latest = pane;
         }
-        self.master_push(FeedItem::From { pane, title, text }, cx);
+        self.master.news |= !self.master_open;
+        if self.master.in_call() && settings::current().master_announce {
+            self.master_call_announce(text, window, cx);
+        }
     }
 
     // ---- checks -------------------------------------------------------------------------------
@@ -752,6 +825,7 @@ impl Workspace {
                     snippet: job.and_then(|j| j.result.clone()).unwrap_or(s.snippet),
                     state: s.state,
                     isolated: p.worktree.is_some(),
+                    latest: self.master.latest == Some(s.pane),
                     approval_tool: approval_tool.filter(|_| s.state == AttentionState::NeedsApproval),
                     job: job.filter(|j| j.state != JobState::Running).map(|j| j.state.label()),
                 })
@@ -763,7 +837,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{check, check_command, merge, has_test_script, is_repo, neighbours, settle_projects, Checked, KnownProject, DIRTY};
-    use crate::master::{MasterAction, Size};
+    use crate::master::{LaunchOptions, MasterAction, Size};
     use crate::master_jobs::Outcome;
     use agentdeck_core::worktree::{self, Worktree};
     use agentdeck_core::AgentKind;
@@ -797,6 +871,7 @@ mod tests {
             title: "t".into(),
             size: Size::Medium,
             after: None,
+            options: LaunchOptions::default(),
             prompt: "p".into(),
         }
     }
