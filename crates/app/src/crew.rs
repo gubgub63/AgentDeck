@@ -390,7 +390,7 @@ mod tests {
         let member = |i: usize, mood| Member {
             who: Who::Pane(i),
             pane: Some(i),
-            cat: AvatarKind::Ginger,
+            cat: AvatarKind::Mars,
             agent: AgentKind::Claude,
             title: String::new(),
             place: String::new(),

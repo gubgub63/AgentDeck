@@ -1045,7 +1045,7 @@ mod tests {
         Member {
             who: Who::Pane(i),
             pane: Some(i),
-            cat: crate::avatar::AvatarKind::Ginger,
+            cat: crate::avatar::AvatarKind::Mars,
             agent: agentdeck_core::AgentKind::Claude,
             title: format!("Agent {i}"),
             place: String::new(),

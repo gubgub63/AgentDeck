@@ -33,8 +33,8 @@ use crate::workspace::Workspace;
 
 /// Animation key of the Master avatar (sidebar row).
 pub const AVATAR_KEY: &str = "agentdeck:master";
-/// The Master always wears the amber hexagon.
-pub const AVATAR_KIND: AvatarKind = AvatarKind::Royal;
+/// The Master always wears golden Saturn.
+pub const AVATAR_KIND: AvatarKind = AvatarKind::Saturn;
 const SPEECH_POLL_MS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
