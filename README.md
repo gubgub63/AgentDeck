@@ -58,7 +58,7 @@ App state lives under `~/Library/Application Support/AgentDeck/` (`state.json`, 
 ### Git Worktrees, Arena & Diff Audit
 
 - One-click **isolated worktrees** for new chats
-- **Arena** — parallel candidates in worktrees, Diff Compare, **Keep Winner**
+- **Arena** — parallel candidates in worktrees; a read-only judge picks the best, which then takes the good ideas of the others; Diff Compare, **Keep Winner**. The rounds follow the `arena` skill of [pstack](https://github.com/cursor/plugins/tree/main/pstack) by Lauren Tan, and every message sent to a candidate stays readable in its chat
 - Fresh-session Diff Audit (**Interrogate**) — editable review prompt in a new session
 
 ### Changes, Inline Diff Review, Verify Gate & Turn Checkpoint Rewind

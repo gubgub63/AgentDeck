@@ -15,6 +15,7 @@ use crate::master::{self, AgentLine, MasterAction, ProjectLine, ProjectPick};
 use crate::master_jobs::{settled_briefing, Brief, JobEffect, JobEvent, JobId, JobState, Outcome, Start};
 use crate::master_panel::FeedItem;
 use crate::session::SubagentStatus;
+use crate::notify::{self, AppNotifier, Notifier as _};
 use crate::settings;
 use crate::verify;
 use crate::workspace::{create_session_worktree, Workspace};
@@ -181,6 +182,22 @@ fn merge(wt: &Worktree, commit: &str, base: &str) -> Option<Outcome> {
         Ok(Landed::Failed { message }) => blocked(crate::session::one_line(&format!("git a refusé : {message}"), 160)),
         Err(e) => blocked(crate::session::one_line(&format!("git a refusé : {e:#}"), 160)),
     }
+}
+
+/// The last summary the user was notified of. The notification outlives the app, the chat does not.
+fn summary_path() -> Option<PathBuf> {
+    Some(settings::default_path()?.with_file_name("master-summary.md"))
+}
+
+fn save_summary(text: &str) {
+    if let Some(path) = summary_path() {
+        let _ = path.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(path, text);
+    }
+}
+
+pub(crate) fn saved_summary() -> Option<String> {
+    std::fs::read_to_string(summary_path()?).ok().filter(|t| !t.trim().is_empty())
 }
 
 impl Workspace {
@@ -466,11 +483,42 @@ impl Workspace {
         }
         self.master_start_checks(window, cx);
         self.master_tick(cx);
+        self.master_tell_end(cx);
         cx.notify();
     }
 
+    /// The Master reports the end of the current turn of `pane` itself.
+    pub(crate) fn master_tells_end(&self, pane: usize) -> bool {
+        match self.master.board.on_pane(pane) {
+            Some(job) => job.state == JobState::Running,
+            None => self.master.followed.contains(&pane),
+        }
+    }
+
+    /// Nothing left to do: notify a user who is not looking at the Master, with what was done.
+    fn master_tell_end(&mut self, cx: &mut Context<Self>) {
+        if self.master.board.open().next().is_some() || self.master.finished.is_empty() {
+            return;
+        }
+        let ends: Vec<String> = std::mem::take(&mut self.master.finished).into_iter().map(|(_, text)| text).collect();
+        if !settings::notifications_enabled() || !notify::session_unfocused(self.master_on_screen(), self.window_active) {
+            return;
+        }
+        let summary = match ends.as_slice() {
+            // Already the last message of the chat.
+            [one] => one.clone(),
+            _ => {
+                let text = format!("Tout est fini. Voici le résumé :\n\n- {}", ends.join("\n- "));
+                self.master_push(FeedItem::Master { text: text.clone(), tokens: 0, model: None, spoken_ms: None }, cx);
+                text
+            }
+        };
+        save_summary(&summary);
+        AppNotifier(cx).notify(&notify::master_finished_note(&ends.join(" ")));
+    }
+
     /// A pane for a new agent: an empty one, a new one, else the oldest that is hidden and done.
-    fn master_free_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+    pub(crate) fn master_free_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         let board = &self.master.board;
         let taken = |i: usize| board.on_pane(i).is_some_and(|j| j.state.active());
         if let Some(i) = (0..self.panes.len()).find(|i| self.panes[*i].read(cx).kind.is_none() && !taken(*i)) {
@@ -488,7 +536,7 @@ impl Workspace {
     }
 
     /// Close the session of an agent of the Master.
-    fn master_close_agent(&mut self, pane_ix: usize, cx: &mut Context<Self>) {
+    pub(crate) fn master_close_agent(&mut self, pane_ix: usize, cx: &mut Context<Self>) {
         let Some(pane) = self.panes.get(pane_ix).cloned() else { return };
         pane.update(cx, |p, cx| p.close_session(cx));
         self.master_release_pane(pane_ix, cx);
@@ -684,7 +732,9 @@ impl Workspace {
         }
         let Some(line) = self.agent_lines(cx).into_iter().find(|a| a.pane == ix) else { return };
         let text = master::finished_briefing(&line, result.as_deref());
+        self.master.finished.push((None, text.clone()));
         self.master_report(Some(ix), line.title, text, window, cx);
+        self.master_tell_end(cx);
     }
 
     pub(crate) fn master_on_session_failed(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -710,6 +760,8 @@ impl Workspace {
     /// Tell how a job ended.
     fn master_job_settled(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(job) = self.master.board.get(id).cloned() else { return };
+        self.master.finished.retain(|(of, _)| *of != Some(id));
+        self.master.finished.push((Some(id), settled_briefing(&job)));
         // The next part follows in the same breath: one announcement, at the end.
         let goes_on = job.state.succeeded()
             && !matches!(job.state, JobState::ToMerge { .. })

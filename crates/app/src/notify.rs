@@ -1,15 +1,21 @@
 //! Desktop notifications for background sessions.
 //!
 //! Trigger rules, the settings toggle, per-turn deduplication and rate-limiting live
-//! here and are unit-tested. The OS backend is a trait: macOS posts a native
-//! notification, every other target is a no-op so Linux / CI `cargo test` compiles.
+//! here and are unit-tested. The OS backend is a trait, so tests can record what is posted.
 
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::{App, Global, SharedString, SystemNotification};
+
 /// Minimum gap between two notifications for the same pane.
 pub const RATE_LIMIT_MS: u64 = 2_000;
+
+/// Tag of the notification that the Master is done.
+pub const MASTER_TAG: &str = "master";
+/// Longest summary in a notification; the whole of it is in the Master's chat.
+const BODY_MAX: usize = 240;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NotifyKind {
@@ -19,22 +25,15 @@ pub enum NotifyKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
+    /// A newer notification with the same tag takes the place of the older one.
+    pub tag: String,
     pub title: String,
     pub body: String,
 }
 
 /// OS (or fake) backend. Tests record calls; production posts to the desktop.
-pub trait Notifier: Send + Sync {
+pub trait Notifier {
     fn notify(&self, note: &Notification);
-}
-
-/// Drops the notification. Used on Linux and in tests that only check the gate.
-#[cfg(not(target_os = "macos"))]
-pub struct NoopNotifier;
-
-#[cfg(not(target_os = "macos"))]
-impl Notifier for NoopNotifier {
-    fn notify(&self, _note: &Notification) {}
 }
 
 /// Records every posted notification. Shared so a test can inspect after emit.
@@ -58,36 +57,51 @@ impl Notifier for RecordingNotifier {
     }
 }
 
-/// Native macOS banner via `osascript`. Failures are ignored: a missing helper
-/// must never interrupt a session.
-#[cfg(target_os = "macos")]
-pub struct MacNotifier;
+/// Posts in the app's own name, with its icon. macOS only knows an app by its bundle: started
+/// from a bare binary (`cargo run`), nothing is shown.
+pub struct AppNotifier<'a>(pub &'a App);
 
-#[cfg(target_os = "macos")]
-impl Notifier for MacNotifier {
+impl Notifier for AppNotifier<'_> {
     fn notify(&self, note: &Notification) {
-        let title = escape_osascript(&note.title);
-        let body = escape_osascript(&note.body);
-        let script = format!("display notification \"{body}\" with title \"{title}\"");
-        let _ = std::process::Command::new("osascript").arg("-e").arg(script).spawn();
+        self.0.show_system_notification(SystemNotification {
+            tag: note.tag.clone().into(),
+            title: note.title.clone().into(),
+            body: note.body.clone().into(),
+            actions: Vec::new(),
+        });
     }
 }
 
+/// Tag of the notification the user clicked, until the workspace takes it.
+#[derive(Default)]
+pub struct Clicked(pub Option<SharedString>);
+
+impl Global for Clicked {}
+
+/// Hear the clicks. Call it before the window opens: a click can be what started the app.
+pub fn listen(cx: &mut App) {
+    cx.set_global(Clicked::default());
+    cx.on_system_notification_response(|response, cx| cx.set_global(Clicked(Some(response.tag))));
+}
+
+/// Ask for the permission to notify. macOS drops what is posted before the user answered, so
+/// this comes ahead of the first notification.
 #[cfg(target_os = "macos")]
-fn escape_osascript(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ")
-}
-
-/// Production backend for this target.
-pub fn system_notifier() -> Box<dyn Notifier> {
-    #[cfg(target_os = "macos")]
-    {
-        Box::new(MacNotifier)
+pub fn authorize() {
+    use objc2_foundation::NSBundle;
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+    // The framework aborts the process outside of a bundle.
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Box::new(NoopNotifier)
-    }
+    // The service can be slow to answer: not on the UI thread.
+    std::thread::spawn(|| {
+        let done = block2::RcBlock::new(|_, _| {});
+        UNUserNotificationCenter::currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &done,
+        );
+    });
 }
 
 /// A session is unfocused when its pane is not focused, or the window is in the background.
@@ -162,14 +176,26 @@ pub fn emit(
     true
 }
 
-pub fn turn_finished_note(title: &str, snippet: &str) -> Notification {
-    let body = if snippet.is_empty() { "Turn finished.".to_string() } else { snippet.to_string() };
-    Notification { title: format!("{title} finished"), body }
+fn pane_tag(pane: usize) -> String {
+    format!("pane-{pane}")
 }
 
-pub fn approval_note(title: &str, tool: &str) -> Notification {
+pub fn master_finished_note(summary: &str) -> Notification {
+    Notification {
+        tag: MASTER_TAG.into(),
+        title: "Le Master a terminé".into(),
+        body: crate::session::one_line(summary, BODY_MAX),
+    }
+}
+
+pub fn turn_finished_note(pane: usize, title: &str, snippet: &str) -> Notification {
+    let body = if snippet.is_empty() { "Turn finished.".to_string() } else { snippet.to_string() };
+    Notification { tag: pane_tag(pane), title: format!("{title} finished"), body }
+}
+
+pub fn approval_note(pane: usize, title: &str, tool: &str) -> Notification {
     let body = if tool.is_empty() { "Waiting for approval.".to_string() } else { format!("Approve {tool}?") };
-    Notification { title: format!("{title} needs approval"), body }
+    Notification { tag: pane_tag(pane), title: format!("{title} needs approval"), body }
 }
 
 #[cfg(test)]
@@ -177,7 +203,7 @@ mod tests {
     use super::*;
 
     fn note() -> Notification {
-        Notification { title: "AgentDeck".into(), body: "done".into() }
+        Notification { tag: pane_tag(0), title: "AgentDeck".into(), body: "done".into() }
     }
 
     #[test]

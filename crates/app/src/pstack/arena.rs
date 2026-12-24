@@ -1,5 +1,6 @@
 //! Single-CLI-first Arena: one prompt, 2 or 3 isolated worktree candidates, compare, keep winner.
 
+use agentdeck_core::arena::{Verdict, Winner};
 use agentdeck_core::cli::{default_arena_slots_n, selectable_backends, ArenaSlot};
 use agentdeck_core::worktree::DiffStat;
 use agentdeck_core::AgentKind;
@@ -8,6 +9,7 @@ use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::arena_rounds::Round;
 use super::arena_state::{
     can_launch, candidate_label, modal_phase, outside_click_closes_modal, winner_for, ArenaModalPhase,
     INTERROGATE_MODAL_MAX_W, INTERROGATE_SUBTITLE,
@@ -26,6 +28,14 @@ pub struct ArenaLive {
     pub branches: Vec<String>,
     pub notice: Option<String>,
     pub diffs: Vec<String>,
+    pub round: Round,
+    /// The last turn of each candidate ended well.
+    pub finished: Vec<bool>,
+    pub verdict: Option<Verdict>,
+    /// Hidden pane of the judge while it works.
+    pub judge: Option<usize>,
+    /// The next step, about to be taken. Dropped with the run.
+    pub task: Option<Task<()>>,
 }
 
 impl ArenaLive {
@@ -37,6 +47,29 @@ impl ArenaLive {
             branches,
             notice: None,
             diffs: vec![String::new(); count],
+            round: Round::Building,
+            finished: vec![false; count],
+            verdict: None,
+            judge: None,
+            task: None,
+        }
+    }
+
+    /// The candidate to keep, once nothing changes in it any more.
+    pub fn best(&self) -> Option<Winner> {
+        self.verdict.as_ref().filter(|_| self.round == Round::Done).map(|v| v.base)
+    }
+
+    /// Where the contest is, in one line. Nothing while the candidates work.
+    pub fn progress(&self) -> Option<String> {
+        let verdict = self.verdict.as_ref();
+        match &self.round {
+            Round::Building => None,
+            Round::Judging { .. } => Some("Un juge compare les résultats…".into()),
+            Round::Grafting { .. } => {
+                verdict.map(|v| format!("{} l'emporte et reprend les bonnes idées des autres…", v.base.label()))
+            }
+            Round::Done => verdict.map(|v| format!("{} l'emporte. {}", v.base.label(), v.why).trim_end().to_string()),
         }
     }
 }
@@ -63,6 +96,7 @@ pub fn status_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElem
     let status = live.status.clone();
     let notice = live.notice.clone();
     let compare = live.compare;
+    let best = live.best();
     let mut bar = div()
         .id("arena-bar")
         .h_flex()
@@ -80,12 +114,13 @@ pub fn status_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElem
         let stat = stats.get(ix).cloned().unwrap_or_default();
         bar = bar.child(slot_chip(candidate_label(ix), &st, &stat));
     }
-    bar = bar.child(div().flex_1()).children(notice.map(|n| {
+    let progress = div().flex_1().min_w_0().truncate().text_size(px(theme::TEXT_TINY)).text_color(theme::text_muted());
+    bar = bar.child(progress.children(live.progress())).children(notice.map(|n| {
         div().max_w(px(280.)).truncate().text_size(px(theme::TEXT_TINY)).text_color(theme::amber()).child(n)
     }));
     bar = bar.child(compare_pill(compare, cx));
     for ix in 0..count {
-        if let Some(pill) = keep_pill(ix, cx) {
+        if let Some(pill) = keep_pill(ix, best, cx) {
             bar = bar.child(pill);
         }
     }
@@ -102,10 +137,10 @@ fn compare_pill(compare: bool, cx: &mut Context<Workspace>) -> impl IntoElement 
         .child("Comparer les diffs")
 }
 
-fn keep_pill(ix: usize, cx: &mut Context<Workspace>) -> Option<impl IntoElement> {
+fn keep_pill(ix: usize, best: Option<Winner>, cx: &mut Context<Workspace>) -> Option<impl IntoElement> {
     let winner = winner_for(ix)?;
     Some(
-        ui::pill_button(("arena-keep", ix), false)
+        ui::pill_button(("arena-keep", ix), best == Some(winner))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.keep_arena_winner(winner, window, cx)))
             .child(format!("Garder {}", winner.label())),
     )
@@ -247,7 +282,10 @@ fn setup_body(ws: &Workspace, live: bool, cx: &mut Context<Workspace>) -> impl I
     let body = div().id("arena-setup-body").v_flex().gap_5().px_5().pt_3().pb_5().flex_1().min_h_0().overflow_y_scroll();
     if live {
         let notice = ws.arena_live.as_ref().and_then(|l| l.notice.clone());
+        let progress = ws.arena_live.as_ref().and_then(|l| l.progress());
         body.child(live_task_preview(ws)).child(live_cards(ws, cx)).children(
+            progress.map(|p| div().text_size(px(theme::TEXT_UI)).child(p)),
+        ).children(
             notice.map(|n| div().text_size(px(theme::TEXT_SMALL)).text_color(theme::amber()).child(n)),
         )
     } else {
@@ -302,7 +340,7 @@ fn setup_candidates(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEle
             div()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .child("Chaque candidat travaille dans sa propre worktree Git, à partir du même commit."),
+                .child("Chaque candidat travaille dans sa propre worktree Git, à partir du même commit. Un juge compare ensuite les résultats, et le meilleur reprend les bonnes idées des autres."),
         )
 }
 
@@ -438,7 +476,7 @@ fn live_candidate_card(ws: &Workspace, ix: usize, cx: &mut Context<Workspace>) -
         .p_3()
         .child(live_card_header(label, kind, &status))
         .child(live_card_meta(&branch, &stat))
-        .child(live_card_actions(ix, cx))
+        .child(live_card_actions(ix, live.and_then(|l| l.best()), cx))
         .into_any_element()
 }
 
@@ -467,7 +505,7 @@ fn live_card_meta(branch: &str, stat: &DiffStat) -> impl IntoElement {
         .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(files))
 }
 
-fn live_card_actions(ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn live_card_actions(ix: usize, best: Option<Winner>, cx: &mut Context<Workspace>) -> impl IntoElement {
     div()
         .h_flex()
         .items_center()
@@ -480,7 +518,9 @@ fn live_card_actions(ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement
         )
         .child(div().flex_1())
         .children(winner_for(ix).map(|winner| {
-            ui::primary_button(("arena-keep-card", ix), "Garder", true)
+            let id = ("arena-keep-card", ix);
+            // Once the judge spoke, only its choice stands out.
+            if best.is_none_or(|b| b == winner) { ui::primary_button(id, "Garder", true) } else { ui::outline_button(id, "Garder") }
                 .on_click(cx.listener(move |this, _, window, cx| this.keep_arena_winner(winner, window, cx)))
         }))
 }

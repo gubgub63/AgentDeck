@@ -132,6 +132,8 @@ pub struct MasterState {
     pub(crate) latest: Option<usize>,
     /// An agent reported while the Master was closed.
     pub(crate) news: bool,
+    /// How each piece of work ended since the Master last had nothing left to do.
+    pub(crate) finished: Vec<(Option<JobId>, String)>,
     /// Hang up as soon as the current reply was heard.
     pub(crate) hang_up_next: bool,
     /// The last exchanges, oldest first.
@@ -220,6 +222,24 @@ impl Workspace {
         } else {
             self.master.popover_open = false;
         }
+        cx.notify();
+    }
+
+    /// Open the page on the summary of the last finished work.
+    pub(crate) fn master_show_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The app was closed since: the chat is gone, the summary is not.
+        if self.master.feed.is_empty()
+            && let Some(summary) = master_run::saved_summary()
+        {
+            self.master_push(FeedItem::Master { text: summary, tokens: 0, model: None, spoken_ms: None }, cx);
+        }
+        if !self.master_open {
+            self.toggle_master(window, cx);
+        }
+        self.settings_open = false;
+        self.mission_control = false;
+        self.master.away = false;
+        self.master.unseen = false;
         cx.notify();
     }
 
@@ -990,17 +1010,25 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
     let page_h = f32::from(window.bounds().size.height);
     let wide = page_w >= CREW_MIN_PAGE;
     let show_panel = wide && !members.is_empty() && !m.crew_hidden;
-    let welcome = m.feed.is_empty() && members.is_empty();
-    if show_panel || welcome {
+    // The Master and its cats are always on the page: beside the thread with the cards of the
+    // agents, filling an empty thread, or in a band above it.
+    let welcome = m.feed.is_empty() && !show_panel;
+    let band = !m.feed.is_empty() && !show_panel;
+    let welcome_h = (page_h * 0.4).clamp(220., 380.);
+    {
         let phase = match m.status {
             MasterStatus::Thinking => Some(Phase::Thinking),
             MasterStatus::Speaking => Some(Phase::Writing),
             _ => m.pending_proposal().map(|_| Phase::Waiting),
         };
-        let (crew, pose, open) = (if welcome { ws.crew_guests() } else { crew::on_stage(&members) }, ws.avatar_pose(AVATAR_KEY), m.crew_open.clone());
+        let (crew, pose, open) = (if members.is_empty() { ws.crew_guests() } else { crew::on_stage(&members) }, ws.avatar_pose(AVATAR_KEY), m.crew_open.clone());
         let now = cx.background_executor().now();
         ws.crew_stage.update(cx, |s, _| {
-            s.around(None, false);
+            s.around(None, welcome && welcome_h < 345.);
+            if !show_panel {
+                let width = page_w.min(theme::CONTENT_MAX_W) - 48.;
+                s.alone(band.then_some(width), if band { crew_view::BAND_H } else { welcome_h });
+            }
             s.sync(crew, phase, pose, open, now);
         });
     }
@@ -1099,7 +1127,7 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
         );
 
     let feed: AnyElement = if m.feed.is_empty() {
-        empty_state(ws, welcome.then_some(page_h), cx).into_any_element()
+        empty_state(ws, welcome.then_some(welcome_h), cx).into_any_element()
     } else {
         if !m.away {
             m.scroll.scroll_to_bottom();
@@ -1154,7 +1182,19 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
         .min_w_0()
         .h_full()
         .v_flex()
-        .when(!wide && !members.is_empty(), |d| d.child(crew_view::strip(&members, cx)))
+        .when(band, |d| {
+            d.child(
+                div()
+                    .debug_selector(|| "crew-band".into())
+                    .flex_none()
+                    .w_full()
+                    .h_flex()
+                    .justify_center()
+                    .border_b_1()
+                    .border_color(theme::border_faint())
+                    .child(ws.crew_stage.clone()),
+            )
+        })
         .child(
             div()
                 .relative()
@@ -1203,7 +1243,7 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
         .into_any_element()
 }
 
-/// `stage`: height of the page when nobody works yet; the projects then gather around the Master.
+/// `stage`: height of the stage, when it is not in the panel beside.
 fn empty_state(ws: &Workspace, stage: Option<f32>, cx: &mut Context<Workspace>) -> impl IntoElement {
     let examples = [
         ("wrench", theme::blue(), "Corrige le bug de connexion et ajoute un mode sombre"),
@@ -1237,7 +1277,7 @@ fn empty_state(ws: &Workspace, stage: Option<f32>, cx: &mut Context<Workspace>) 
             .child(icon("arrow-up-right").size_3p5().flex_none().text_color(theme::text_faint()))
     });
     let top = match stage {
-        Some(page_h) => div().flex_none().w_full().max_w(px(560.)).h(px((page_h * 0.4).clamp(220., 380.))).child(ws.crew_stage.clone()).into_any_element(),
+        Some(height) => div().flex_none().w_full().max_w(px(560.)).h(px(height)).child(ws.crew_stage.clone()).into_any_element(),
         None => avatar::render_at(AVATAR_KIND, ws.avatar_pose(AVATAR_KEY), AvatarCue::None, 64.).into_any_element(),
     };
     div()
@@ -1361,7 +1401,10 @@ fn agent_message(ws: &Workspace, ix: usize, pane: Option<usize>, title: &str, te
 /// Text of item `ix` with its formatting, selectable.
 fn formatted(ws: &Workspace, ix: usize, text: &str) -> AnyElement {
     match ws.master.texts.get(&ix) {
-        Some(state) => crate::messages::markdown_block(state.clone()),
+        Some(state) => {
+            let folder = ws.selected.and_then(|i| ws.projects.get(i)).map(|e| e.project.path.clone());
+            crate::messages::markdown_block(state.clone(), folder)
+        }
         None => div().w_full().text_size(px(theme::TEXT_CHAT)).line_height(relative(theme::LINE_CHAT)).child(text.to_string()).into_any_element(),
     }
 }

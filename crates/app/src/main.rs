@@ -34,6 +34,7 @@ mod master_panel;
 mod master_run;
 #[cfg(test)]
 mod master_trial;
+mod media_viewer;
 mod messages;
 mod mission;
 mod notify;
@@ -101,6 +102,11 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
+        notify::listen(cx);
+        #[cfg(target_os = "macos")]
+        if settings::notifications_enabled() {
+            notify::authorize();
+        }
 
         cx.bind_keys([
             KeyBinding::new("cmd-1", FocusPane1, None),

@@ -73,7 +73,7 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// One Arena slot: backend + optional model. Prompt is shared and verbatim.
+/// One Arena slot: backend + optional model. The task is the same for all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArenaSlot {
     pub kind: AgentKind,

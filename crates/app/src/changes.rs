@@ -163,7 +163,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .hover(|d| d.bg(theme::bg_hover()))
                         .on_click(cx.listener({
                             let path = path.clone();
-                            move |this, _, _, cx| this.select_change(path.clone(), cx)
+                            move |this, _, window, cx| this.open_change(path.clone(), window, cx)
                         }))
                         .child(icon(if open { "chevron-down" } else { "chevron-right" }).size_3().text_color(theme::text_faint()))
                         .child(ui::badge(file.status.badge(), status_color(file.status)))

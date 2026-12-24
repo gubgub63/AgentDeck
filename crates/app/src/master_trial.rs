@@ -8,6 +8,7 @@
 //! - The Master's replies are given in advance, in order (`Bench::replies`).
 //! - The prompt of an agent names what the fake agent does: `do:NAME` runs the shell script given
 //!   to `Bench::agent` in the agent's folder; `do:wait` works until it is interrupted.
+//! - The judge of an Arena answers with the file `verdict`; what it was asked is in `judge.log`.
 //! - A project's check is `sh check.sh` when that file exists.
 
 use std::cell::Cell;
@@ -16,6 +17,7 @@ use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use agentdeck_core::arena::Winner;
 use agentdeck_core::AgentKind;
 use gpui_kit::{point, px, size, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use serde_json::json;
@@ -25,6 +27,7 @@ use crate::call::{CallPhase, Speaker};
 use crate::listen::Ear;
 use crate::master_jobs::JobState;
 use crate::master_panel::FeedItem;
+use crate::pstack::arena_rounds::Round;
 use crate::settings::{self, Settings};
 use crate::workspace::Workspace;
 
@@ -54,6 +57,9 @@ fi
 name=
 while IFS= read -r line; do
   case "$line" in
+    *'"type":"user"'*'You are the judge of an arena'*)
+      printf '%s\n' "$line" >> "$T/judge.log"
+      if [ -f "$T/verdict" ]; then cat "$T/verdict"; echo '{"type":"result","subtype":"success","is_error":false}'; else exit 1; fi;;
     *'"type":"user"'*)
       new=$(printf '%s' "$line" | sed -n 's/.*do:\([a-z]*\).*/\1/p')
       if [ -n "$new" ]; then name=$new; step=$name; else step=$name.again; fi
@@ -101,8 +107,7 @@ fn run_apart(name: &str) {
     }
     script(&dir.join("bin/claude"), FAKE_CLAUDE);
     script(&dir.join("bin/say"), FAKE_SAY);
-    // Notifications and links go nowhere.
-    script(&dir.join("bin/osascript"), "#!/bin/sh\n");
+    // Links go nowhere.
     script(&dir.join("bin/open"), "#!/bin/sh\n");
     for repo in ["alpha", "beta", "gamma"] {
         new_repo(&dir.join("repos").join(repo), repo != "gamma");
@@ -192,6 +197,8 @@ impl Bench {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(cx);
+            crate::notify::listen(cx);
+            cx.set_app_identity("dev.agentdeck.app", "AgentDeck");
         });
         let (ws, cx) = cx.add_window_view(Workspace::new);
         let bench = Self { dir, ws, cx, replies: Cell::new(0) };
@@ -454,15 +461,16 @@ fn the_crew_shows_each_agent_and_can_stop_it() {
         assert_eq!(states[1], JobState::Stopped);
         assert_ne!(states[0], JobState::Stopped);
 
-        // Hidden on demand, and reduced to one line when there is no room.
+        // Hidden on demand, or when there is no room: everyone stays in the band above the thread.
         let toggle = b.cx.debug_bounds("master-crew").expect("a way to hide the crew");
         b.cx.simulate_click(toggle.center(), Modifiers::default());
         b.step();
         assert!(b.cx.debug_bounds("crew-panel").is_none());
+        assert!(b.cx.debug_bounds("crew-band").is_some());
         b.cx.simulate_resize(size(px(1000.), px(700.)));
         b.step();
         assert!(b.cx.debug_bounds("crew-panel").is_none());
-        assert!(b.cx.debug_bounds("crew-strip").is_some());
+        assert!(b.cx.debug_bounds("crew-band").is_some());
     });
 }
 
@@ -625,6 +633,43 @@ fn the_voice_can_be_cut_with_a_click() {
         assert!(!b.read(|ws| ws.master_is_speaking()));
         assert!(b.read(|ws| ws.master.call.as_ref().unwrap().pending_merge.is_none()));
         assert!(b.read(|ws| ws.master.call.as_ref().unwrap().transcript.last().unwrap().interrupted));
+    });
+}
+
+/// The Master and its cats stay on the page once there are messages: the projects at first, then
+/// the agents, whose chat opens with a click.
+#[test]
+fn the_crew_stays_above_the_conversation() {
+    trial("the_crew_stays_above_the_conversation", |b| {
+        b.cx.simulate_resize(size(px(1000.), px(800.)));
+        b.step();
+        assert!(b.cx.debug_bounds("crew-band").is_none(), "the full stage fills an empty page");
+        assert!(b.cx.debug_bounds("crew-guest-alpha").is_some());
+        b.say("fais le point");
+        for _ in 0..80 {
+            b.step();
+        }
+        let band = b.cx.debug_bounds("crew-band").expect("the band");
+        let inside = |b: &mut Bench, name: &'static str| {
+            let cat = b.cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not on screen"));
+            assert!(cat.top() >= band.top() && cat.bottom() <= band.bottom(), "{name}: {cat:?} in {band:?}");
+            cat
+        };
+        inside(b, "crew-guest-alpha");
+        assert!(b.cx.debug_bounds("master-feed").unwrap().top() >= band.bottom());
+
+        b.reply("Je lance.", json!([launch("a", "alpha", "Longue tâche", "wait"), launch("b", "beta", "Autre tâche", "wait")]));
+        b.say("Lance les deux dans alpha et beta");
+        b.until("both at work", |b| b.log("turns.log").len() == 2);
+        for _ in 0..80 {
+            b.step();
+        }
+        assert!(b.cx.debug_bounds("crew-panel").is_none(), "no room for the panel");
+        inside(b, "crew-node-1");
+        let two = inside(b, "crew-node-2");
+        b.cx.simulate_click(two.center(), Modifiers::default());
+        b.step();
+        assert!(b.read(|ws| !ws.master_open && ws.focused == 1));
     });
 }
 
@@ -821,6 +866,68 @@ fn hanging_up_by_voice_leaves_the_news_in_the_chat() {
     });
 }
 
+/// One notification when all the work is over, none for each agent; a click opens the Master on
+/// the summary, even in an app started again since.
+#[test]
+fn the_end_is_notified_and_a_click_opens_the_summary() {
+    trial("the_end_is_notified_and_a_click_opens_the_summary", |b| {
+        let click = |b: &mut Bench| {
+            let tag = b.cx.delivered_system_notifications().last().expect("a notification").tag.clone();
+            b.cx.simulate_system_notification_response(gpui_kit::SystemNotificationResponse { tag, action_id: None });
+            b.step();
+        };
+        let wait = "while [ ! -f \"$AGENTDECK_TRIAL_DIR/go\" ]; do sleep 0.05; done";
+        b.agent("one", wait);
+        b.agent("two", "true");
+        b.reply("Je lance.", json!([launch("a", "alpha", "Première", "one"), launch("b", "beta", "Seconde", "two")]));
+        b.say("Lance les deux dans alpha et beta");
+        b.until("the second to end", |b| b.states().get(1) == Some(&JobState::Done));
+        // The user is elsewhere in the app when the first one ends too.
+        b.ws.update_in(b.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        assert!(b.cx.shown_system_notifications().is_empty(), "the first one is still at work");
+        std::fs::write(b.dir.join("go"), "").unwrap();
+        b.settle(2);
+        let shown = b.cx.shown_system_notifications();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].title, "Le Master a terminé");
+        assert!(shown[0].body.contains("Travail de one livré.") && shown[0].body.contains("Travail de two livré."), "{shown:?}");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.open_settings(window, cx));
+        click(b);
+        assert!(b.read(|ws| ws.master_on_screen()));
+        let summary = b.read(|ws| match ws.master.feed.last() {
+            Some(FeedItem::Master { text, .. }) => text.clone(),
+            other => panic!("no summary: {other:?}"),
+        });
+        assert!(summary.contains("Travail de one livré.") && summary.contains("Travail de two livré."), "{summary}");
+
+        // In front of the Master, there is nothing to notify.
+        b.agent("three", "true");
+        b.reply("Je lance.", json!([launch("c", "alpha", "Troisième", "three")]));
+        b.say("Encore une dans alpha");
+        b.settle(3);
+        assert_eq!(b.cx.shown_system_notifications().len(), 1);
+
+        // With another app in front, there is.
+        b.cx.deactivate_window();
+        b.agent("four", "true");
+        b.reply("Je lance.", json!([launch("d", "alpha", "Quatrième", "four")]));
+        b.say("Et une dernière dans alpha");
+        b.settle(4);
+        let shown = b.cx.shown_system_notifications();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[1].body.contains("Travail de four livré."));
+
+        // The app was closed since: the click starts it with an empty chat.
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.master.feed.clear();
+        });
+        click(b);
+        assert!(b.read(|ws| ws.master_on_screen()));
+        assert!(b.feed_has("Travail de four livré."));
+    });
+}
+
 /// Details stay closed until they are asked for, close again, and never move the reader. The blue
 /// dot is for what finished out of sight.
 #[test]
@@ -906,5 +1013,157 @@ fn tool_details_open_and_close() {
         b.ws.update_in(b.cx, |ws, window, cx| ws.toggle_master(window, cx));
         b.step();
         assert!(!unread(b), "closing the Master shows the chat again");
+    });
+}
+
+impl Bench {
+    /// Launch an Arena in alpha the way the sheet does.
+    fn arena(&mut self, task: &str, count: usize) {
+        let project = self.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        self.ws.update_in(self.cx, |ws, window, cx| {
+            ws.select(project, cx);
+            ws.open_arena_setup(window, cx);
+            ws.set_arena_candidate_count(count, cx);
+            ws.arena_prompt.update(cx, |s, cx| s.set_value(task.to_string(), window, cx));
+            ws.start_arena(window, cx);
+        });
+        assert_eq!(self.read(|ws| ws.arena_setup_error.clone()), None);
+    }
+
+    fn verdict(&self, text: &str) {
+        let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}});
+        std::fs::write(self.dir.join("verdict"), format!("{line}\n")).unwrap();
+    }
+
+    fn arena_done(&mut self) {
+        self.until("the arena to end", |b| b.read(|ws| ws.arena_live.as_ref().is_some_and(|l| l.round == Round::Done)));
+    }
+
+    fn arena_says(&self) -> (Option<String>, Option<String>) {
+        self.read(|ws| ws.arena_live.as_ref().map(|l| (l.progress(), l.notice.clone())).unwrap())
+    }
+}
+
+/// Same task for all, a judge out of sight, the ideas of the loser ported into the base, and the
+/// result on the branch after one click.
+#[test]
+fn an_arena_keeps_the_best_result_improved_by_the_others() {
+    trial("an_arena_keeps_the_best_result_improved_by_the_others", |b| {
+        b.agent("race", "case \"$(git branch --show-current)\" in *arena-a*) echo a > a.txt;; *) echo b > b.txt;; esac");
+        b.agent("race.again", "echo 'idea of a' >> b.txt");
+        b.verdict("Critères...\n\nBASE: B\nWHY: Plus simple.\nGRAFT A: the idea in a.txt");
+        b.arena("do:race", 2);
+        b.arena_done();
+        // Codex is there but does not answer: the agent of the candidates judges instead.
+        let judged = b.log("judge.log").join("\n");
+        assert_eq!(b.log("judge.log").len(), 1);
+        for part in ["# Candidate A", "+a", "# Candidate B", "+b", "Fini."] {
+            assert!(judged.contains(part), "{part}: {judged}");
+        }
+        assert_eq!(b.log("turns.log"), ["race", "race", "race.again"]);
+        assert_eq!(b.arena_says(), (Some("B l'emporte. Plus simple.".into()), None));
+        assert_eq!(b.read(|ws| ws.arena_live.as_ref().unwrap().best()), Some(Winner::B));
+        assert!(b.read(|ws| ws.arena_live.as_ref().unwrap().judge.is_none()), "the judge is gone");
+        assert_eq!(b.commits("alpha"), 1, "nothing lands without a click");
+
+        // What was sent is in the chats, the task first.
+        let said = b.ws.read_with(&*b.cx, |ws, cx| format!("{:?}", ws.panes[1].read(cx).transcript.items));
+        assert!(said.contains("do:race\\n\\n---\\nArena: 2 agents") && said.contains("From A: the idea in a.txt"), "{said}");
+
+        b.ws.update_in(b.cx, |ws, window, cx| ws.keep_arena_winner(Winner::B, window, cx));
+        b.step();
+        assert_eq!(std::fs::read_to_string(b.repo("alpha").join("b.txt")).unwrap(), "b\nidea of a\n");
+        assert!(!b.repo("alpha").join("a.txt").exists());
+        assert!(b.read(|ws| ws.arena_run.is_none() && ws.arena_live.is_none()));
+    });
+}
+
+/// A candidate that dies is left out, and a judge that does not answer leaves the choice open.
+#[test]
+fn an_arena_survives_a_lost_candidate_and_a_silent_judge() {
+    trial("an_arena_survives_a_lost_candidate_and_a_silent_judge", |b| {
+        b.agent("race", "case \"$(git branch --show-current)\" in *arena-c*) kill $PPID;; *) echo done > done.txt;; esac");
+        b.arena("do:race", 3);
+        b.arena_done();
+        assert!(!b.log("judge.log").join("\n").contains("# Candidate C"));
+        assert_eq!(b.arena_says(), (None, Some("Le juge n'a pas tranché : compare les diffs et choisis.".into())));
+        assert_eq!(b.read(|ws| ws.arena_live.as_ref().unwrap().best()), None);
+        b.ws.update_in(b.cx, |ws, window, cx| ws.close_arena(window, cx));
+
+        // Alone at the finish: no judge to pay for.
+        let asked = b.log("judge.log").len();
+        b.agent("race", "case \"$(git branch --show-current)\" in *arena-a*) echo a > a.txt;; *) kill $PPID;; esac");
+        b.arena("do:race", 2);
+        b.arena_done();
+        assert_eq!(b.log("judge.log").len(), asked);
+        assert_eq!(b.arena_says(), (Some("A l'emporte. Seul candidat arrivé au bout.".into()), Some("Sans résultat : B".into())));
+    });
+}
+
+/// Closing the Arena while the judge works stops everything.
+#[test]
+fn closing_an_arena_stops_its_judge() {
+    trial("closing_an_arena_stops_its_judge", |b| {
+        b.agent("race", "echo x > x.txt");
+        // The judge never ends its turn.
+        script(&b.dir.join("bin/cat"), "#!/bin/sh\ncase \"$1\" in */verdict) sleep 5;; *) exec /bin/cat \"$@\";; esac\n");
+        b.verdict("BASE: A");
+        b.arena("do:race", 2);
+        b.until("the judge", |b| !b.log("judge.log").is_empty());
+        b.ws.update_in(b.cx, |ws, window, cx| ws.close_arena(window, cx));
+        for _ in 0..120 {
+            b.step();
+        }
+        let open = b.ws.read_with(&*b.cx, |ws, cx| ws.panes.iter().filter(|p| p.read(cx).kind.is_some()).count());
+        assert_eq!(open, 0);
+        assert!(b.read(|ws| ws.arena_live.is_none() && ws.master.lent.is_empty()));
+        assert_eq!(git(&b.repo("alpha"), &["worktree", "list"]).lines().count(), 1);
+    });
+}
+
+/// Images and videos open over the window, never in another app.
+#[test]
+fn images_and_videos_open_in_the_app() {
+    trial("images_and_videos_open_in_the_app", |b| {
+        script(&b.dir.join("bin/open"), "#!/bin/sh\necho \"$*\" >> \"$AGENTDECK_TRIAL_DIR/open.log\"\n");
+        let repo = b.repo("alpha");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/AgentDeck-1024.png"), repo.join("shot.png")).unwrap();
+        std::fs::write(repo.join("clip.mp4"), "not a real video").unwrap();
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.until("the chat", |b| b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_cwd().is_some()));
+        b.ws.update_in(b.cx, |ws, _, cx| {
+            let pane = ws.panes[ws.focused].clone();
+            pane.update(cx, |p, cx| p.autosend("Regarde shot.png et clip.mp4".into(), cx));
+        });
+        for media in ["chat-media-0", "chat-media-1"] {
+            let start = Instant::now();
+            while b.cx.debug_bounds(media).is_none() {
+                assert!(start.elapsed() < PATIENCE, "{media} is not in the chat");
+                b.step();
+            }
+            assert!(b.cx.debug_bounds("media-viewer").is_none());
+            // The image takes its size once it is loaded.
+            for _ in 0..20 {
+                b.step();
+            }
+            let thumb = b.cx.debug_bounds(media).unwrap();
+            b.cx.simulate_click(thumb.center(), Modifiers::default());
+            b.step();
+            assert!(b.cx.debug_bounds("media-viewer").is_some(), "{media} did not open");
+            // One closed by the button, the other by the keyboard.
+            if media == "chat-media-0" {
+                let close = b.cx.debug_bounds("media-close").unwrap();
+                b.cx.simulate_click(close.center(), Modifiers::default());
+            } else {
+                b.cx.simulate_keystrokes("escape");
+            }
+            b.step();
+            assert!(b.cx.debug_bounds("media-viewer").is_none(), "{media} did not close");
+        }
+        assert!(b.log("open.log").is_empty());
     });
 }

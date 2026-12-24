@@ -2343,6 +2343,7 @@ impl ChatPane {
         let image_chips = (!self.pending_images.is_empty()).then(|| {
             div().w_full().h_flex().flex_wrap().gap_1().children(self.pending_images.iter().enumerate().map(|(i, img)| {
                 let name = img.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let path = img.path.clone();
                 div()
                     .h_flex()
                     .items_center()
@@ -2357,8 +2358,18 @@ impl ChatPane {
                     .border_color(theme::border())
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(theme::text_muted())
-                    .child(icon("image").size_3().flex_none())
-                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .id(("image-chip-open", self.index * 1_000 + i))
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| crate::media_viewer::open(&path, window, cx))
+                            .child(icon("image").size_3().flex_none())
+                            .child(div().min_w_0().truncate().child(name)),
+                    )
                     .child(
                         div()
                             .id(("image-chip-remove", self.index * 1_000 + i))

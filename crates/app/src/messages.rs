@@ -1,6 +1,7 @@
 //! Transcript rendering: virtualized list, cached markdown, tool steps, approval cards.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use agentdeck_core::ApprovalDecision;
@@ -450,7 +451,8 @@ impl TranscriptView {
                     if is_reply {
                         pane_ent.update(cx, |p, cx| p.render_reply_cached(item_ix, state, cx))
                     } else {
-                        markdown_block(state)
+                        let cwd = p.session_cwd();
+                        markdown_block(state, cwd)
                     }
                 } else {
                     pane_ent.update(cx, |p, cx| p.render_item_plain(item_ix, cx))
@@ -474,8 +476,9 @@ impl TranscriptView {
     }
 
     fn render_stream(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let cwd = self.pane.upgrade().and_then(|p| p.read(cx).session_cwd());
         if let Some(state) = &self.stream {
-            markdown_view(state.clone(), true)
+            markdown_view(state.clone(), true, cwd)
         } else {
             let text = self.stream_text.clone();
             if text.is_empty() {
@@ -483,18 +486,30 @@ impl TranscriptView {
             } else {
                 let state = cx.new(|cx| TextViewState::markdown(&text, cx).selectable(true));
                 self.stream = Some(state.clone());
-                markdown_view(state, true)
+                markdown_view(state, true, cwd)
             }
         }
     }
 }
 
-pub(crate) fn markdown_block(state: Entity<TextViewState>) -> AnyElement {
-    markdown_view(state, false)
+/// `cwd` is the folder that relative links start from.
+pub(crate) fn markdown_block(state: Entity<TextViewState>, cwd: Option<PathBuf>) -> AnyElement {
+    markdown_view(state, false, cwd)
+}
+
+/// Images and videos open in the app, everything else where macOS wants.
+fn open_link(url: &str, event: &ClickEvent, cwd: Option<&Path>, window: &mut Window, cx: &mut App) {
+    if event.is_right_click() {
+        return;
+    }
+    match crate::images::link_target(url, cwd) {
+        Some(path) => crate::media_viewer::open(&path, window, cx),
+        None => cx.open_url(url),
+    }
 }
 
 /// Assistant prose. `streaming` fades new words in (off under reduced motion).
-fn markdown_view(state: Entity<TextViewState>, streaming: bool) -> AnyElement {
+fn markdown_view(state: Entity<TextViewState>, streaming: bool, cwd: Option<PathBuf>) -> AnyElement {
     div()
         .w_full()
         .text_size(px(theme::TEXT_CHAT))
@@ -505,6 +520,7 @@ fn markdown_view(state: Entity<TextViewState>, streaming: bool) -> AnyElement {
                 .style(markdown_style())
                 .inline_code_style(inline_code_style())
                 .code_block_actions(|block, _, _| code_block_corner(block.lang(), block.code()))
+                .on_link_click(move |url, event, window, cx| open_link(url, event, cwd.as_deref(), window, cx))
                 .stream_fade(streaming)
                 .selectable(true),
         )
@@ -691,7 +707,7 @@ impl ChatPane {
         div()
             .v_flex()
             .gap_1p5()
-            .child(markdown_block(state))
+            .child(markdown_block(state, self.session_cwd()))
             .children(thumbs)
             .child(actions)
             .children(card.map(|c| div().pt_2().child(c)))

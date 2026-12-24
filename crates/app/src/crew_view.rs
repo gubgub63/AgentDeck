@@ -32,6 +32,15 @@ const DISC: f32 = 52.;
 const MASTER_DISC: f32 = 92.;
 const NODE_W: f32 = 104.;
 
+/// Height of the band the stage becomes above a conversation.
+pub const BAND_H: f32 = 120.;
+const BAND_DISC: f32 = 40.;
+const BAND_MASTER_DISC: f32 = 66.;
+/// Middle of the discs, from the top of the band.
+const BAND_CENTER: f32 = 48.;
+/// Kept free on each side of the Master.
+const BAND_HUB: f32 = 50.;
+
 /// The cat's own gold: the accent of the Master page.
 pub fn gold() -> Hsla {
     rgb(if theme::is_dark() { 0xF2BE4B } else { 0xB97A0A }).into()
@@ -99,6 +108,17 @@ pub fn side_seat(i: usize, n: usize) -> (f32, f32) {
     (if right { 0.5 + x } else { 0.5 - x }, CENTER_Y + 0.36 * y)
 }
 
+/// Room of one member in a band `width` wide with `n` of them.
+fn band_slot(n: usize, width: f32) -> f32 {
+    ((width / 2. - BAND_HUB) / n.div_ceil(2).max(1) as f32).min(96.)
+}
+
+/// Place of member `i` of `n` in the band: one line, the first ones next to the Master.
+fn band_seat(i: usize, n: usize, width: f32) -> (f32, f32) {
+    let x = (BAND_HUB + band_slot(n, width) * ((i / 2) as f32 + 0.5)) / width;
+    (if i % 2 == 0 { 0.5 + x } else { 0.5 - x }, BAND_CENTER / BAND_H)
+}
+
 pub type Pt = (f32, f32);
 
 /// Curve from the Master to an agent, without the parts under their discs.
@@ -117,6 +137,11 @@ fn link(from: Pt, to: Pt, r_from: f32, r_to: f32, bend: f32) -> Vec<Pt> {
         })
         .filter(|p| dist(*p, from) > r_from && dist(*p, to) > r_to)
         .collect()
+}
+
+/// The parts of `pts` that `hidden` leaves in view.
+fn visible(pts: &[Pt], hidden: impl Fn(Pt) -> bool) -> Vec<Vec<Pt>> {
+    pts.split(|p| hidden(*p)).filter(|run| run.len() > 1).map(<[Pt]>::to_vec).collect()
 }
 
 /// Point at `t` in `[0, 1]` along `pts`.
@@ -223,6 +248,25 @@ pub struct CrewStage {
     tight: bool,
     /// During a call: radius of the voice orb, drawn by the call page in place of the Master.
     orb: Option<f32>,
+    /// Width of the band above a conversation; `None` for the full stage.
+    band: Option<f32>,
+    /// No cards beside the stage: a click opens the chat of the agent.
+    jump: bool,
+    /// Height to reach, and the one shown. Only the band sets its own height.
+    height: f32,
+    shown_h: f32,
+    /// From the full stage (0) to the band (1), and the height of the Master on it.
+    low: f32,
+    center: f32,
+}
+
+/// Sizes of the moment, between the full stage and the band.
+#[derive(Clone, Copy)]
+struct Look {
+    center: f32,
+    disc: f32,
+    master: f32,
+    band: bool,
 }
 
 impl CrewStage {
@@ -232,6 +276,12 @@ impl CrewStage {
             nodes: Vec::new(),
             tight: false,
             orb: None,
+            band: None,
+            jump: false,
+            height: 0.,
+            shown_h: 0.,
+            low: 0.,
+            center: CENTER_Y,
             phase: None,
             pose: AvatarPose::default(),
             master_color: None,
@@ -256,6 +306,21 @@ impl CrewStage {
         }
         self.orb = orb;
         self.tight = tight;
+        self.band = None;
+        self.jump = false;
+    }
+
+    /// After [`Self::around`], on a page without the panel: the full stage, or a band of that
+    /// width. Going from one to the other is a movement, not a cut.
+    pub fn alone(&mut self, band: Option<f32>, height: f32) {
+        self.band = band;
+        self.height = height;
+        self.jump = true;
+    }
+
+    fn look(&self) -> Look {
+        let l = |a: f32, b: f32| a + (b - a) * self.low;
+        Look { center: self.center, disc: l(DISC, BAND_DISC), master: l(MASTER_DISC, BAND_MASTER_DISC), band: self.band.is_some() }
     }
 
     /// Called while the page renders, so it must not notify.
@@ -279,7 +344,7 @@ impl CrewStage {
                     let color = m.mood.color();
                     let born = now + Duration::from_secs_f32(STAGGER_SECS * arrivals as f32);
                     arrivals += 1;
-                    self.nodes.push(Node { member: m, x: 0.5, y: 0.47, scale: 0.0, color, born, leaving: false, burst: None });
+                    self.nodes.push(Node { member: m, x: 0.5, y: self.center, scale: 0.0, color, born, leaving: false, burst: None });
                 }
             }
         }
@@ -292,6 +357,8 @@ impl CrewStage {
     /// Bring everyone closer to their place. True while someone still moves.
     fn step(&mut self, now: Instant, still: bool) -> bool {
         let dt = self.last.map(|l| now.saturating_duration_since(l).as_secs_f32()).unwrap_or(0.0).min(0.1);
+        // Just opened: the page is already in place, only the crew walks in.
+        let placed = self.last.is_none() || still;
         self.last = Some(now);
         let k = if still { 1.0 } else { 1.0 - (-dt / EASE_SECS).exp() };
         let mut moving = false;
@@ -303,11 +370,26 @@ impl CrewStage {
                 moving = true;
             }
         };
+        let (low, center) = if self.band.is_some() { (1.0, BAND_CENTER / BAND_H) } else { (0.0, CENTER_Y) };
+        if placed {
+            (self.low, self.center, self.shown_h) = (low, center, self.height);
+        }
+        go(&mut self.low, low, 0.004);
+        go(&mut self.center, center, 0.001);
+        if self.band.is_some() {
+            go(&mut self.shown_h, self.height, 0.5);
+        } else {
+            self.shown_h = self.height;
+        }
         let seats = self.nodes.iter().filter(|n| !n.leaving).count();
         let mut i = 0;
         for n in &mut self.nodes {
             if !n.leaving {
-                let (x, y) = if self.orb.is_some() { side_seat(i, seats) } else { seat(i, seats) };
+                let (x, y) = match self.band {
+                    Some(width) => band_seat(i, seats, width),
+                    None if self.orb.is_some() => side_seat(i, seats),
+                    None => seat(i, seats),
+                };
                 i += 1;
                 if still || now >= n.born {
                     go(&mut n.x, x, 0.001);
@@ -340,7 +422,9 @@ impl CrewStage {
         let m = &n.member;
         let project = matches!(m.who, Who::Project(_));
         let s = n.scale;
-        let disc = DISC * (0.35 + 0.65 * s);
+        let disc = self.look().disc * (0.35 + 0.65 * s);
+        let node_w = self.band.map_or(NODE_W, |w| band_slot(self.nodes.iter().filter(|n| !n.leaving).count(), w) - 8.);
+        let jump = m.pane.filter(|_| self.jump);
         let selected = self.selected.as_ref() == Some(&m.who);
         let live = m.mood.live();
         let pose = match m.mood.phase() {
@@ -363,9 +447,9 @@ impl CrewStage {
             .absolute()
             .left(relative(n.x))
             .top(relative(y))
-            .ml(px(-NODE_W / 2.))
+            .ml(px(-node_w / 2.))
             .mt(px(-disc / 2.))
-            .w(px(NODE_W))
+            .w(px(node_w))
             .v_flex()
             .items_center()
             // Its helpers turn around the disc: the name stays clear of them.
@@ -373,7 +457,15 @@ impl CrewStage {
             .opacity(s)
             .cursor_pointer()
             .on_click(move |_, window, cx| {
-                workspace.update(cx, |ws, cx| ws.crew_pick(who.clone(), window, cx)).ok();
+                workspace
+                    .update(cx, |ws, cx| match jump {
+                        Some(pane) => {
+                            ws.master_open = false;
+                            ws.jump_to_pane(pane, window, cx);
+                        }
+                        None => ws.crew_pick(who.clone(), window, cx),
+                    })
+                    .ok();
             })
             .child(
                 div()
@@ -446,16 +538,16 @@ fn seed(who: &Who) -> f32 {
     (avatar::fnv1a64(format!("{who:?}").as_bytes()) % 1000) as f32 / 1000.0
 }
 
-fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], orb: Option<f32>, master: Hsla, master_live: bool, t: f32, window: &mut Window) {
+fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], look: Look, orb: Option<f32>, master: Hsla, master_live: bool, t: f32, window: &mut Window) {
     let o = bounds.origin;
     let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let abs = |p: Pt| (p.0 * w, p.1 * h);
-    let center = abs((0.5, CENTER_Y));
-    let hub = orb.map(|r| r * 2.0).unwrap_or(MASTER_DISC / 2. + 8.);
+    let center = abs((0.5, look.center));
+    let hub = orb.map(|r| r * 2.0).unwrap_or(look.master / 2. + 8.);
     let faint = theme::text_faint();
 
     // The orbit everyone sits on.
-    if !dots.is_empty() && orb.is_none() {
+    if !dots.is_empty() && orb.is_none() && !look.band {
         let orbit: Vec<Pt> = (0..=96)
             .map(|i| {
                 let (s, c) = (2.0 * PI * i as f32 / 96.0).sin_cos();
@@ -467,15 +559,35 @@ fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], orb: Option<f32>, master: H
 
     for d in dots {
         let at = abs(d.at);
-        let r = DISC / 2. * d.scale;
-        let line = link(center, at, hub, r + 9., if d.ix % 2 == 0 { 0.14 } else { -0.14 });
+        let r = look.disc / 2. * d.scale;
+        let bend = if look.band {
+            // Above the line of cats, higher for those further away; names are below.
+            let dx = at.0 - center.0;
+            let slots = (dx.abs() - BAND_HUB).max(0.) / look.disc;
+            -dx.signum() * 2. * (10. + 5. * slots).min(34.) / dx.abs().max(1.)
+        } else if d.ix % 2 == 0 {
+            0.14
+        } else {
+            -0.14
+        };
+        let line = link(center, at, hub, r + 9., bend);
+        // In the band, links pass behind the cats on their way.
+        let hidden = |p: Pt| {
+            look.band
+                && dots.iter().any(|o| {
+                    let c = abs(o.at);
+                    o.ix != d.ix && (p.0 - c.0).hypot(p.1 - c.1) < look.disc / 2. * o.scale + 8.
+                })
+        };
         let live = d.mood.live();
         let quiet = matches!(d.mood, Mood::Queued | Mood::Waiting | Mood::Stopped | Mood::Idle);
         let strength = if live { 0.42 } else { 0.24 } * d.scale;
-        if quiet {
-            dotted(&line, o, 2.2, 6.0, d.color.opacity((strength * 1.6).min(1.0)), window);
-        } else {
-            stroke(&line, o, if live { 1.8 } else { 1.2 }, d.color.opacity(strength), window);
+        for part in visible(&line, hidden) {
+            if quiet {
+                dotted(&part, o, 2.2, 6.0, d.color.opacity((strength * 1.6).min(1.0)), window);
+            } else {
+                stroke(&part, o, if live { 1.8 } else { 1.2 }, d.color.opacity(strength), window);
+            }
         }
         // Orders go out, work comes back.
         if live && d.mood != Mood::Waiting {
@@ -489,7 +601,7 @@ fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], orb: Option<f32>, master: H
                     }
                     // Fades in and out at both ends of the way.
                     let fade = (x * 6.0).min((1.0 - x) * 6.0).min(1.0) * (1.0 - tail as f32 / 7.0);
-                    if let Some(p) = along(&line, if out { x } else { 1.0 - x }) {
+                    if let Some(p) = along(&line, if out { x } else { 1.0 - x }).filter(|p| !hidden(*p)) {
                         spot(p, 2.6 - tail as f32 * 0.25, o, d.color.opacity(fade * d.scale), window);
                     }
                 }
@@ -529,12 +641,13 @@ fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], orb: Option<f32>, master: H
         return;
     }
     // The Master: a quiet ring, and waves leaving it while it thinks or speaks.
-    let r = MASTER_DISC / 2. + 3.;
+    let r = look.master / 2. + 3.;
+    let reach = if look.band { 12. } else { 26. };
     ring(center, r, o, 1.5, master.opacity(0.45), window);
     if master_live {
         for wave in 0..3 {
             let x = (t * 0.45 + wave as f32 / 3.0).rem_euclid(1.0);
-            ring(center, r + 26. * x, o, 1.5, master.opacity(0.45 * (1.0 - x)), window);
+            ring(center, r + reach * x, o, 1.5, master.opacity(0.45 * (1.0 - x)), window);
         }
     }
 }
@@ -580,31 +693,35 @@ impl Render for CrewStage {
         let master = self.master_color.unwrap_or_else(gold);
         let master_live = self.phase.is_some_and(Phase::is_live);
         let orb = self.orb;
+        let look = self.look();
         let pose = match self.phase {
             Some(p) => face_pose(p, t / working::cycle(p).as_secs_f32()),
             None => self.pose,
         };
         div()
             .relative()
-            .size_full()
-            .child(canvas(|_, _, _| {}, move |b, _, window, _| paint_stage(b, &dots, orb, master, master_live, t, window)).absolute().inset_0())
+            .map(|d| match self.band {
+                Some(width) => d.flex_none().w(px(width)).h(px(self.shown_h)),
+                None => d.size_full(),
+            })
+            .child(canvas(|_, _, _| {}, move |b, _, window, _| paint_stage(b, &dots, look, orb, master, master_live, t, window)).absolute().inset_0())
             .when(orb.is_none(), |d| {
                 d.child(
 
                 div()
                     .absolute()
                     .left(relative(0.5))
-                    .top(relative(CENTER_Y))
-                    .ml(px(-MASTER_DISC / 2.))
-                    .mt(px(-MASTER_DISC / 2.))
-                    .size(px(MASTER_DISC))
+                    .top(relative(look.center))
+                    .ml(px(-look.master / 2.))
+                    .mt(px(-look.master / 2.))
+                    .size(px(look.master))
                     .rounded_full()
                     .h_flex()
                     .items_center()
                     .justify_center()
                     .bg(master.opacity(0.16))
                     .shadow(glow(master.opacity(0.32), 44.))
-                    .child(avatar::render_at(AVATAR_KIND, pose, AvatarCue::None, 66.)),
+                    .child(avatar::render_at(AVATAR_KIND, pose, AvatarCue::None, look.master * 0.72)),
                 )
             })
             .children(nodes)
@@ -1036,7 +1153,7 @@ pub fn tile(glyph: &str, color: Hsla) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{along, link, seat, tally, CrewStage};
+    use super::{along, band_seat, band_slot, link, seat, tally, visible, CrewStage, BAND_H};
     use crate::crew::{Member, Mood, Who, Work};
     use gpui_kit::WeakEntity;
     use std::time::{Duration, Instant};
@@ -1072,6 +1189,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_band_holds_everyone_in_one_line() {
+        for width in [430., 712.] {
+            for n in 1..=crate::crew::STAGE_MAX {
+                let slot = band_slot(n, width);
+                assert!(slot > super::BAND_DISC, "{n} in {width}: {slot}");
+                let mut xs: Vec<_> = (0..n).map(|i| band_seat(i, n, width).0 * width).collect();
+                xs.sort_by(f32::total_cmp);
+                assert!(xs[0] >= slot / 2. - 0.1 && xs[n - 1] <= width - slot / 2. + 0.1, "{n} in {width}: {xs:?}");
+                assert!(xs.windows(2).all(|w| w[1] - w[0] >= slot - 0.1), "{n} in {width}: {xs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_passes_behind_a_disc() {
+        let line: Vec<_> = (0..=10).map(|x| (x as f32, 0.)).collect();
+        let parts = visible(&line, |p| (4.0..=6.0).contains(&p.0));
+        assert_eq!(parts, [line[..4].to_vec(), line[7..].to_vec()]);
+    }
+
+    /// The first message turns the full stage into the band, step by step.
+    #[test]
+    fn the_stage_shrinks_into_the_band() {
+        let mut stage = CrewStage::new(WeakEntity::new_invalid());
+        let mut now = Instant::now();
+        let mut frame = |stage: &mut CrewStage, band: Option<f32>, height: f32| {
+            stage.around(None, false);
+            stage.alone(band, height);
+            stage.sync(vec![member(0, Mood::Idle)], None, crate::avatar::AvatarPose::default(), None, now);
+            now += Duration::from_millis(16);
+            stage.step(now, false)
+        };
+        while frame(&mut stage, None, 360.) {}
+        assert!(frame(&mut stage, Some(700.), BAND_H));
+        assert!(stage.shown_h > BAND_H && stage.shown_h < 360.);
+        let mut frames = 0;
+        while frame(&mut stage, Some(700.), BAND_H) {
+            frames += 1;
+            assert!(frames < 200, "never settles");
+        }
+        assert_eq!((stage.shown_h, stage.low), (BAND_H, 1.0));
+        assert_eq!((stage.nodes[0].x, stage.nodes[0].y), band_seat(0, 1, 700.));
+        // Opened on a conversation: the band is there at once.
+        stage.reset();
+        frame(&mut stage, Some(700.), BAND_H);
+        assert_eq!(stage.shown_h, BAND_H);
     }
 
     #[test]

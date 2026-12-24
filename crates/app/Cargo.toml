@@ -27,3 +27,7 @@ gpui-kit = { version = "1.0.0", features = ["test-support"] }
 speech = "0.10"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNUserNotificationCenter"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"

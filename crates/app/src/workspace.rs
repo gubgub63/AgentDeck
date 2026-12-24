@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
-use agentdeck_core::arena::{ArenaRun, Winner};
+use agentdeck_core::arena::{candidate_prompt, ArenaRun, Winner};
 use agentdeck_core::cli::{installed_clis, ArenaSlot};
 use agentdeck_core::interrogate;
 use agentdeck_core::worktree::{self, ApplyMode, ApplyResult, Worktree};
@@ -32,7 +32,8 @@ use crate::data;
 use crate::git;
 use crate::history::{self, ConversationBoard};
 use crate::palette::{self, PaletteItem};
-use crate::notify::{self, NotifyGate, NotifyKind, Notifier};
+use crate::media_viewer::{self, MediaViewer};
+use crate::notify::{self, AppNotifier, NotifyGate, NotifyKind};
 use crate::pstack::arena::{self as arena_ui, ArenaLive};
 use crate::master_panel::{self, MasterState};
 use crate::settings::{self, Settings, UserBubbleColor};
@@ -117,6 +118,7 @@ pub struct Workspace {
     verify_generation: u64,
     verify_armed: bool,
     sidebar_before_changes: Option<bool>,
+    media_viewer: Entity<MediaViewer>,
     pub palette_open: bool,
     pub palette_query: Entity<InputState>,
     pub palette_sel: usize,
@@ -142,9 +144,8 @@ pub struct Workspace {
     /// True between `TurnBegan` and `TurnFinished` so send + backend start share one turn id.
     turn_armed: Vec<bool>,
     notify_gate: NotifyGate,
-    notifier: Box<dyn Notifier>,
     /// Last known window activation; background windows count as unfocused.
-    window_active: bool,
+    pub(crate) window_active: bool,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
     /// Arena setup overlay.
@@ -180,6 +181,7 @@ impl Workspace {
         let pane = cx.new(|cx| ChatPane::new(i, usage, window, cx));
         let changed = cx.observe_in(&pane, window, move |this, _, window, cx| {
             this.master_pane_changed(i, window, cx);
+            this.arena_advance(window, cx);
             cx.notify();
         });
         let events = cx.subscribe_in(&pane, window, move |this, pane, ev: &PaneEvent, window, cx| match ev {
@@ -204,6 +206,7 @@ impl Workspace {
             PaneEvent::OpenChanges(path) => this.open_changes_on(path.clone(), cx),
             PaneEvent::GitDirty => this.reload_changes(cx),
             PaneEvent::UserTurn => this.arm_verify(cx),
+            PaneEvent::TurnCompleted if this.is_arena_judge(i) => {}
             PaneEvent::TurnCompleted => {
                 // The turn's file changes are known now: refresh the stored summary.
                 this.remember_pane_conversation(pane, cx);
@@ -222,10 +225,16 @@ impl Workspace {
             PaneEvent::ToggleChanges => this.toggle_changes(cx),
             PaneEvent::TurnBegan => this.on_turn_began(i, cx),
             PaneEvent::TurnFinished { is_error } => {
+                if this.arena_on_turn_finished(i, *is_error, window, cx) {
+                    return;
+                }
                 this.on_turn_finished(i, *is_error, cx);
                 this.master_on_turn_finished(i, *is_error, window, cx);
             }
             PaneEvent::ApprovalNeeded { tool } => {
+                if this.arena_on_approval(i, tool, cx) {
+                    return;
+                }
                 this.on_approval_needed(i, tool, cx);
                 this.master_on_approval(i, tool, window, cx);
             }
@@ -378,6 +387,7 @@ impl Workspace {
             verify_generation: 0,
             verify_armed: false,
             sidebar_before_changes: None,
+            media_viewer: MediaViewer::new(cx),
             palette_open: false,
             palette_query,
             palette_sel: 0,
@@ -395,7 +405,6 @@ impl Workspace {
             done_unread: vec![false; crate::tiles::MAX_PANES],
             turn_armed: vec![false; crate::tiles::MAX_PANES],
             notify_gate: NotifyGate::new(),
-            notifier: notify::system_notifier(),
             window_active: true,
             focus_handle: cx.focus_handle(),
             _subs: subs,
@@ -421,6 +430,10 @@ impl Workspace {
         };
         ws.apply_focus(cx);
         ws.load_projects(cx);
+        let clicked = cx.observe_global_in::<notify::Clicked>(window, |ws, window, cx| ws.open_clicked(window, cx));
+        ws._subs.push(clicked);
+        // The click that started the app.
+        cx.defer_in(window, |ws, window, cx| ws.open_clicked(window, cx));
         // Limits: now, then every 5 minutes, or sooner when a window reset is due.
         cx.spawn(async move |this, cx| {
             loop {
@@ -493,6 +506,10 @@ impl Workspace {
     }
 
     fn remember_pane_conversation(&mut self, pane: &Entity<ChatPane>, cx: &mut Context<Self>) {
+        // The judge of an Arena is not a conversation of the user.
+        if self.is_arena_judge(pane.read(cx).index) {
+            return;
+        }
         let Some(conv) = pane.read(cx).conversation_record() else { return };
         if let Some(store) = self.store.as_mut() {
             data::store_upsert_conversation(store, conv);
@@ -933,7 +950,7 @@ impl Workspace {
                 slot.kind = kind;
             }
         }
-        let run = match ArenaRun::start(&project.path, &store, prompt.clone(), slots.clone()) {
+        let run = match ArenaRun::start(&project.path, &store, prompt.as_str(), slots.clone()) {
             Ok(r) => r,
             Err(e) => {
                 self.arena_setup_error = Some(format!("Impossible de lancer l'Arena : {e:#}"));
@@ -945,6 +962,7 @@ impl Workspace {
         self.arena_setup_error = None;
         let layout = Layout::row(0..count);
         self.set_layout(layout, cx);
+        let brief = candidate_prompt(&prompt, count);
         for i in 0..count {
             let pane = self.panes[i].clone();
             let wt = run.worktrees[i].clone();
@@ -952,7 +970,7 @@ impl Workspace {
             self.master_release_pane(i, cx);
             pane.update(cx, |p, cx| {
                 p.begin_with(slot.kind, project.clone(), None, Some(wt), slot.model.clone(), window, cx);
-                p.autosend(prompt.clone(), cx);
+                p.autosend(brief.clone(), cx);
             });
         }
         let branches = run.worktrees.iter().map(|w| w.branch.clone()).collect();
@@ -1019,6 +1037,7 @@ impl Workspace {
                     history::winner_id(&pane_ids, winner_ix).and_then(|id| self.conversation_by_id(&id))
                 });
                 let candidate_ids = history::candidate_ids(&pane_ids);
+                self.arena_close_judge(cx);
                 for pane in self.panes.iter().take(count) {
                     pane.update(cx, |p, cx| p.close_session(cx));
                 }
@@ -1083,6 +1102,7 @@ impl Workspace {
     }
 
     pub fn close_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.arena_close_judge(cx);
         let count = self.arena_run.as_ref().map(|r| r.candidate_count()).unwrap_or(2);
         if let Some(run) = self.arena_run.take() {
             let _ = run.cleanup_both();
@@ -1096,7 +1116,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn refresh_arena_stats(&mut self, cx: &App) {
+    pub(crate) fn refresh_arena_stats(&mut self, cx: &App) {
         let Some(run) = self.arena_run.as_ref() else { return };
         let stats = run.diff_stats().unwrap_or_else(|_| vec![Default::default(); run.candidate_count()]);
         let status: Vec<String> = (0..run.candidate_count())
@@ -1454,6 +1474,11 @@ impl Workspace {
             && !(self.mission_control || self.master_open || self.settings_open)
     }
 
+    /// The Master page is what the window shows.
+    pub(crate) fn master_on_screen(&self) -> bool {
+        self.master_open && !self.settings_open
+    }
+
     /// The turn of pane `ix` ended and the user has not looked at it yet.
     pub(crate) fn is_unread(&self, ix: usize) -> bool {
         self.done_unread.get(ix).copied().unwrap_or(false)
@@ -1485,18 +1510,37 @@ impl Workspace {
             let p = self.panes[ix].read(cx);
             (p.title(), p.last_snippet())
         };
+        // The Master tells the end of its own work, once all of it is over.
+        if self.master_tells_end(ix) {
+            cx.notify();
+            return;
+        }
         notify::emit(
             &mut self.notify_gate,
-            self.notifier.as_ref(),
+            &AppNotifier(cx),
             settings::notifications_enabled(),
             focused,
             self.window_active,
             ix,
             NotifyKind::TurnFinished,
             crate::usage::now_ms().max(0) as u64,
-            notify::turn_finished_note(&title, &snippet),
+            notify::turn_finished_note(ix, &title, &snippet),
         );
         cx.notify();
+    }
+
+    /// The user clicked a notification: the Master's opens the summary of its work.
+    fn open_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tag = cx.try_global::<notify::Clicked>().and_then(|c| c.0.clone());
+        if tag.is_none() {
+            return;
+        }
+        cx.set_global(notify::Clicked::default());
+        cx.activate(true);
+        window.activate_window();
+        if tag.as_deref() == Some(notify::MASTER_TAG) {
+            self.master_show_summary(window, cx);
+        }
     }
 
     fn on_approval_needed(&mut self, ix: usize, tool: &str, cx: &mut Context<Self>) {
@@ -1507,14 +1551,14 @@ impl Workspace {
         let title = self.panes[ix].read(cx).title();
         notify::emit(
             &mut self.notify_gate,
-            self.notifier.as_ref(),
+            &AppNotifier(cx),
             settings::notifications_enabled(),
             focused,
             self.window_active,
             ix,
             NotifyKind::ApprovalRequested,
             crate::usage::now_ms().max(0) as u64,
-            notify::approval_note(&title, tool),
+            notify::approval_note(ix, &title, tool),
         );
         cx.notify();
     }
@@ -1875,6 +1919,17 @@ impl Workspace {
     }
 
     /// Click on a file row: fold or unfold its diff.
+    /// A click on a changed file: an image or a video has no diff to read, it opens in the viewer.
+    pub fn open_change(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let file = self.focused_session_cwd(cx).map(|cwd| cwd.join(&path)).filter(|f| {
+            f.is_file() && media_viewer::kind_of(f).is_some() && f.extension().is_some_and(|e| !e.eq_ignore_ascii_case("svg"))
+        });
+        match file {
+            Some(file) => media_viewer::open(&file, window, cx),
+            None => self.select_change(path, cx),
+        }
+    }
+
     pub fn select_change(&mut self, path: String, cx: &mut Context<Self>) {
         self.changes.revert_armed = None;
         self.changes.selected = Some(path.clone());
@@ -2475,5 +2530,6 @@ impl Render for Workspace {
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))
             .children(arena_ui::setup_overlay(self, cx))
             .children(arena_ui::interrogate_overlay(self, cx))
+            .child(self.media_viewer.clone())
     }
 }

@@ -165,7 +165,7 @@ pub struct Transcript {
     /// Claude Code subagents spawned in this session (`Agent` / `Task`).
     pub subagents: Vec<Subagent>,
     /// True between `TurnStarted` and `TurnCompleted`.
-    turn_open: bool,
+    pub(crate) turn_open: bool,
 }
 
 /// Lifecycle of one Claude Code subagent inside a session.

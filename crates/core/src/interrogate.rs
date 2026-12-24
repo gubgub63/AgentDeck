@@ -74,7 +74,7 @@ pub fn audit_prompt_for(cwd: &Path, base: &str) -> Result<String> {
     Ok(build_audit_prompt(&stat_text, &unified))
 }
 
-fn truncate_block(text: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_block(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
