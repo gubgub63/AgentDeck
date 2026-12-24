@@ -30,6 +30,7 @@ mod logos;
 mod master;
 mod master_call;
 mod master_jobs;
+mod master_memory;
 mod master_panel;
 mod master_run;
 #[cfg(test)]

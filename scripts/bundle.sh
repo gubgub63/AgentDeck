@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 PROFILE=debug
 if [ "$1" = "--release" ]; then PROFILE=release; cargo build -p agentdeck-app --release; else cargo build -p agentdeck-app; fi
 APP=target/AgentDeck.app
+# A number of its own for each build: macOS caches app icons, and builds that all look the same
+# may keep an outdated one in notifications.
+BUILD="$(date +%Y.%m%d.%H%M%S)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "target/$PROFILE/agentdeck" "$APP/Contents/MacOS/agentdeck"
@@ -17,6 +20,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>agentdeck</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>$BUILD</string>
   <key>CFBundleIconFile</key><string>AgentDeck</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>

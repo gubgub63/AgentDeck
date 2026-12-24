@@ -183,7 +183,7 @@ fn pane_tag(pane: usize) -> String {
 pub fn master_finished_note(summary: &str) -> Notification {
     Notification {
         tag: MASTER_TAG.into(),
-        title: "Le Master a terminé".into(),
+        title: if summary.starts_with(crate::master::TODO) { "Le Master a besoin de toi" } else { "Le Master a terminé" }.into(),
         body: crate::session::one_line(summary, BODY_MAX),
     }
 }

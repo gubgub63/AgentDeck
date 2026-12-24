@@ -45,7 +45,8 @@ esac
 case "$*" in *--permission-prompt-tool*) ;; *) exit;; esac
 printf '%s|%s\n' "$PWD" "$*" >> "$T/agents.log"
 finish() {
-  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Fini.\nRESULT: Travail de '"$name"' livré."}]}}'
+  action=$(cat "$T/actions/$step" 2>/dev/null)
+  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Fini.\n'"$action"'RESULT: Travail de '"$name"' livré."}]}}'
   echo '{"type":"result","subtype":"success","is_error":false}'
 }
 # With a `sessions` file, chats have an id like in real life, and nothing is ever saved: Claude
@@ -102,7 +103,7 @@ fn run_apart(name: &str) {
     let dir = std::env::temp_dir().join(format!("agentdeck-trial-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
-    for sub in ["bin", "home", "replies", "scripts", "repos"] {
+    for sub in ["bin", "home", "replies", "scripts", "actions", "repos"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     script(&dir.join("bin/claude"), FAKE_CLAUDE);
@@ -201,11 +202,21 @@ impl Bench {
             cx.set_app_identity("dev.agentdeck.app", "AgentDeck");
         });
         let (ws, cx) = cx.add_window_view(Workspace::new);
-        let bench = Self { dir, ws, cx, replies: Cell::new(0) };
-        bench.ws.update_in(bench.cx, |ws, window, cx| ws.toggle_master(window, cx));
-        let mut bench = bench;
-        bench.until("the neighbour projects", |b| b.read(|ws| ws.master.neighbours.len() >= 2));
+        let mut bench = Self { dir, ws, cx, replies: Cell::new(0) };
+        bench.open_master();
         bench
+    }
+
+    fn open_master(&mut self) {
+        self.ws.update_in(self.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        self.until("the neighbour projects", |b| b.read(|ws| ws.master.neighbours.len() >= 2));
+    }
+
+    /// The app starts again: a new workspace, that only knows what is on disk.
+    fn restart(&mut self) {
+        let cx: &'static mut TestAppContext = Box::leak(Box::new((**self.cx).clone()));
+        (self.ws, self.cx) = cx.add_window_view(Workspace::new);
+        self.open_master();
     }
 
     /// What the Master will answer to its next model request.
@@ -221,6 +232,11 @@ impl Bench {
     /// What the fake agent does for `do:NAME`; `NAME.again` when it is sent back to work.
     fn agent(&self, name: &str, shell: &str) {
         std::fs::write(self.dir.join("scripts").join(name), shell).unwrap();
+    }
+
+    /// What the fake agent tells the user to do at the end of `do:NAME`.
+    fn asks(&self, name: &str, action: &str) {
+        std::fs::write(self.dir.join("actions").join(name), format!("ACTION: {action}\\n")).unwrap();
     }
 
     /// Type in the Master's field and send.
@@ -925,6 +941,116 @@ fn the_end_is_notified_and_a_click_opens_the_summary() {
         click(b);
         assert!(b.read(|ws| ws.master_on_screen()));
         assert!(b.feed_has("Travail de four livré."));
+    });
+}
+
+/// An agent said the user had to allow notifications, and they only learned it by asking.
+#[test]
+fn what_the_user_must_do_is_told_unasked() {
+    trial("what_the_user_must_do_is_told_unasked", |b| {
+        let told = |b: &Bench, action: &str| {
+            b.read(|ws| {
+                let of = |i: &&FeedItem| matches!(i, FeedItem::From { text, .. } if text.starts_with("À faire de ton côté") && text.contains(action));
+                ws.master.feed.iter().filter(of).count()
+            })
+        };
+        let wait = |file: &str| format!("while [ ! -f \"$AGENTDECK_TRIAL_DIR/{file}\" ]; do sleep 0.05; done");
+
+        // In front of the Master: written in the chat, with no question and no model call.
+        b.asks("one", "Autorise les notifications dans Réglages.");
+        b.reply("Je lance.", json!([launch("a", "alpha", "Notifications", "one")]));
+        b.say("Vérifie les notifications dans alpha");
+        b.settle(1);
+        assert_eq!(told(b, "Autorise les notifications dans Réglages."), 1);
+        assert_eq!(b.model_calls(), 1);
+
+        // The user wrote to the agent meanwhile: its report is not lost with the turn it ended.
+        b.agent("two", &wait("two"));
+        b.asks("two", "Connecte-toi à npm.");
+        b.reply("Je lance.", json!([launch("b", "alpha", "Publication", "two")]));
+        b.say("Prépare la publication dans alpha");
+        b.until("the second at work", |b| b.log("turns.log").contains(&"two".to_string()));
+        let pane = b.read(|ws| ws.master.board.jobs()[1].pane.unwrap());
+        b.say(&format!("@{} ajoute aussi la doc", pane + 1));
+        b.step();
+        std::fs::write(b.dir.join("two"), "").unwrap();
+        b.until("the follow-up", |b| b.log("turns.log").contains(&"two.again".to_string()));
+        b.settle(2);
+        assert_eq!(told(b, "Connecte-toi à npm."), 1);
+
+        // Sent back by a red check: the first report still counts.
+        b.agent("three", "touch red");
+        b.agent("three.again", "rm red; echo ok > ok.txt");
+        b.asks("three", "Redémarre l'app.");
+        b.reply("Je lance.", json!([isolated("c", "alpha", "Correctif", "three")]));
+        b.say("Corrige alpha dans une copie");
+        assert_eq!(b.settle(3)[2], merged());
+        assert_eq!(told(b, "Redémarre l'app."), 1);
+
+        // Elsewhere, several ends: it opens the notification, before the work that needs nothing.
+        b.ws.update_in(b.cx, |ws, window, cx| ws.toggle_master(window, cx));
+        b.agent("five", &wait("five"));
+        b.asks("five", "Choisis le logo.");
+        b.reply("Je lance.", json!([launch("d", "alpha", "Simple", "four"), launch("e", "alpha", "Logo", "five")]));
+        b.say("Lance les deux");
+        b.until("the simple one to end", |b| b.states().get(3) == Some(&JobState::Done));
+        std::fs::write(b.dir.join("five"), "").unwrap();
+        b.settle(5);
+        let note = b.cx.shown_system_notifications().last().expect("a notification").clone();
+        assert_eq!(note.title, "Le Master a besoin de toi");
+        assert!(note.body.starts_with("À faire de ton côté : Choisis le logo."), "{note:?}");
+        assert!(b.read(|ws| ws.master.news));
+
+        // It outlives the app: the Master knows it when asked later.
+        b.restart();
+        b.reply("Choisis le logo.", json!([]));
+        b.say("Il me reste quoi à faire ?");
+        b.until("the reply", |b| b.feed_has("Choisis le logo."));
+        let asked = b.log("master.log").join("\n");
+        assert!(asked.rsplit("PROJECTS:").next().unwrap().contains("À faire de ton côté : Choisis le logo."));
+    });
+}
+
+/// In a call it is said, even by the first part of a chain, whose end is otherwise kept quiet.
+#[test]
+fn what_the_user_must_do_is_said_in_a_call() {
+    trial("what_the_user_must_do_is_said_in_a_call", |b| {
+        b.ws.update_in(b.cx, |ws, window, cx| ws.start_master_call(window, cx));
+        b.until("the call to listen", |b| b.read(|ws| ws.master.call_phase()) == Some(CallPhase::Listening));
+        b.asks("one", "Autorise le micro.");
+        let mut next = launch("b", "beta", "Suite", "two");
+        next["after"] = json!("a");
+        b.reply("Je lance.", json!([launch("a", "alpha", "Micro", "one"), next]));
+        b.say("Vérifie le micro dans alpha, puis la suite dans beta");
+        b.until("the action to be said", |b| b.spoken().contains("À faire de ton côté : Autorise le micro."));
+        b.settle(2);
+        b.until("the end to be said", |b| b.spoken().contains("Travail de two livré."));
+        assert_eq!(b.spoken().matches("Autorise le micro").count(), 1, "{}", b.spoken());
+    });
+}
+
+/// Closing the app used to wipe all the Master knew of its own work.
+#[test]
+fn the_master_remembers_its_work_after_a_restart() {
+    trial("the_master_remembers_its_work_after_a_restart", |b| {
+        b.agent("one", "true");
+        b.reply("Je corrige le login.", json!([launch("a", "alpha", "Corrige login", "one")]));
+        b.say("Corrige le login dans alpha");
+        assert_eq!(b.settle(1), [JobState::Done]);
+
+        b.restart();
+        assert!(b.states().is_empty());
+        b.say("fais le point");
+        assert!(b.feed_has("Travail de one livré."));
+        assert_eq!(b.model_calls(), 1, "the state of things costs no token");
+
+        b.reply("J'ai corrigé le login.", json!([]));
+        b.say("Qu'est-ce que tu as fait sur alpha ?");
+        b.until("the reply", |b| b.feed_has("J'ai corrigé le login."));
+        let asked = b.log("master.log").join("\n");
+        let last = asked.rsplit("PROJECTS:").next().unwrap();
+        assert!(last.contains("BEFORE: user: Corrige le login dans alpha / you: Je corrige le login."), "{last}");
+        assert!(last.contains("Corrige login, sur alpha, est terminé : Travail de one livré."), "{last}");
     });
 }
 

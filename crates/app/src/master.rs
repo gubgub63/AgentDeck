@@ -13,6 +13,7 @@ use agentdeck_core::AgentKind;
 use serde::Deserialize;
 
 use crate::attention::AttentionState;
+use crate::master_memory::Memory;
 
 // ---- models ---------------------------------------------------------------------------
 
@@ -533,6 +534,7 @@ INPUT
 - REQUEST is what the user just said: French speech, transcribed with possible errors (sometimes typed). Infer intent, misheard project and technical names included. Ignore hesitations; when they correct themselves, the last version wins.
 - PROJECTS (OTHER PROJECTS: same, use the name), SESSIONS (agents already open, by number) and WAITING TO START are the current state. SELECTED is the project on screen.
 - BEFORE is already handled, even when interrupted (only your voice was cut): never redo or repeat it. If it ends with your question, REQUEST is likely the answer: carry out the earlier request with it.
+- DONE is finished work, oldest first, also from before the app was last closed. Work launched in BEFORE that is neither in SESSIONS, WAITING TO START nor DONE did not finish: never say it did. "À faire de ton côté" in it is what the user must do themselves: say it whenever they ask about that work.
 - ASK if REQUEST is noise or too cut off to tell what is wanted.
 
 OUTPUT: one JSON object on one line, nothing else, "say" first:
@@ -618,11 +620,6 @@ pub fn pick_projects(
     (order, named)
 }
 
-/// `(user request, your reply, you were interrupted)`.
-pub type Exchange = (String, String, bool);
-/// Exchanges the Master remembers, one line each.
-pub const MEMORY: usize = 4;
-
 fn state_en(state: AttentionState) -> &'static str {
     match state {
         AttentionState::Idle => "idle",
@@ -641,7 +638,7 @@ pub fn user_message(
     selected: Option<&str>,
     agents: &[AgentLine],
     waiting: &[String],
-    memory: &[Exchange],
+    memory: &Memory,
     request: &str,
 ) -> String {
     let mut out = String::from("PROJECTS:\n");
@@ -684,7 +681,13 @@ pub fn user_message(
         out.push_str(&format!("WAITING TO START: {}\n", waiting.join(", ")));
     }
     out.push_str(&format!("SELECTED: {}\n", selected.unwrap_or("none")));
-    for (user, master, interrupted) in memory.iter().rev().take(MEMORY).rev() {
+    if !memory.done.is_empty() {
+        out.push_str(&format!("DONE (today is {}):\n", today()));
+        for d in &memory.done {
+            out.push_str(&format!("{} · {}\n", d.day, d.text));
+        }
+    }
+    for (user, master, interrupted) in &memory.exchanges {
         let user = crate::session::one_line(user, 160);
         let master = crate::session::one_line(master, 160);
         if *interrupted {
@@ -704,13 +707,50 @@ const SHARED: &str = "You work directly in the user's folder; others may be work
 const ISOLATED: &str = "Your work is committed and merged for you: do not mention git.";
 const RESULT: &str = "End your final message with one line: RESULT: <what changed, one French sentence to be read aloud, max 20 words, no code or file names>.";
 
-/// The brief sent to an agent, ending with the RESULT instruction (added once). `isolated`: it
-/// has its own copy of the project.
+/// The Master only reads these lines: what the user must do has to be in one of its own.
+const ACTION: &str = "If the user must do something themselves for this to work or be finished (allow it in Settings, sign in, restart the app, decide...), write it just above that line, one line each: ACTION: <what to do and where, one French sentence to be read aloud, max 25 words>. No ACTION line when there is nothing to do.";
+
+/// The brief sent to an agent, ending with the RESULT and ACTION instructions (added once).
+/// `isolated`: it has its own copy of the project.
 pub fn with_result_footer(prompt: &str, isolated: bool) -> String {
-    if prompt.contains("RESULT:") {
-        return prompt.to_string();
+    let mut out = prompt.to_string();
+    if !prompt.contains("RESULT:") {
+        out = format!("{}\n\n{ALONE} {}\n{RESULT}", prompt.trim_end(), if isolated { ISOLATED } else { SHARED });
     }
-    format!("{}\n\n{ALONE} {}\n{RESULT}", prompt.trim_end(), if isolated { ISOLATED } else { SHARED })
+    if !prompt.contains(ACTION) {
+        out = format!("{}\n{ACTION}", out.trim_end());
+    }
+    out
+}
+
+/// The `ACTION:` lines of an agent's messages: what the user must do, markdown stripped.
+pub fn action_lines(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let clean: String = line.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+        let clean = clean.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '>' | '#'));
+        // French puts a space before the colon.
+        let Some(rest) = clean.strip_prefix("ACTION").and_then(|r| r.trim_start().strip_prefix(':')) else { continue };
+        let action = crate::session::one_line(rest, 200);
+        let none = matches!(normalize(&action).as_str(), "" | "aucune" | "aucun" | "aucune action" | "rien" | "none" | "n a");
+        // "<what to do>" is the instruction itself, quoted.
+        if !none && !action.starts_with('<') && !found.contains(&action) {
+            found.push(action);
+        }
+    }
+    found
+}
+
+/// Opens every report of a work that leaves something to the user.
+pub const TODO: &str = "À faire de ton côté";
+
+/// `text` behind what the user must do: first, so that no shortening drops it.
+pub fn with_actions(actions: &[String], text: &str) -> String {
+    if actions.is_empty() {
+        return text.to_string();
+    }
+    let actions: Vec<&str> = actions.iter().map(|a| a.trim_end_matches('.')).collect();
+    format!("{TODO} : {}.\n\n{text}", actions.join(" ; "))
 }
 
 /// The last `RESULT:` line of an agent's final message, markdown stripped.
@@ -1426,22 +1466,25 @@ mod tests {
     #[test]
     fn user_message_is_one_line_per_session() {
         let agents = [agent(0, "Export PDF", AttentionState::Working)];
-        let msg = user_message(&projects(), &[], Some("P1"), &agents, &[], &[], "Ajoute un export");
+        let msg = user_message(&projects(), &[], Some("P1"), &agents, &[], &Memory::default(), "Ajoute un export");
         assert_eq!(
             msg,
             "PROJECTS:\nP1 · MyAgentApp · main\nP2 · Site Vitrine\nP3 · Site Admin · dev\nSESSIONS:\n\
              1. [Claude · working · P1] Export PDF — J'ai ajouté le bouton.\nSELECTED: P1\nREQUEST: Ajoute un export"
         );
-        let none = user_message(&[], &[], None, &[], &[], &[], " go ");
+        let none = user_message(&[], &[], None, &[], &[], &Memory::default(), " go ");
         assert_eq!(none, "PROJECTS:\nnone\nSESSIONS:\nnone\nSELECTED: none\nREQUEST: go");
     }
 
     #[test]
     fn user_message_carries_the_queue_and_the_last_four_exchanges() {
-        let memory: Vec<Exchange> = (0..6).map(|i| (format!("demande {i}"), "ok".into(), i == 5)).collect();
+        let mut memory = Memory::default();
+        (0..6).for_each(|i| memory.remember((format!("demande {i}"), "ok".into(), i == 5)));
+        memory.finished(None, "2026-12-21".into(), "Doc est terminé.");
         let msg = user_message(&projects(), &["nourino".into()], None, &[], &["Doc".into()], &memory, "x");
         assert!(msg.contains("OTHER PROJECTS (use the name): nourino\n"));
         assert!(msg.contains("WAITING TO START: Doc\n"));
+        assert!(msg.contains("):\n2026-12-21 · Doc est terminé.\nBEFORE:"));
         assert!(!msg.contains("demande 1") && msg.contains("BEFORE: user: demande 2 / you: ok\n"));
         assert!(msg.contains("BEFORE: user: demande 5 / you (interrupted after): \"ok\"\nREQUEST: x"));
     }
@@ -1467,7 +1510,22 @@ mod tests {
         assert!(once.contains("do not commit") && with_result_footer("x", true).contains("merged for you"));
         assert!(once.starts_with("Fix the bug.\n\nWork alone to the end") && once.contains("with one line: RESULT:"));
         assert_eq!(with_result_footer(&once, false), once);
-        assert_eq!(with_result_footer("Do X. RESULT: done", false), "Do X. RESULT: done");
+        let own = with_result_footer("Do X. RESULT: done", false);
+        assert!(own.starts_with("Do X. RESULT: done\n") && !own.contains("Work alone"));
+        assert!(once.contains(ACTION) && own.contains(ACTION), "every brief asks for the user's part");
+    }
+
+    #[test]
+    fn action_lines_variants() {
+        let text = "Fini.\nACTION: Autorise les notifications.\n- **ACTION :** `Relance` l'app\nACTION: Autorise les notifications.\nRESULT: ok";
+        assert_eq!(action_lines(text), ["Autorise les notifications.", "Relance l'app"]);
+        for nothing in ["ACTION: aucune.", "ACTION:", "ACTION: None", "Action : je relis le code", "ACTIONS: x", "ACTION: <what to do>"] {
+            assert!(action_lines(nothing).is_empty(), "{nothing}");
+        }
+        assert!(action_lines(ACTION).is_empty());
+        let told = with_actions(&action_lines(text), "Notifs est terminé.");
+        assert_eq!(told, "À faire de ton côté : Autorise les notifications ; Relance l'app.\n\nNotifs est terminé.");
+        assert_eq!(with_actions(&[], "x"), "x");
     }
 
     #[test]

@@ -128,9 +128,19 @@ pub struct Job {
     pub ended: Option<Instant>,
     /// The agent's own `RESULT:` line.
     pub result: Option<String>,
+    /// What it said the user must do, in every turn since the work (re)started.
+    pub actions: Vec<String>,
 }
 
 impl Job {
+    pub fn needs(&mut self, actions: Vec<String>) {
+        for action in actions {
+            if !self.actions.contains(&action) {
+                self.actions.push(action);
+            }
+        }
+    }
+
     /// Seconds of work so far, or in total once settled.
     pub fn secs(&self) -> Option<u64> {
         let started = self.started?;
@@ -239,6 +249,7 @@ impl Board {
             started: None,
             ended: None,
             result: None,
+            actions: Vec::new(),
         });
         self.next
     }
@@ -286,6 +297,8 @@ impl Board {
             // A new round of work deserves its own second chance.
             if job.state.settled() && next == JobState::Running {
                 job.retried = false;
+                // Told when it settled.
+                job.actions.clear();
             }
         }
         if next.settled() && !job.state.settled() {
@@ -396,8 +409,12 @@ impl Board {
     }
 }
 
-/// Spoken (and written) when a job is over.
+/// Spoken (and written) when a job is over, what the user must do first.
 pub fn settled_briefing(job: &Job) -> String {
+    crate::master::with_actions(&job.actions, &outcome_briefing(job))
+}
+
+fn outcome_briefing(job: &Job) -> String {
     let title = &job.brief.title;
     let project = &job.brief.project_name;
     let result = job.result.as_deref().map(|r| r.trim().trim_end_matches('.').to_string()).filter(|r| !r.is_empty());
@@ -643,5 +660,12 @@ mod tests {
         assert!(settled_briefing(&job).ends_with("Je n'ai pas fusionné : conflit dans app.rs."));
         job.state = S::Failed { reason: "« npm test » échoue encore".into() };
         assert!(settled_briefing(&job).contains("n'a pas abouti"));
+        // Whatever became of the work, the user hears what is left to them.
+        job.needs(vec!["Connecte-toi à npm.".into()]);
+        job.needs(vec!["Connecte-toi à npm.".into()]);
+        for state in [S::Done, S::Merged { branch: "main".into() }, job.state.clone()] {
+            job.state = state;
+            assert!(settled_briefing(&job).starts_with("À faire de ton côté : Connecte-toi à npm.\n\nBug connexion"));
+        }
     }
 }

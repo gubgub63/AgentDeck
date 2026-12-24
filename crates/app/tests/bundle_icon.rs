@@ -45,6 +45,8 @@ fn bundle_script_installs_app_icon_and_keeps_speech_privacy_keys() {
 
     let plist = root.join("target/AgentDeck.app/Contents/Info.plist");
     assert_eq!(plist_value(&plist, "CFBundleIconFile"), "AgentDeck");
+    // Without it macOS may keep an outdated icon in notifications.
+    assert!(!plist_value(&plist, "CFBundleVersion").is_empty(), "each build needs its number");
     assert!(
         !plist_value(&plist, "NSMicrophoneUsageDescription").is_empty(),
         "NSMicrophoneUsageDescription must stay in Info.plist"

@@ -20,8 +20,9 @@ use crate::call_audio::{AudioEvent, CallAudio};
 use crate::chime;
 use crate::dictation;
 use crate::listen::Ear;
-use crate::master::{self, CallHandle, Exchange, Route};
+use crate::master::{self, CallHandle, Route};
 use crate::master_jobs::JobId;
+use crate::master_memory::Exchange;
 use crate::master_panel::{FeedItem, MasterStatus};
 use crate::master_run::KnownProject;
 use crate::settings;
@@ -681,7 +682,7 @@ impl Workspace {
             call.pending_merge = Some(ask.request);
         }
         self.master_undo_launches(ask.launched, cx);
-        self.master.memory = ask.previous;
+        self.master.memory.rewind(ask.previous);
     }
 
     /// Mark the reply as cut after `prefix`; the model is told on the next request.
@@ -709,9 +710,9 @@ impl Workspace {
         let (request, done) = (ask.request.clone(), ask.done);
         if done {
             // Already remembered as if it had been heard to its end.
-            self.master.memory.pop();
+            self.master.memory.exchanges.pop();
         }
-        self.master.remember((request, prefix, true));
+        self.master.memory.remember((request, prefix, true));
     }
 
     /// Kill the model call in flight and drop its reply.

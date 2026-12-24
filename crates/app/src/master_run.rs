@@ -189,6 +189,11 @@ fn summary_path() -> Option<PathBuf> {
     Some(settings::default_path()?.with_file_name("master-summary.md"))
 }
 
+/// What the Master still knows once the app is open again.
+pub(crate) fn memory_path() -> Option<PathBuf> {
+    Some(settings::default_path()?.with_file_name("master-memory.json"))
+}
+
 fn save_summary(text: &str) {
     if let Some(path) = summary_path() {
         let _ = path.parent().map(std::fs::create_dir_all);
@@ -500,7 +505,9 @@ impl Workspace {
         if self.master.board.open().next().is_some() || self.master.finished.is_empty() {
             return;
         }
-        let ends: Vec<String> = std::mem::take(&mut self.master.finished).into_iter().map(|(_, text)| text).collect();
+        let mut ends: Vec<String> = std::mem::take(&mut self.master.finished).into_iter().map(|(_, text)| text).collect();
+        // What the user must do comes first: a notification only shows the beginning.
+        ends.sort_by_key(|text| !text.starts_with(master::TODO));
         if !settings::notifications_enabled() || !notify::session_unfocused(self.master_on_screen(), self.window_active) {
             return;
         }
@@ -508,7 +515,7 @@ impl Workspace {
             // Already the last message of the chat.
             [one] => one.clone(),
             _ => {
-                let text = format!("Tout est fini. Voici le résumé :\n\n- {}", ends.join("\n- "));
+                let text = format!("Tout est fini. Voici le résumé :\n\n- {}", ends.iter().map(|e| e.replace("\n\n", " ")).collect::<Vec<_>>().join("\n- "));
                 self.master_push(FeedItem::Master { text: text.clone(), tokens: 0, model: None, spoken_ms: None }, cx);
                 text
             }
@@ -673,7 +680,14 @@ impl Workspace {
     // ---- events of the agents -----------------------------------------------------------------
 
     pub(crate) fn master_on_turn_finished(&mut self, ix: usize, error: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let actions = self.master_note_actions(ix, cx);
         if self.master_deliver(ix, cx) {
+            // No job keeps them for the end of the next turn.
+            if !actions.is_empty() {
+                let title = self.master_title(ix, cx);
+                let text = master::with_actions(&actions, &format!("C'est l'agent {} ({title}) qui le demande.", ix + 1));
+                self.master_report(Some(ix), title, text, window, cx);
+            }
             return;
         }
         // Background subagents go on: the work ends with them.
@@ -683,7 +697,7 @@ impl Workspace {
         }
         let result = self.panes[ix].read(cx).last_assistant_text().and_then(|t| master::result_line(&t));
         let Some(job) = self.master.board.on_pane(ix).map(|j| (j.id, j.state.clone())) else {
-            self.master_followed_finished(ix, result, window, cx);
+            self.master_followed_finished(ix, result, &actions, window, cx);
             return;
         };
         if job.1 != JobState::Running {
@@ -702,6 +716,22 @@ impl Workspace {
             self.master_job_settled(job.0, window, cx);
         }
         self.master_pump(window, cx);
+    }
+
+    /// Keep what the agent of `ix` asks of the user with its job; returned when it has none.
+    fn master_note_actions(&mut self, ix: usize, cx: &App) -> Vec<String> {
+        let actions = self.panes[ix].read(cx).asked_actions();
+        match self.master.board.on_pane(ix).map(|j| (j.id, j.state == JobState::Running)) {
+            Some((id, true)) => {
+                if let Some(job) = self.master.board.get_mut(id) {
+                    job.needs(actions);
+                }
+                Vec::new()
+            }
+            Some(_) => Vec::new(),
+            None if self.master.followed.contains(&ix) => actions,
+            None => Vec::new(),
+        }
     }
 
     /// Their end usually starts a last turn of the agent; when none comes, the work is over.
@@ -726,13 +756,14 @@ impl Workspace {
     }
 
     /// A session of the user the Master wrote to: report, nothing else.
-    fn master_followed_finished(&mut self, ix: usize, result: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn master_followed_finished(&mut self, ix: usize, result: Option<String>, actions: &[String], window: &mut Window, cx: &mut Context<Self>) {
         if !self.master.followed.contains(&ix) {
             return;
         }
         let Some(line) = self.agent_lines(cx).into_iter().find(|a| a.pane == ix) else { return };
-        let text = master::finished_briefing(&line, result.as_deref());
+        let text = master::with_actions(actions, &master::finished_briefing(&line, result.as_deref()));
         self.master.finished.push((None, text.clone()));
+        self.master.memory.finished(None, master::today(), &text);
         self.master_report(Some(ix), line.title, text, window, cx);
         self.master_tell_end(cx);
     }
@@ -744,6 +775,7 @@ impl Workspace {
         );
         let running = self.master.board.on_pane(ix).filter(|j| j.state == JobState::Running).map(|j| j.id);
         if let Some(id) = running.filter(|_| dead) {
+            self.master_note_actions(ix, cx);
             let why = self.panes[ix].read(cx).last_snippet();
             let reason = if why.is_empty() { "la session s'est arrêtée".into() } else { why };
             self.master_job_lost(id, reason, window, cx);
@@ -762,11 +794,12 @@ impl Workspace {
         let Some(job) = self.master.board.get(id).cloned() else { return };
         self.master.finished.retain(|(of, _)| *of != Some(id));
         self.master.finished.push((Some(id), settled_briefing(&job)));
+        self.master.memory.finished(Some(id), master::today(), &settled_briefing(&job));
         // The next part follows in the same breath: one announcement, at the end.
         let goes_on = job.state.succeeded()
             && !matches!(job.state, JobState::ToMerge { .. })
             && self.master.board.open().any(|j| j.after == Some(id));
-        if goes_on && self.master.in_call() {
+        if goes_on && job.actions.is_empty() && self.master.in_call() {
             return;
         }
         self.master_report(job.pane, job.brief.title.clone(), settled_briefing(&job), window, cx);

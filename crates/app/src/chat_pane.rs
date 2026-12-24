@@ -405,6 +405,15 @@ impl ChatPane {
         })
     }
 
+    /// What the agent asks the user to do, in all it wrote since the last message it got: the
+    /// last text is not always the report (a background task may end after it).
+    pub fn asked_actions(&self) -> Vec<String> {
+        let turn = self.transcript.items.iter().rev().take_while(|i| !matches!(i, Item::User(_)));
+        let mut texts: Vec<&str> = turn.filter_map(|i| if let Item::Assistant(t) = i { Some(t.as_str()) } else { None }).collect();
+        texts.reverse();
+        crate::master::action_lines(&texts.join("\n"))
+    }
+
     pub(crate) fn can_interrogate(&self) -> bool {
         self.kind.is_some()
             && matches!(self.transcript.status, Status::Idle | Status::Exited | Status::Error)

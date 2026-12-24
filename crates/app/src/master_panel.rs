@@ -22,8 +22,9 @@ use crate::call_audio::CallAudio;
 use crate::crew::{self, Who};
 use crate::crew_view::{self, gold, ink, on_gold, tinted};
 use crate::master_call::{Ask, CallVoice};
-use crate::master::{self, AgentLine, CallHandle, CallOutcome, Exchange, MasterAction, Route};
+use crate::master::{self, AgentLine, CallHandle, CallOutcome, MasterAction, Route};
 use crate::master_jobs::{Board, Job, JobId, JobState};
+use crate::master_memory::Memory;
 use crate::master_run::{self, KnownProject};
 use crate::settings::{self, Interrupt, Settings};
 use crate::theme;
@@ -136,8 +137,8 @@ pub struct MasterState {
     pub(crate) finished: Vec<(Option<JobId>, String)>,
     /// Hang up as soon as the current reply was heard.
     pub(crate) hang_up_next: bool,
-    /// The last exchanges, oldest first.
-    pub(crate) memory: Vec<Exchange>,
+    /// The last exchanges and finished work, kept when the app closes.
+    pub(crate) memory: Memory,
     /// What the Master delegated.
     pub board: Board,
     /// Git repositories beside the open projects.
@@ -176,6 +177,10 @@ pub struct MasterState {
 }
 
 impl MasterState {
+    pub(crate) fn with_memory(memory: Memory) -> Self {
+        Self { memory, ..Self::default() }
+    }
+
     pub fn cue(&self) -> AvatarCue {
         match self.status {
             MasterStatus::Thinking => AvatarCue::Working,
@@ -193,12 +198,6 @@ impl MasterState {
     /// A call is up (the end chime does not count).
     pub fn in_call(&self) -> bool {
         self.call.as_ref().is_some_and(|c| c.phase != CallPhase::Ended)
-    }
-
-    pub(crate) fn remember(&mut self, exchange: Exchange) {
-        self.memory.push(exchange);
-        let extra = self.memory.len().saturating_sub(master::MEMORY);
-        self.memory.drain(..extra);
     }
 
     pub fn call_phase(&self) -> Option<CallPhase> {
@@ -379,7 +378,14 @@ impl Workspace {
             Route::HangUp if self.master.in_call() => self.hangup_master_call(window, cx),
             Route::HangUp => self.master_say_local("Aucun appel en cours.".into(), speak, window, cx),
             Route::Status => {
-                let reply = master::status_briefing(&agents, &self.master.board.waiting());
+                let waiting = self.master.board.waiting();
+                let mut reply = master::status_briefing(&agents, &waiting);
+                if agents.is_empty()
+                    && waiting.is_empty()
+                    && let Some(last) = self.master.memory.done.last()
+                {
+                    reply.push_str(&format!(" Dernier travail : {}", last.text));
+                }
                 self.master_say_local(reply, speak, window, cx);
             }
             Route::Stop(pane) => {
@@ -482,7 +488,7 @@ impl Workspace {
         self.master.ask = Some(Ask {
             request,
             handle: handle.clone(),
-            previous: self.master.memory.clone(),
+            previous: self.master.memory.exchanges.clone(),
             projects,
             selected,
             speak,
@@ -597,7 +603,7 @@ impl Workspace {
         // Talked over: the transcript and the memory already hold what was heard.
         let mut ix = None;
         if !hushed {
-            self.master.remember((request, reply.say.clone(), false));
+            self.master.memory.remember((request, reply.say.clone(), false));
             ix = self.master_record_reply(reply.say.clone(), out.tokens, Some(model), cx);
             let turn = self.master.call.as_ref().and_then(|c| c.transcript.len().checked_sub(1));
             if ix.is_none()
@@ -2208,7 +2214,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     // Explicit imports: a glob would pull in gpui's own `test` attribute.
-    use super::{gap_above, sink, turn_of, FeedItem, MasterAction, MasterState, ProposalState, Sink};
+    use super::{gap_above, sink, turn_of, FeedItem, MasterAction, Memory, ProposalState, Sink};
     use crate::call::Speaker;
 
     fn user() -> FeedItem {
@@ -2258,11 +2264,11 @@ mod tests {
 
     #[test]
     fn only_the_last_exchanges_are_remembered() {
-        let mut m = MasterState::default();
+        let mut m = Memory::default();
         for i in 0..7 {
             m.remember((format!("{i}"), String::new(), false));
         }
-        assert_eq!(m.memory.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["3", "4", "5", "6"]);
+        assert_eq!(m.exchanges.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["3", "4", "5", "6"]);
     }
 
     #[test]

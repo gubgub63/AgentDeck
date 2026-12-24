@@ -420,7 +420,7 @@ impl Workspace {
             interrogate_cwd: None,
             interrogate_base: None,
             master_open: false,
-            master: MasterState::default(),
+            master: MasterState::with_memory(crate::master_memory::Memory::open(crate::master_run::memory_path())),
             master_input,
             master_meter: cx.new(|_| crate::call_view::CallMeter::new()),
             crew_stage: {
