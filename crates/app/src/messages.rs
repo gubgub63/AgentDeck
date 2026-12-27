@@ -143,7 +143,7 @@ fn inline_code_style() -> StyleRefinement {
         .text_size(px(13.))
 }
 
-fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
+pub(crate) fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
     Some(match (icon, running) {
         ("terminal", false) => "Exécuté",
         ("terminal", true) => "Exécute",
@@ -159,7 +159,7 @@ fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
     })
 }
 
-fn tool_target(icon: &str, summary: &str) -> String {
+pub(crate) fn tool_target(icon: &str, summary: &str) -> String {
     if matches!(icon, "file-pen" | "file-text") && !summary.contains(' ') {
         summary.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(summary).to_string()
     } else {

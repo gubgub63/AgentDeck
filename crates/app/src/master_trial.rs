@@ -452,7 +452,8 @@ fn an_agent_is_redirected_mid_work() {
     });
 }
 
-/// The crew beside the chat: a click on an agent unfolds its card, which can stop it.
+/// The crew beside the chat: a click on a planet shows the progress of its agent, which can be
+/// stopped from there.
 #[test]
 fn the_crew_shows_each_agent_and_can_stop_it() {
     trial("the_crew_shows_each_agent_and_can_stop_it", |b| {
@@ -466,10 +467,28 @@ fn the_crew_shows_each_agent_and_can_stop_it() {
         }
         assert!(b.cx.debug_bounds("crew-panel").is_some());
         assert!(b.cx.debug_bounds("crew-node-1").is_some());
-        assert!(b.cx.debug_bounds("crew-stop").is_none(), "cards start folded");
-        let node = b.cx.debug_bounds("crew-node-2").expect("the second agent");
-        b.cx.simulate_click(node.center(), Modifiers::default());
-        b.step();
+        let click = |b: &mut Bench, name: &'static str| {
+            let at = b.cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not on screen"));
+            b.cx.simulate_click(at.center(), Modifiers::default());
+            b.step();
+        };
+        let shown = |b: &Bench| b.read(|ws| ws.master.crew_open.clone());
+        assert!(b.cx.debug_bounds("crew-list").is_some() && b.cx.debug_bounds("crew-progress").is_none());
+        click(b, "crew-node-1");
+        assert!(b.cx.debug_bounds("crew-progress").is_some() && b.cx.debug_bounds("crew-list").is_none());
+        let first = shown(b);
+        // Another planet takes its place; the same one, or the button, goes back to the list.
+        click(b, "crew-node-2");
+        assert!(b.cx.debug_bounds("crew-progress").is_some());
+        assert_ne!(shown(b), first);
+        click(b, "crew-node-2");
+        assert!(b.cx.debug_bounds("crew-list").is_some());
+        click(b, "crew-row-1");
+        assert_eq!(shown(b), first);
+        click(b, "crew-back");
+        assert!(b.cx.debug_bounds("crew-list").is_some());
+        assert!(b.read(|ws| ws.master_open), "the Master stays on screen");
+        click(b, "crew-node-2");
         let stop = b.cx.debug_bounds("crew-stop").expect("a way to stop it");
         b.cx.simulate_click(stop.center(), Modifiers::default());
         b.step();

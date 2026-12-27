@@ -150,24 +150,6 @@ pub fn live_activity_label(
     Some("Réfléchit…".into())
 }
 
-/// Master live row: idle / listening -> `None`; thinking, writing or a tool -> an activity.
-pub fn master_live_activity(thinking: bool, writing: bool, tool: Option<&str>) -> Option<Activity> {
-    if let Some(name) = tool.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(Activity {
-            phase: tool_phase(name),
-            label: tool_activity_label(name, ""),
-            detail: None,
-        });
-    }
-    if writing {
-        return Some(Activity { phase: Phase::Writing, label: "Écrit…".into(), detail: None });
-    }
-    if thinking {
-        return Some(Activity { phase: Phase::Thinking, label: "Réfléchit…".into(), detail: None });
-    }
-    None
-}
-
 fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
     items.iter().rev().find_map(|item| match item {
         Item::Tool { name, summary, state: ToolState::Running, .. } => Some((name.as_str(), summary.as_str())),
@@ -363,29 +345,6 @@ mod tests {
             .as_deref(),
             Some("Sous-agent en cours…")
         );
-    }
-
-    #[test]
-    fn master_idle_has_no_activity_label() {
-        assert_eq!(master_live_activity(false, false, None), None);
-        assert_eq!(master_live_activity(false, false, Some("")), None);
-        assert_eq!(master_live_activity(false, false, Some("   ")), None);
-    }
-
-    #[test]
-    fn master_thinking_writing_and_tools_have_labels() {
-        assert_eq!(master_live_activity(true, false, None).unwrap().label, "Réfléchit…");
-        assert_eq!(master_live_activity(false, true, None).unwrap().label, "Écrit…");
-        assert_eq!(master_live_activity(true, true, None).unwrap().label, "Écrit…");
-        let reading = master_live_activity(true, false, Some("Read")).unwrap().label;
-        assert!(!reading.is_empty());
-        assert_eq!(reading, "Lit…");
-        let working = master_live_activity(false, false, Some("Bash")).unwrap().label;
-        assert!(!working.is_empty());
-        assert_eq!(master_live_activity(true, false, None).unwrap().phase, Phase::Thinking);
-        assert_eq!(master_live_activity(false, true, None).unwrap().phase, Phase::Writing);
-        assert_eq!(master_live_activity(true, false, Some("Read")).unwrap().phase, Phase::Reading);
-        assert_eq!(master_live_activity(false, false, Some("Bash")).unwrap().phase, Phase::Running);
     }
 
     fn phase(status: Status, items: &[Item], streaming: &str, subs: &[Subagent]) -> Option<Phase> {

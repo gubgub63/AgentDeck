@@ -1,8 +1,10 @@
 //! The crew on screen: the stage (the Master's cat, its agents around it and the light that runs
-//! between them), the cards with what each one is doing, and the strip of narrow windows.
+//! between them), the list with what each one is doing, the progress of the one picked, and the
+//! card and strip of the call page.
 //!
-//! Colour always means activity: the same phase colours as the chats. Nothing moves when nobody
-//! works, and under reduced motion the stage is a still picture.
+//! On the written page the planets bring the colour; the rest is neutral, except what needs the
+//! user, failed or is done ([`tone`]). A call keeps the phase colours of the chats. Nothing moves
+//! when nobody works, and under reduced motion the stage is a still picture.
 
 use std::f32::consts::PI;
 use std::time::{Duration, Instant};
@@ -13,7 +15,7 @@ use gpui_kit::*;
 
 use crate::activity::Phase;
 use crate::avatar::{self, AvatarCue, AvatarPose};
-use crate::crew::{self, Member, Mood, Who};
+use crate::crew::{self, Member, Mood, Step, Who};
 use crate::master_panel::{agent_number, AVATAR_KIND};
 use crate::theme;
 use crate::ui::{self, icon};
@@ -70,6 +72,18 @@ pub fn tinted(card: Div, color: Hsla) -> Div {
         linear_color_stop(mix(base, color, 0.13), 0.),
         linear_color_stop(base, 0.75),
     ))
+}
+
+/// Colour of a mood on the written page: work in progress stays neutral, so that what needs the
+/// user stands out.
+pub fn tone(mood: Mood) -> Hsla {
+    match mood {
+        Mood::Waiting | Mood::Review => theme::amber(),
+        Mood::Failed => theme::red(),
+        Mood::Done => mix(theme::green(), theme::text_muted(), 0.4),
+        Mood::Starting | Mood::Live(_) | Mood::Checking => theme::text_muted(),
+        Mood::Queued | Mood::Stopped | Mood::Idle => theme::text_faint(),
+    }
 }
 
 fn glow(color: Hsla, blur: f32) -> Vec<BoxShadow> {
@@ -239,18 +253,17 @@ pub struct CrewStage {
     /// What the Master itself is doing, and its resting pose.
     phase: Option<Phase>,
     pose: AvatarPose,
-    master_color: Option<Hsla>,
     selected: Option<Who>,
     started: Option<Instant>,
     last: Option<Instant>,
     tick: Option<Task<()>>,
-    /// Low stage: names only, the cards below say the rest.
+    /// Names only: the stage is low, or the list below says the rest.
     tight: bool,
     /// During a call: radius of the voice orb, drawn by the call page in place of the Master.
     orb: Option<f32>,
     /// Width of the band above a conversation; `None` for the full stage.
     band: Option<f32>,
-    /// No cards beside the stage: a click opens the chat of the agent.
+    /// No panel beside the stage: a click opens the chat of the agent.
     jump: bool,
     /// Height to reach, and the one shown. Only the band sets its own height.
     height: f32,
@@ -284,7 +297,6 @@ impl CrewStage {
             center: CENTER_Y,
             phase: None,
             pose: AvatarPose::default(),
-            master_color: None,
             selected: None,
             started: None,
             last: None,
@@ -318,6 +330,10 @@ impl CrewStage {
         self.jump = true;
     }
 
+    fn paint(&self) -> fn(Mood) -> Hsla {
+        if self.orb.is_some() { Mood::color } else { tone }
+    }
+
     fn look(&self) -> Look {
         let l = |a: f32, b: f32| a + (b - a) * self.low;
         Look { center: self.center, disc: l(DISC, BAND_DISC), master: l(MASTER_DISC, BAND_MASTER_DISC), band: self.band.is_some() }
@@ -328,6 +344,7 @@ impl CrewStage {
         self.phase = phase;
         self.pose = pose;
         self.selected = selected;
+        let paint = self.paint();
         for n in &mut self.nodes {
             n.leaving = !members.iter().any(|m| m.who == n.member.who);
         }
@@ -341,17 +358,13 @@ impl CrewStage {
                     n.member = m;
                 }
                 None => {
-                    let color = m.mood.color();
+                    let color = paint(m.mood);
                     let born = now + Duration::from_secs_f32(STAGGER_SECS * arrivals as f32);
                     arrivals += 1;
                     self.nodes.push(Node { member: m, x: 0.5, y: self.center, scale: 0.0, color, born, leaving: false, burst: None });
                 }
             }
         }
-    }
-
-    fn master_target(&self) -> Hsla {
-        self.phase.map(working::phase_color).unwrap_or_else(gold)
     }
 
     /// Bring everyone closer to their place. True while someone still moves.
@@ -382,6 +395,7 @@ impl CrewStage {
             self.shown_h = self.height;
         }
         let seats = self.nodes.iter().filter(|n| !n.leaving).count();
+        let paint = self.paint();
         let mut i = 0;
         for n in &mut self.nodes {
             if !n.leaving {
@@ -401,17 +415,14 @@ impl CrewStage {
             } else {
                 go(&mut n.scale, 0.0, 0.02);
             }
-            n.color = mix(n.color, n.member.mood.color(), k);
+            n.color = mix(n.color, paint(n.member.mood), k);
             if n.burst.is_some_and(|b| still || now.saturating_duration_since(b).as_secs_f32() >= BURST_SECS) {
                 n.burst = None;
             }
         }
-        moving |= self.nodes.iter().any(|n| n.burst.is_some() || differs(n.color, n.member.mood.color()));
+        moving |= self.nodes.iter().any(|n| n.burst.is_some() || differs(n.color, paint(n.member.mood)));
         self.nodes.retain(|n| !(n.leaving && n.scale <= 0.0));
-        let target = self.master_target();
-        let color = mix(self.master_color.unwrap_or(target), target, k);
-        self.master_color = Some(color);
-        moving || differs(color, target)
+        moving
     }
 
     fn live(&self) -> bool {
@@ -436,6 +447,16 @@ impl CrewStage {
         let who = m.who.clone();
         let workspace = self.workspace.clone();
         let color = n.color;
+        let calm = self.orb.is_none();
+        // Not at work yet, and no panel to say so: nothing to open.
+        let opens = project || !self.jump || jump.is_some();
+        let hint = match (project, opens, jump.is_some()) {
+            (true, ..) => "Lui confier un travail",
+            (_, false, _) => "Attend son tour",
+            (_, _, true) => "Ouvrir la conversation de l'agent",
+            _ if selected => "Revenir à tous les agents",
+            _ => "Voir l'avancement",
+        };
         div()
             .id(ElementId::Name(format!("crew-node-{:?}", m.who).into()))
             .debug_selector(|| match (&m.who, m.pane) {
@@ -455,17 +476,19 @@ impl CrewStage {
             // Its helpers turn around the disc: the name stays clear of them.
             .gap(px(if m.subagents > 0 { 16. } else { 7. }))
             .opacity(s)
-            .cursor_pointer()
-            .on_click(move |_, window, cx| {
-                workspace
-                    .update(cx, |ws, cx| match jump {
-                        Some(pane) => {
-                            ws.master_open = false;
-                            ws.jump_to_pane(pane, window, cx);
-                        }
-                        None => ws.crew_pick(who.clone(), window, cx),
-                    })
-                    .ok();
+            .tooltip(ui::tip(hint))
+            .when(opens, |d| {
+                d.cursor_pointer().on_click(move |_, window, cx| {
+                    workspace
+                        .update(cx, |ws, cx| match jump {
+                            Some(pane) => {
+                                ws.master_open = false;
+                                ws.jump_to_pane(pane, window, cx);
+                            }
+                            None => ws.crew_pick(who.clone(), window, cx),
+                        })
+                        .ok();
+                })
             })
             .child(
                 div()
@@ -476,9 +499,15 @@ impl CrewStage {
                     .h_flex()
                     .items_center()
                     .justify_center()
-                    .bg(color.opacity(if live { 0.2 } else { 0.11 }))
-                    .when(live, |d| d.shadow(glow(color.opacity(0.35), 20.)))
-                    .group_hover("crew-node", |d| d.bg(color.opacity(0.3)))
+                    .map(|d| match calm {
+                        true => d
+                            .bg(theme::white(if selected { 0.12 } else { 0.05 }))
+                            .when(opens, |d| d.group_hover("crew-node", |d| d.bg(theme::white(0.16)))),
+                        false => d
+                            .bg(color.opacity(if live { 0.2 } else { 0.11 }))
+                            .when(live, |d| d.shadow(glow(color.opacity(0.35), 20.)))
+                            .group_hover("crew-node", |d| d.bg(color.opacity(0.3))),
+                    })
                     .child(avatar::render_at(m.cat, pose, AvatarCue::None, disc * 0.72))
                     .when_some(m.pane, |d, pane| {
                         d.child(
@@ -495,7 +524,7 @@ impl CrewStage {
                                 .justify_center()
                                 .bg(theme::bg_raised())
                                 .border_1()
-                                .border_color(color.opacity(0.7))
+                                .border_color(if calm { theme::border_strong() } else { color.opacity(0.7) })
                                 .font_family(theme::MONO)
                                 .text_size(px(10.))
                                 .text_color(theme::text())
@@ -538,7 +567,7 @@ fn seed(who: &Who) -> f32 {
     (avatar::fnv1a64(format!("{who:?}").as_bytes()) % 1000) as f32 / 1000.0
 }
 
-fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], look: Look, orb: Option<f32>, master: Hsla, master_live: bool, t: f32, window: &mut Window) {
+fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], look: Look, orb: Option<f32>, master_live: bool, t: f32, window: &mut Window) {
     let o = bounds.origin;
     let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let abs = |p: Pt| (p.0 * w, p.1 * h);
@@ -592,7 +621,7 @@ fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], look: Look, orb: Option<f32
         // Orders go out, work comes back.
         if live && d.mood != Mood::Waiting {
             let out = matches!(d.mood, Mood::Starting | Mood::Live(Phase::Thinking));
-            for comet in 0..2 {
+            for comet in 0..if orb.is_some() { 2 } else { 1 } {
                 let head = (t * 0.42 + comet as f32 * 0.5 + d.ix as f32 * 0.17).rem_euclid(1.0);
                 for tail in 0..7 {
                     let x = head - tail as f32 * 0.022;
@@ -643,11 +672,12 @@ fn paint_stage(bounds: Bounds<Pixels>, dots: &[Dot], look: Look, orb: Option<f32
     // The Master: a quiet ring, and waves leaving it while it thinks or speaks.
     let r = look.master / 2. + 3.;
     let reach = if look.band { 12. } else { 26. };
-    ring(center, r, o, 1.5, master.opacity(0.45), window);
+    let master = theme::text_muted();
+    ring(center, r, o, 1.2, master.opacity(0.3), window);
     if master_live {
         for wave in 0..3 {
             let x = (t * 0.45 + wave as f32 / 3.0).rem_euclid(1.0);
-            ring(center, r + reach * x, o, 1.5, master.opacity(0.45 * (1.0 - x)), window);
+            ring(center, r + reach * x, o, 1.5, master.opacity(0.4 * (1.0 - x)), window);
         }
     }
 }
@@ -690,7 +720,6 @@ impl Render for CrewStage {
             })
             .collect();
         let nodes: Vec<_> = self.nodes.iter().map(|n| self.node(n, n.y + float(n), t).into_any_element()).collect();
-        let master = self.master_color.unwrap_or_else(gold);
         let master_live = self.phase.is_some_and(Phase::is_live);
         let orb = self.orb;
         let look = self.look();
@@ -704,24 +733,22 @@ impl Render for CrewStage {
                 Some(width) => d.flex_none().w(px(width)).h(px(self.shown_h)),
                 None => d.size_full(),
             })
-            .child(canvas(|_, _, _| {}, move |b, _, window, _| paint_stage(b, &dots, look, orb, master, master_live, t, window)).absolute().inset_0())
+            .child(canvas(|_, _, _| {}, move |b, _, window, _| paint_stage(b, &dots, look, orb, master_live, t, window)).absolute().inset_0())
             .when(orb.is_none(), |d| {
                 d.child(
-
-                div()
-                    .absolute()
-                    .left(relative(0.5))
-                    .top(relative(look.center))
-                    .ml(px(-look.master / 2.))
-                    .mt(px(-look.master / 2.))
-                    .size(px(look.master))
-                    .rounded_full()
-                    .h_flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(master.opacity(0.16))
-                    .shadow(glow(master.opacity(0.32), 44.))
-                    .child(avatar::render_at(AVATAR_KIND, pose, AvatarCue::None, look.master * 0.72)),
+                    div()
+                        .absolute()
+                        .left(relative(0.5))
+                        .top(relative(look.center))
+                        .ml(px(-look.master / 2.))
+                        .mt(px(-look.master / 2.))
+                        .size(px(look.master))
+                        .rounded_full()
+                        .h_flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme::white(0.05))
+                        .child(avatar::render_at(AVATAR_KIND, pose, AvatarCue::None, look.master * 0.72)),
                 )
             })
             .children(nodes)
@@ -731,7 +758,7 @@ impl Render for CrewStage {
 // ---- workspace glue ---------------------------------------------------------------------
 
 impl Workspace {
-    /// A click on the stage: unfold the agent's card, or start a request about a project.
+    /// A click on the stage: show the agent's progress, or start a request about a project.
     pub(crate) fn crew_pick(&mut self, who: Who, window: &mut Window, cx: &mut Context<Self>) {
         if let Who::Project(name) = &who {
             self.master_input.update(cx, |s, cx| {
@@ -740,10 +767,6 @@ impl Workspace {
             });
             self.master_show_field(window, cx);
         } else {
-            let members = self.crew(cx);
-            if let Some(ix) = crew::ranked(&members).iter().position(|m| m.who == who) {
-                self.master.crew_scroll.scroll_to_item(ix);
-            }
             self.crew_unfold(who, cx);
         }
         cx.notify();
@@ -757,39 +780,55 @@ impl Workspace {
 
 // ---- panel ------------------------------------------------------------------------------
 
-/// "2 au travail", "1 à valider"... with their colours; what is zero is left out.
-fn tally(members: &[Member]) -> Vec<(String, Hsla)> {
+/// "2 au travail", "1 à voir"...; what is zero is left out. True for what needs the user.
+fn tally(members: &[Member]) -> Vec<(String, bool)> {
     let count = |f: fn(Mood) -> bool| members.iter().filter(|m| f(m.mood)).count();
     let busy = count(|m| m.live() && m != Mood::Waiting);
     let calls = count(Mood::calls);
     let queued = count(|m| m == Mood::Queued);
     let done = count(|m| m == Mood::Done);
     [
-        (calls, "à voir", "à voir", theme::amber()),
-        (busy, "au travail", "au travail", theme::blue()),
-        (queued, "en file", "en file", theme::text_faint()),
-        (done, "terminé", "terminés", theme::green()),
+        (calls, "à voir", "à voir", true),
+        (busy, "au travail", "au travail", false),
+        (queued, "en file", "en file", false),
+        (done, "terminé", "terminés", false),
     ]
     .into_iter()
     .filter(|(n, ..)| *n > 0)
-    .map(|(n, one, many, color)| (format!("{n} {}", if n == 1 { one } else { many }), color))
+    .map(|(n, one, many, calls)| (format!("{n} {}", if n == 1 { one } else { many }), calls))
     .collect()
 }
 
 fn tally_row(members: &[Member]) -> Div {
     div().h_flex().items_center().gap_3().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).children(
-        tally(members).into_iter().map(|(label, color)| div().h_flex().items_center().gap_1p5().child(ui::dot(color, 6.)).child(label)),
+        tally(members).into_iter().map(|(label, calls)| div().when(calls, |d| d.text_color(ink(theme::amber()))).child(label)),
     )
 }
 
-/// Right side of the Master page: the stage, then a card per agent.
+/// Right side of the Master page: the stage, then every agent in a line or two, or the progress
+/// of the one picked.
 pub fn panel(ws: &Workspace, members: &[Member], width: f32, stage_h: f32, cx: &mut Context<Workspace>) -> impl IntoElement {
-    ws.crew_stage.update(cx, |s, _| s.tight = stage_h < 345.);
-    let open = ws.master.crew_open.clone();
-    let cards = crew::ranked(members).into_iter().map(|m| {
-        let unfolded = members.len() == 1 || open.as_ref() == Some(&m.who) || (open.is_none() && m.mood.calls());
-        card(m, unfolded, cx).into_any_element()
-    });
+    // The list right below says what each one is doing.
+    ws.crew_stage.update(cx, |s, _| s.tight = true);
+    let picked = members.iter().find(|m| ws.master.crew_open.as_ref() == Some(&m.who));
+    let below = match picked {
+        Some(m) => {
+            let steps = m.pane.and_then(|p| ws.panes.get(p)).map(|p| crew::steps(&p.read(cx).transcript.items)).unwrap_or_default();
+            progress(m, &steps, cx).into_any_element()
+        }
+        None => div()
+            .id("crew-list")
+            .debug_selector(|| "crew-list".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .v_flex()
+            .gap_0p5()
+            .px_2()
+            .pb_3()
+            .children(crew::ranked(members).into_iter().map(|m| row(m, cx).into_any_element()))
+            .into_any_element(),
+    };
     div()
         .id("crew-panel")
         .debug_selector(|| "crew-panel".into())
@@ -807,23 +846,214 @@ pub fn panel(ws: &Workspace, members: &[Member], width: f32, stage_h: f32, cx: &
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Équipe"))
+                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Agents"))
                 .child(tally_row(members)),
         )
         .child(div().flex_none().w_full().h(px(stage_h)).child(ws.crew_stage.clone()))
+        .child(below)
+}
+
+/// State of an agent as a small sign: a shape of its own, not only a colour.
+fn sign(m: &Member) -> Div {
+    let color = tone(m.mood);
+    let glyph = |name: &str| icon(name).size_3().text_color(color).into_any_element();
+    let sign = match m.mood {
+        Mood::Starting | Mood::Live(_) | Mood::Checking => ui::dot(theme::text(), 6.)
+            .with_animation(
+                ElementId::Name(format!("crew-pulse-{:?}", m.who).into()),
+                Animation::new(Duration::from_millis(1_600)).repeat().with_max_fps(30.).with_easing(pulsating_between(0.35, 1.0)),
+                |el, a| el.opacity(a),
+            )
+            .into_any_element(),
+        Mood::Waiting => ui::dot(color, 6.).into_any_element(),
+        Mood::Review => glyph("git-merge"),
+        Mood::Done => glyph("check"),
+        Mood::Failed => glyph("x"),
+        Mood::Stopped => ui::stop_glyph(6., color).into_any_element(),
+        Mood::Queued | Mood::Idle => div().size(px(6.)).rounded_full().border_1().border_color(color).into_any_element(),
+    };
+    div().flex_none().size(px(12.)).h_flex().items_center().justify_center().child(sign)
+}
+
+/// What an agent is doing right now, in one line.
+fn now_line(m: &Member) -> Div {
+    let calls = m.mood.calls();
+    div()
+        .w_full()
+        .min_w_0()
+        .h_flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(theme::TEXT_SMALL))
+        .child(sign(m))
+        .child(div().flex_shrink_0().max_w_full().truncate().text_color(if calls { ink(tone(m.mood)) } else { theme::text_muted() }).child(m.label.clone()))
+        .when_some(m.detail.clone(), |d, detail| {
+            d.child(div().flex_1().min_w_0().truncate().font_family(theme::MONO).text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(detail))
+        })
+}
+
+fn timer(m: &Member) -> Option<Div> {
+    m.secs.map(|secs| {
+        div().flex_none().font_family(theme::MONO).text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(voice::format_call_timer(secs))
+    })
+}
+
+/// An agent in the list: who, what it is doing, since when. A click shows its progress.
+fn row(m: &Member, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let who = m.who.clone();
+    let decisions = decisions(m, (theme::primary(), theme::on_primary()), cx);
+    let over = matches!(m.mood, Mood::Done | Mood::Stopped | Mood::Idle);
+    div()
+        .w_full()
+        .flex_none()
+        .v_flex()
         .child(
             div()
-                .id("crew-cards")
+                .id(ElementId::Name(format!("crew-row-{who:?}").into()))
+                .debug_selector(|| format!("crew-row-{}", m.pane.map_or("queued".into(), |p| (p + 1).to_string())))
+                .w_full()
+                .px_2()
+                .py_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .h_flex()
+                .items_center()
+                .gap_2p5()
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_hover()))
+                .active(|d| d.bg(theme::bg_selected()))
+                .on_click(cx.listener(move |this, _, _, cx| this.crew_unfold(who.clone(), cx)))
+                .child(face(m, 28.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when_some(m.pane, |d, pane| d.child(agent_number(pane)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(theme::TEXT_UI))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if over { theme::text_muted() } else { theme::text() })
+                                        .child(m.title.clone()),
+                                )
+                                .children(timer(m)),
+                        )
+                        .child(now_line(m)),
+                ),
+        )
+        // Lined up with the text above.
+        .when(!decisions.is_empty(), |d| d.child(div().pl(px(46.)).pb_2().h_flex().gap_1().children(decisions)))
+}
+
+/// Everything about one agent, in place of the list: where it stands, what it changed, and its
+/// latest steps.
+fn progress(m: &Member, steps: &[Step], cx: &mut Context<Workspace>) -> impl IntoElement {
+    let who = m.who.clone();
+    let heading = div()
+        .v_flex()
+        .gap_1()
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .when_some(m.pane, |d, pane| d.child(agent_number(pane)))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(theme::TEXT_CHAT)).font_weight(FontWeight::MEDIUM).child(m.title.clone()))
+                .children(timer(m)),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .child(ui::agent_logo(m.agent, 11.))
+                .child(div().min_w_0().truncate().child(m.place.clone())),
+        );
+    let timeline = steps.iter().map(|s| {
+        let color = if s.failed { ink(theme::red()) } else if s.running { theme::text() } else { theme::text_muted() };
+        div()
+            .w_full()
+            .min_h(px(24.))
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(theme::TEXT_SMALL))
+            .text_color(color)
+            .child(icon(s.icon).size_3p5().flex_none().text_color(if s.failed || s.running { color } else { theme::text_faint() }))
+            .child(div().flex_1().min_w_0().truncate().child(s.text.clone()))
+            .when_some(s.delta, |d, (added, removed)| d.child(lines(added, removed)))
+    });
+    div()
+        .debug_selector(|| "crew-progress".into())
+        .flex_1()
+        .min_h_0()
+        .v_flex()
+        .child(
+            div().flex_none().px_2().pb_1().h_flex().child(
+                div()
+                    .id("crew-back")
+                    .debug_selector(|| "crew-back".into())
+                    .h(px(28.))
+                    .pl_1()
+                    .pr_2()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .text_size(px(theme::TEXT_SMALL))
+                    .text_color(theme::text_muted())
+                    .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                    .active(|d| d.bg(theme::bg_selected()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.crew_unfold(who.clone(), cx)))
+                    .child(icon("chevron-left").size_3p5())
+                    .child("Tous les agents"),
+            ),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(format!("crew-progress-{:?}", m.who).into()))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .track_scroll(&ws.master.crew_scroll)
-                .v_flex()
-                .gap_2()
-                .px_3()
-                .pt_1()
+                .px_4()
                 .pb_3()
-                .children(cards),
+                .v_flex()
+                .gap_3()
+                .child(heading)
+                .child(now_line(m))
+                .when_some(m.track, |d, (labels, done)| {
+                    let color = if matches!(m.mood, Mood::Failed | Mood::Done) { tone(m.mood) } else { theme::text_muted() };
+                    d.child(track(labels, done, color))
+                })
+                .when_some(m.result.clone(), |d, text| {
+                    d.child(div().text_size(px(theme::TEXT_SMALL)).line_height(relative(1.5)).text_color(theme::text()).child(crate::session::one_line(&text, 400)))
+                })
+                .children(figures(m))
+                .child(match steps.is_empty() {
+                    true => div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child("Ses étapes s'afficheront ici dès qu'il aura commencé."),
+                    false => div().w_full().v_flex().pt_2().border_t_1().border_color(theme::border_faint()).children(timeline),
+                }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px_2()
+                .py_2()
+                .border_t_1()
+                .border_color(theme::border_faint())
+                .child(actions(m, (theme::primary(), theme::on_primary()), cx)),
         )
 }
 
@@ -842,9 +1072,8 @@ pub fn ribbon(steps: &[Phase]) -> Div {
     }))
 }
 
-fn steps(labels: &[&'static str], done: usize, mood: Mood) -> Div {
-    let stuck = matches!(mood, Mood::Failed | Mood::Stopped);
-    let color = if stuck { mood.color() } else if mood == Mood::Done { theme::green() } else { gold() };
+/// Stages of a job, from launched to delivered; `color` for those behind it.
+fn track(labels: &[&'static str], done: usize, color: Hsla) -> Div {
     div().w_full().h_flex().gap(px(4.)).children(labels.iter().enumerate().map(|(i, label)| {
         let (past, current) = (i < done, i == done && done > 0);
         div()
@@ -873,6 +1102,19 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n > 1 { many } else { one })
 }
 
+/// Lines added and removed.
+fn lines(added: u32, removed: u32) -> Div {
+    let quiet = |color| ink(mix(color, theme::text_muted(), 0.4));
+    div()
+        .flex_none()
+        .h_flex()
+        .gap_1p5()
+        .font_family(theme::MONO)
+        .text_size(px(theme::TEXT_TINY))
+        .child(div().text_color(quiet(theme::green())).child(format!("+{added}")))
+        .child(div().text_color(quiet(theme::diff_del())).child(format!("−{removed}")))
+}
+
 /// Numbers of the work done: files, lines, commands, helpers.
 fn figures(m: &Member) -> Option<Div> {
     let w = &m.work;
@@ -881,21 +1123,13 @@ fn figures(m: &Member) -> Option<Div> {
         parts.push(div().child(plural(w.files, "fichier", "fichiers")));
     }
     if w.added + w.removed > 0 {
-        parts.push(
-            div()
-                .h_flex()
-                .gap_1p5()
-                .font_family(theme::MONO)
-                .text_size(px(theme::TEXT_TINY))
-                .child(div().text_color(ink(theme::green())).child(format!("+{}", w.added)))
-                .child(div().text_color(ink(theme::diff_del())).child(format!("−{}", w.removed))),
-        );
+        parts.push(lines(w.added, w.removed));
     }
     if w.commands > 0 {
         parts.push(div().child(plural(w.commands, "commande", "commandes")));
     }
     if m.subagents > 0 {
-        parts.push(div().text_color(ink(m.mood.color())).child(plural(m.subagents, "sous-agent", "sous-agents")));
+        parts.push(div().child(plural(m.subagents, "sous-agent", "sous-agents")));
     }
     (!parts.is_empty()).then(|| {
         div().h_flex().flex_wrap().items_center().gap_3().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).children(parts)
@@ -906,7 +1140,10 @@ fn action(id: &'static str, label: &'static str) -> Stateful<Div> {
     ui::ghost_button(id, label).px_2()
 }
 
-fn solid(id: &'static str, label: &'static str) -> Stateful<Div> {
+/// `(fill, text)` of the main button.
+type Accent = (Hsla, Hsla);
+
+fn solid(id: &'static str, label: &'static str, (fill, text): Accent) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(28.))
@@ -916,12 +1153,19 @@ fn solid(id: &'static str, label: &'static str) -> Stateful<Div> {
         .h_flex()
         .items_center()
         .cursor_pointer()
-        .bg(gold())
-        .text_color(on_gold())
+        .bg(fill)
+        .text_color(text)
         .text_size(px(theme::TEXT_SMALL))
         .font_weight(FontWeight::MEDIUM)
         .hover(|d| d.opacity(0.88))
         .child(label)
+}
+
+/// The cat of a member with the face of what it does, still: the stage is where things move.
+fn face(m: &Member, size: f32) -> AnyElement {
+    let rest = AvatarPose { left_open: 0.0, right_open: 0.0, tilt_deg: 6.0, ..AvatarPose::default() };
+    let pose = m.mood.phase().map(|p| face_pose(p, 0.0)).unwrap_or(rest);
+    div().flex_none().size(px(size)).child(avatar::render_at(m.cat, pose, AvatarCue::None, size)).into_any_element()
 }
 
 /// The cat of a member with the face of what it does, in a tile of the same colour.
@@ -939,7 +1183,8 @@ fn portrait(m: &Member, size: f32) -> AnyElement {
     }
 }
 
-pub fn card(m: &Member, unfolded: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// Card of an agent under the voice, during a call.
+pub fn card(m: &Member, cx: &mut Context<Workspace>) -> impl IntoElement {
     let color = m.mood.color();
     let who = m.who.clone();
     let base = div().w_full().v_flex().gap_2().p_3().rounded(px(theme::RADIUS_CARD)).border_1();
@@ -1015,33 +1260,38 @@ pub fn card(m: &Member, unfolded: bool, cx: &mut Context<Workspace>) -> impl Int
         .id(ElementId::Name(format!("crew-card-{who:?}").into()))
         .flex_none()
         .child(clickable.child(head).child(status).when(!m.work.ribbon.is_empty(), |d| d.child(ribbon(&m.work.ribbon))))
-        .when(unfolded, |d| {
-            d.child(
-                div()
-                    .w_full()
-                    .v_flex()
-                    .gap_2p5()
-                    .overflow_hidden()
-                    .children(figures(m))
-                    .when_some(m.result.clone(), |d, text| {
-                        d.child(
-                            div()
-                                .text_size(px(theme::TEXT_SMALL))
-                                .line_height(relative(1.5))
-                                .text_color(theme::text())
-                                .child(crate::session::one_line(&text, 240)),
-                        )
-                    })
-                    .when_some(m.track, |d, (labels, done)| d.child(steps(labels, done, m.mood)))
-                    .child(actions(m, cx))
-                    .with_animation("crew-more", Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()), |el, a| {
-                        el.opacity(a).max_h(px(260. * a))
-                    }),
-            )
-        })
+        .child(
+            div()
+                .w_full()
+                .v_flex()
+                .gap_2p5()
+                .overflow_hidden()
+                .children(figures(m))
+                .when_some(m.result.clone(), |d, text| {
+                    d.child(
+                        div()
+                            .text_size(px(theme::TEXT_SMALL))
+                            .line_height(relative(1.5))
+                            .text_color(theme::text())
+                            .child(crate::session::one_line(&text, 240)),
+                    )
+                })
+                .when_some(m.track, |d, (labels, done)| {
+                    let color = match m.mood {
+                        Mood::Failed | Mood::Stopped => color,
+                        Mood::Done => theme::green(),
+                        _ => gold(),
+                    };
+                    d.child(track(labels, done, color))
+                })
+                .child(actions(m, (gold(), on_gold()), cx))
+                .with_animation("crew-more", Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()), |el, a| {
+                    el.opacity(a).max_h(px(260. * a))
+                }),
+        )
 }
 
-/// Top of a card: a click folds or unfolds it.
+/// Top of a card: a click puts it away.
 fn members_fold(who: Who, cx: &mut Context<Workspace>) -> Stateful<Div> {
     div()
         .id("crew-fold")
@@ -1052,22 +1302,31 @@ fn members_fold(who: Who, cx: &mut Context<Workspace>) -> Stateful<Div> {
         .on_click(cx.listener(move |this, _, _, cx| this.crew_unfold(who.clone(), cx)))
 }
 
-fn actions(m: &Member, cx: &mut Context<Workspace>) -> Div {
-    let job = match m.who {
+fn job_of(m: &Member) -> Option<crate::master_jobs::JobId> {
+    match m.who {
         Who::Job(id) => Some(id),
         _ => None,
-    };
+    }
+}
+
+/// What only the user can decide about an agent: allow or refuse, merge or check again.
+fn decisions(m: &Member, accent: Accent, cx: &mut Context<Workspace>) -> Vec<Stateful<Div>> {
+    let Some(pane) = m.pane else { return Vec::new() };
+    let mut out = Vec::new();
+    if m.mood == Mood::Waiting {
+        out.push(solid("crew-allow", "Autoriser", accent).on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, true, cx))));
+        out.push(action("crew-deny", "Refuser").on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, false, cx))));
+    }
+    if let (Some(id), Some(label)) = (job_of(m), m.merge) {
+        out.push(solid("crew-merge", label, accent).on_click(cx.listener(move |this, _, window, cx| this.master_merge_job(id, window, cx))));
+    }
+    out
+}
+
+fn actions(m: &Member, accent: Accent, cx: &mut Context<Workspace>) -> Div {
     let working = m.mood.live() || m.mood == Mood::Queued;
-    let mut row = div().w_full().h_flex().flex_wrap().items_center().gap_1();
+    let mut row = div().w_full().h_flex().flex_wrap().items_center().gap_1().children(decisions(m, accent, cx));
     if let Some(pane) = m.pane {
-        if m.mood == Mood::Waiting {
-            row = row
-                .child(solid("crew-allow", "Autoriser").on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, true, cx))))
-                .child(action("crew-deny", "Refuser").on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, false, cx))));
-        }
-        if let (Some(id), Some(label)) = (job, m.merge) {
-            row = row.child(solid("crew-merge", label).on_click(cx.listener(move |this, _, window, cx| this.master_merge_job(id, window, cx))));
-        }
         row = row
             .child(action("crew-open", "Ouvrir").on_click(cx.listener(move |this, _, window, cx| {
                 this.master_open = false;
@@ -1075,7 +1334,7 @@ fn actions(m: &Member, cx: &mut Context<Workspace>) -> Div {
             })))
             .child(action("crew-write", "Écrire").on_click(cx.listener(move |this, _, window, cx| this.master_answer(pane, window, cx))));
     }
-    if let Some(id) = job.filter(|_| working) {
+    if let Some(id) = job_of(m).filter(|_| working) {
         row = row.child(
             action("crew-stop", "Arrêter")
                 .debug_selector(|| "crew-stop".into())
@@ -1135,20 +1394,6 @@ pub fn strip(members: &[Member], cx: &mut Context<Workspace>) -> impl IntoElemen
         .border_b_1()
         .border_color(theme::border())
         .children(chips)
-}
-
-/// Icon of an example request in its coloured tile.
-pub fn tile(glyph: &str, color: Hsla) -> Div {
-    div()
-        .flex_none()
-        .size(px(28.))
-        .rounded(px(theme::RADIUS_CONTROL))
-        .bg(color.opacity(0.16))
-        .text_color(color)
-        .h_flex()
-        .items_center()
-        .justify_center()
-        .child(icon(glyph).size_4())
 }
 
 #[cfg(test)]

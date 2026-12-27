@@ -11,8 +11,8 @@ use crate::attention::AttentionState;
 use crate::avatar::{self, AvatarKind};
 use crate::master;
 use crate::master_jobs::{Job, JobId, JobState};
-use crate::messages::tool_icon;
-use crate::session::{Item, SubagentStatus};
+use crate::messages::{tool_icon, tool_target, tool_verb};
+use crate::session::{one_line, ApprovalState, Item, SubagentStatus, ToolState};
 use crate::theme;
 use crate::working::phase_color;
 use crate::workspace::Workspace;
@@ -21,6 +21,8 @@ use crate::workspace::Workspace;
 pub const STAGE_MAX: usize = 8;
 /// Steps kept in the ribbon of an agent.
 pub const RIBBON: usize = 48;
+/// Steps listed in the progress of an agent.
+pub const STEPS: usize = 40;
 
 /// Identity of a member, stable while it is on screen.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -182,6 +184,40 @@ pub fn work(items: &[Item]) -> Work {
     out.ribbon.drain(..extra);
     out.files = files.len();
     out
+}
+
+/// One thing an agent did or is doing, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub icon: &'static str,
+    pub text: String,
+    pub delta: Option<(u32, u32)>,
+    pub running: bool,
+    pub failed: bool,
+}
+
+/// The latest steps of an agent, newest first.
+pub fn steps(items: &[Item]) -> Vec<Step> {
+    let step = |icon, text: &str| Step { icon, text: one_line(text, 160), delta: None, running: false, failed: false };
+    items
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            Item::Tool { name, summary, state, delta, .. } => {
+                let (icon, running) = (tool_icon(name), *state == ToolState::Running);
+                let verb = tool_verb(icon, running).unwrap_or(name);
+                let text = format!("{verb} {}", tool_target(icon, summary));
+                Some(Step { delta: *delta, running, failed: *state == ToolState::Failed, ..step(icon, &text) })
+            }
+            Item::Assistant(text) if !text.trim().is_empty() => Some(step("message-square", text)),
+            Item::Approval { tool, description, state: ApprovalState::Pending, .. } => {
+                Some(Step { running: true, ..step("shield-alert", &format!("Demande {tool} : {description}")) })
+            }
+            Item::Error(text) => Some(Step { failed: true, ..step("circle-alert", text) }),
+            _ => None,
+        })
+        .take(STEPS)
+        .collect()
 }
 
 /// Steps of a delegated job and how many are behind it: `(labels, done)`.
@@ -383,6 +419,23 @@ mod tests {
         let w = work(&items);
         assert_eq!(w.ribbon.len(), RIBBON);
         assert!(w.ribbon.iter().all(|p| *p == Phase::Running));
+    }
+
+    #[test]
+    fn steps_are_told_newest_first() {
+        let mut items = vec![
+            Item::User("Corrige la connexion".into()),
+            tool("Read", "src/a.rs", None),
+            tool("Edit", "src/a.rs", Some((10, 2))),
+            Item::Assistant("Fini.\nTout passe.".into()),
+            Item::Tool { id: "t".into(), name: "Bash".into(), summary: "cargo test".into(), state: ToolState::Running, output: None, delta: None },
+        ];
+        let told = steps(&items);
+        assert_eq!(told.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["Exécute cargo test", "Fini. Tout passe.", "Modifié a.rs", "Lu a.rs"]);
+        assert!(told[0].running && !told[1].running);
+        assert_eq!(told[2].delta, Some((10, 2)));
+        items.extend((0..STEPS).map(|_| tool("Bash", "ls", None)));
+        assert_eq!(steps(&items).len(), STEPS);
     }
 
     #[test]

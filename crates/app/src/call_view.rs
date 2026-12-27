@@ -594,7 +594,7 @@ pub fn call_page(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -
         Some(FeedItem::Error(e)) => Some(e.clone()),
         _ => None,
     });
-    let cards: Vec<_> = focus.into_iter().map(|m| crew_view::card(m, true, cx).into_any_element()).collect();
+    let cards: Vec<_> = focus.into_iter().map(|m| crew_view::card(m, cx).into_any_element()).collect();
     let stage = div()
         .id("master-call-stage")
         .debug_selector(|| "master-call-stage".into())
