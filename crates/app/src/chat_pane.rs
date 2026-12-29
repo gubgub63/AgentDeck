@@ -587,6 +587,35 @@ impl ChatPane {
         })
     }
 
+    /// `request_id` still waits for a decision.
+    pub(crate) fn awaits(&self, request_id: &str) -> bool {
+        self.transcript.items.iter().any(
+            |i| matches!(i, Item::Approval { request_id: id, state: ApprovalState::Pending, .. } if id == request_id),
+        )
+    }
+
+    /// The agent of this conversation is not running any more: nothing sent would reach it.
+    pub(crate) fn agent_is_gone(&self) -> bool {
+        self.transcript.status == Status::Exited || self.commands.as_ref().is_none_or(UnboundedSender::is_closed)
+    }
+
+    pub(crate) fn turn_began(&self) -> Option<i64> {
+        self.turn_started_ms
+    }
+
+    pub(crate) fn waiting_messages(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// A message of the user, from their phone. It waits for its turn like any other.
+    pub(crate) fn send_from_afar(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.is_busy() && matches!(bash::parse_composer(&text), ComposerLine::Agent(_)) {
+            self.send_or_queue(text, Vec::new(), cx);
+        } else {
+            self.autosend(text, cx);
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         matches!(self.transcript.status, Status::Working | Status::WaitingApproval)
     }

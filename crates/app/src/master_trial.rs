@@ -2431,3 +2431,96 @@ fn a_planet_filters_the_conversations() {
         assert!(b.cx.debug_bounds(rows[1]).is_some());
     });
 }
+
+/// A phone, past the door: what it hears, and what it knows of the chat on its screen.
+struct Phone {
+    heard: tokio::sync::mpsc::Receiver<String>,
+    last: std::collections::HashMap<String, serde_json::Value>,
+    items: Vec<serde_json::Value>,
+}
+
+impl Phone {
+    fn join(b: &mut Bench) -> Self {
+        let (out, heard) = tokio::sync::mpsc::channel(64);
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.set_remote(true, window, cx);
+            assert_eq!(ws.remote.error, None);
+            ws.on_phone(agentdeck_remote::Event::Joined { client: 1, device: "phone".into(), out }, window, cx);
+        });
+        Self { heard, last: Default::default(), items: Vec::new() }
+    }
+
+    fn say(&mut self, b: &mut Bench, message: serde_json::Value) {
+        b.ws.update_in(b.cx, |ws, window, cx| ws.on_phone(agentdeck_remote::Event::Said { client: 1, message }, window, cx));
+    }
+
+    fn listen(&mut self) {
+        while let Ok(line) = self.heard.try_recv() {
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let kind = message["type"].as_str().unwrap().to_string();
+            if kind == "chat" {
+                self.items.truncate(message["keep"].as_u64().unwrap() as usize);
+                self.items.extend(message["items"].as_array().unwrap().iter().cloned());
+            }
+            self.last.insert(kind, message);
+        }
+    }
+
+    fn until(&mut self, b: &mut Bench, what: &str, done: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.listen();
+            if done(self) {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "still waiting for {what}\nitems: {:#?}\nlive: {:#?}", self.items, self.last.get("live"));
+            b.step();
+        }
+    }
+
+    fn live(&self) -> &serde_json::Value {
+        &self.last["live"]["chats"][0]
+    }
+
+    fn says(&self, text: &str) -> bool {
+        self.items.iter().any(|i| i["kind"] == "agent" && i["text"].as_str().is_some_and(|t| t.contains(text)))
+    }
+}
+
+/// From the phone alone: start an agent, allow what it asks, read its answer, stop it, write again.
+#[test]
+fn a_phone_follows_an_agent() {
+    trial("a_phone_follows_an_agent", |b| {
+        let mut phone = Phone::join(b);
+        phone.until(b, "the projects", |p| p.last.contains_key("home"));
+        let home = phone.last["home"].clone();
+        let alpha = home["projects"].as_array().unwrap().iter().find(|p| p["name"] == "alpha").expect("alpha")["id"].clone();
+        assert!(home["agents"].as_array().unwrap().iter().any(|a| a["id"] == "cursor"), "{home:#}");
+        assert_eq!(home["colors"]["dark"]["text"].as_str().map(str::len), Some(8));
+
+        let focused = b.read(|ws| ws.focused);
+        phone.say(b, json!({"op": "new", "project": alpha, "agent": "cursor", "permission": "ask", "text": "please ask"}));
+        phone.until(b, "the request", |p| p.live()["request"]["state"] == "asking");
+        assert_eq!(b.read(|ws| ws.focused), focused, "the Mac must keep showing what it showed");
+        assert!(phone.last.contains_key("started"), "{:?}", phone.last.get("problem"));
+        assert_eq!(phone.live()["state"], "asking");
+        assert_eq!(phone.items[0]["kind"], "user");
+        let chat = phone.live()["id"].clone();
+        let request = phone.live()["request"]["request"].clone();
+
+        phone.say(b, json!({"op": "decide", "chat": chat, "request": request, "decision": "allow"}));
+        phone.until(b, "the answer", |p| p.says("Rapport de cursor") && p.live()["request"].is_null());
+
+        // The same request again: too late, and said so.
+        phone.say(b, json!({"op": "decide", "chat": chat, "request": request, "decision": "deny"}));
+        phone.until(b, "the refusal", |p| p.last.contains_key("problem"));
+
+        phone.say(b, json!({"op": "send", "chat": phone.live()["id"], "text": "hang"}));
+        phone.until(b, "the work", |p| p.live()["state"] == "working" && !p.live()["since"].is_null());
+        phone.say(b, json!({"op": "stop", "chat": phone.live()["id"]}));
+        phone.until(b, "the stop", |p| p.live()["state"] != "working");
+
+        b.ws.update_in(b.cx, |ws, window, cx| ws.on_phone(agentdeck_remote::Event::Left { client: 1 }, window, cx));
+        assert_eq!(b.read(|ws| ws.remote.connected()), 0);
+    });
+}

@@ -232,6 +232,18 @@ impl ChatPane {
         cx.notify();
     }
 
+    /// Answer every question of a request at once. False when it is not waiting for that.
+    pub(crate) fn answer_all(&mut self, id: &str, given: Vec<Vec<String>>, cx: &mut Context<Self>) -> bool {
+        let pending = self.pending_questions().filter(|(request, _)| *request == id);
+        let Some(count) = pending.map(|(_, questions)| questions.len()) else { return false };
+        if given.len() != count || given.iter().any(Vec::is_empty) {
+            return false;
+        }
+        self.answering = Some(Answering { request_id: id.to_string(), ix: count - 1, answers: given });
+        self.next_question(cx);
+        true
+    }
+
     fn previous_question(&mut self, cx: &mut Context<Self>) {
         if let Some((mut state, _)) = self.answering() {
             state.ix = state.ix.saturating_sub(1);

@@ -284,7 +284,7 @@ impl Workspace {
     }
 
     /// A pane out of sight for a new task: an empty one, a new one, else one whose task is over.
-    fn pane_for_task(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+    pub(crate) fn pane_for_task(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         let first = crate::tiles::MAX_PANES;
         let free = |ws: &Self, i: usize| !ws.layout.contains(i) && ws.master.board.on_pane(i).is_none();
         if let Some(i) = (first..self.panes.len()).find(|i| free(self, *i) && self.panes[*i].read(cx).kind.is_none()) {

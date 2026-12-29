@@ -84,7 +84,15 @@ fn processes(text: &str) -> HashMap<u32, Process> {
 
 /// Servers started by the app from `folder` or below.
 pub fn of(folder: &Path) -> Vec<Server> {
-    let Ok(folder) = folder.canonicalize() else { return Vec::new() };
+    of_each(&[folder.to_path_buf()]).into_iter().map(|(_, server)| server).collect()
+}
+
+/// The same for several folders, with the index of the deepest one that holds each server.
+pub fn of_each(folders_asked: &[PathBuf]) -> Vec<(usize, Server)> {
+    let asked: Vec<(usize, PathBuf)> = folders_asked.iter().enumerate().filter_map(|(i, f)| Some((i, f.canonicalize().ok()?))).collect();
+    if asked.is_empty() {
+        return Vec::new();
+    }
     let found = listening(&run("/usr/sbin/lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]));
     if found.is_empty() {
         return Vec::new();
@@ -94,13 +102,17 @@ pub fn of(folder: &Path) -> Vec<Server> {
     let folders = folders(&run("/usr/sbin/lsof", &["-a", "-d", "cwd", "-Fpn", "-p", &pids.join(",")]));
     let all = processes(&run("/bin/ps", &["-Eaxww", "-o", "pid=,ppid=,command="]));
     let app = std::process::id();
-    let mut servers: Vec<Server> = found
+    let home = |pid: &u32| {
+        let at = folders.get(pid)?;
+        asked.iter().filter(|(_, f)| at.starts_with(f)).max_by_key(|(_, f)| f.components().count()).map(|(i, _)| *i)
+    };
+    let mut servers: Vec<(usize, Server)> = found
         .into_iter()
-        .filter(|(pid, s)| *pid != app && s.port != NODE_DEBUGGER && folders.get(pid).is_some_and(|f| f.starts_with(&folder)) && started_by(app, *pid, &all))
-        .map(|(_, s)| s)
+        .filter(|(pid, s)| *pid != app && s.port != NODE_DEBUGGER)
+        .filter_map(|(pid, s)| Some((home(&pid)?, s)).filter(|_| started_by(app, pid, &all)))
         .collect();
-    servers.sort_by_key(|s| s.port);
-    servers.dedup_by_key(|s| s.port);
+    servers.sort_by_key(|(_, s)| s.port);
+    servers.dedup_by_key(|(_, s)| s.port);
     servers
 }
 

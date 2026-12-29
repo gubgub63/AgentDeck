@@ -204,6 +204,9 @@ pub struct Settings {
     /// Agents may use the browser panel. Default on.
     #[serde(default = "default_on")]
     pub browser_tools: bool,
+    /// A paired phone may connect. Off unless the user turned it on.
+    #[serde(default)]
+    pub remote: bool,
     /// Model of the Master (`claude --model` value).
     #[serde(default = "default_master_model")]
     pub master_model: String,
@@ -246,6 +249,7 @@ impl Default for Settings {
             verify_commands: HashMap::new(),
             notifications: true,
             browser_tools: true,
+            remote: false,
             master_model: default_master_model(),
             master_voice: None,
             master_speed: 1.0,

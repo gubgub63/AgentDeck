@@ -50,6 +50,7 @@ mod messages;
 mod mission;
 mod notify;
 mod palette;
+mod remote;
 mod running;
 mod session;
 mod settings;

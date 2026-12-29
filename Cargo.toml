@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/backend-claude", "crates/backend-codex", "crates/backend-acp", "crates/cli", "crates/store", "crates/voice-io", "crates/app"]
+members = ["crates/core", "crates/backend-claude", "crates/backend-codex", "crates/backend-acp", "crates/cli", "crates/store", "crates/voice-io", "crates/remote", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ agentdeck-codex = { path = "crates/backend-codex" }
 agentdeck-acp = { path = "crates/backend-acp" }
 agentdeck-store = { path = "crates/store" }
 agentdeck-voice-io = { path = "crates/voice-io" }
+agentdeck-remote = { path = "crates/remote" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -122,6 +122,7 @@ pub struct Workspace {
     pub side: SideState,
     pub files: Entity<crate::files::Files>,
     pub terminals: crate::terminal::Terminals,
+    pub remote: crate::remote::Remote,
     pub comment_input: Entity<InputState>,
     pub verify_cmd_input: Entity<InputState>,
     pub verify_status: VerifyStatus,
@@ -154,9 +155,9 @@ pub struct Workspace {
     /// Mission Control card grid replaces the pane tiles while true.
     pub mission_control: bool,
     /// Per-pane `DoneUnread`: set when a turn finishes unfocused, cleared on focus.
-    done_unread: Vec<bool>,
+    pub(crate) done_unread: Vec<bool>,
     /// True between `TurnBegan` and `TurnFinished` so send + backend start share one turn id.
-    turn_armed: Vec<bool>,
+    pub(crate) turn_armed: Vec<bool>,
     notify_gate: NotifyGate,
     /// Last known window activation; background windows count as unfocused.
     pub(crate) window_active: bool,
@@ -429,6 +430,7 @@ impl Workspace {
             side: SideState::default(),
             files,
             terminals: Default::default(),
+            remote: Default::default(),
             comment_input,
             verify_cmd_input,
             verify_status: if settings::verify_disabled() { VerifyStatus::Disabled } else { VerifyStatus::Idle },
@@ -481,6 +483,7 @@ impl Workspace {
         };
         ws.apply_focus(cx);
         ws.serve_agents(window, cx);
+        ws.follow_remote(window, cx);
         ws.load_projects(cx);
         ws.open_on_latest(window, cx);
         let clicked = cx.observe_global_in::<notify::Clicked>(window, |ws, window, cx| ws.open_clicked(window, cx));
@@ -1279,7 +1282,7 @@ impl Workspace {
         }
     }
 
-    fn drop_conversations(&mut self, ids: &[String]) {
+    pub(crate) fn drop_conversations(&mut self, ids: &[String]) {
         for entry in &mut self.projects {
             entry.conversations.retain(|c| !ids.iter().any(|id| id == &c.id));
         }

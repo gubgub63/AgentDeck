@@ -21,6 +21,7 @@ pub enum Section {
     Models,
     Master,
     Verify,
+    Phone,
 }
 
 impl Section {
@@ -31,6 +32,7 @@ impl Section {
             Section::Models => t("Modèles par défaut", "Default models"),
             Section::Master => t("Master vocal", "Voice Master"),
             Section::Verify => t("Vérification", "Verification"),
+            Section::Phone => t("Téléphone", "Phone"),
         }
     }
 
@@ -41,11 +43,12 @@ impl Section {
             Section::Models => "cpu",
             Section::Master => "audio-lines",
             Section::Verify => "shield-check",
+            Section::Phone => "smartphone",
         }
     }
 
     /// Current value, readable without unfolding the section.
-    fn summary(self) -> String {
+    fn summary(self, ws: &Workspace) -> String {
         let s = settings::current();
         match self {
             Section::Theme => theme::color_theme_label(s.color_theme).into(),
@@ -57,6 +60,7 @@ impl Section {
             ),
             Section::Master => settings::resolve_master_model(&s.master_model, &s.default_claude_model).label.into(),
             Section::Verify => if s.verify_disabled { t("Désactivée", "Off") } else { t("Activée", "On") }.into(),
+            Section::Phone => crate::remote::page::summary(ws),
         }
     }
 }
@@ -107,6 +111,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .child(section(ws, Section::Models, |_, cx| models_body(cx), cx))
                         .child(section(ws, Section::Master, |_, cx| master_body(cx), cx))
                         .child(section(ws, Section::Verify, verify_body, cx))
+                        .child(section(ws, Section::Phone, crate::remote::page::body, cx))
                         .child(browser_row(cx))
                         .child(notifications_row(cx)),
                 ),
@@ -159,7 +164,7 @@ fn section(
                 )
                 .when(!open, |d| {
                     d.child(
-                        div().flex_none().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(section.summary()),
+                        div().flex_none().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(section.summary(ws)),
                     )
                 })
                 .child(
@@ -178,7 +183,7 @@ fn section(
         }))
 }
 
-fn heading(title: impl Into<SharedString>, note: Option<SharedString>) -> Div {
+pub(crate) fn heading(title: impl Into<SharedString>, note: Option<SharedString>) -> Div {
     div()
         .v_flex()
         .gap_0p5()
@@ -190,7 +195,7 @@ fn heading(title: impl Into<SharedString>, note: Option<SharedString>) -> Div {
         })
 }
 
-fn setting_row(title: &'static str, note: Option<SharedString>, control: impl IntoElement) -> Div {
+pub(crate) fn setting_row(title: &'static str, note: Option<SharedString>, control: impl IntoElement) -> Div {
     div().h_flex().items_center().gap_4().child(heading(title, note)).child(div().flex_none().child(control))
 }
 

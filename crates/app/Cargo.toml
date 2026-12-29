@@ -31,6 +31,8 @@ agentdeck-codex.workspace = true
 agentdeck-acp.workspace = true
 agentdeck-store.workspace = true
 agentdeck-voice-io.workspace = true
+agentdeck-remote.workspace = true
+qrcode = { version = "0.14", default-features = false }
 tokio.workspace = true
 anyhow.workspace = true
 serde.workspace = true
