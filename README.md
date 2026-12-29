@@ -140,6 +140,25 @@ A card floats at the top right of the chats: the branch, the changes, the pull r
 
 Agents can use that same page: open an address, read it, click, type, take a picture, check the console. Reading and opening a local address are free; clicking, typing, running a script or opening another site follow the chat's permission level. This can be turned off in the settings, and applies to new conversations.
 
+### iPhone
+
+A companion iPhone app follows the agents working on your Mac: the chats as they are written, the approvals and questions waiting for you, what each agent is doing with its tasks and helpers, and the pages of the dev servers they started. You can answer, stop an agent or start a new conversation. The Mac must be on, with AgentDeck open. The Master, Arena and the terminal stay on the Mac, and there are no push notifications yet.
+
+Access is off by default. Turn it on in the settings, under **Phone**, then scan the code with the iPhone. The two talk directly over an encrypted connection, with no server in between. A paired phone can start agents and approve commands on your Mac: the same page lists the phones and removes one. Away from home, both devices need to be on the same private network, for example with [Tailscale](https://tailscale.com).
+
+The app is not on the App Store. To install it from Xcode (iOS 17 or later):
+
+1. Create `apps/ios/Signing.local.xcconfig` (ignored by git) with your team and an identifier of your own:
+
+   ```
+   DEVELOPMENT_TEAM = ABCDE12345
+   PRODUCT_BUNDLE_IDENTIFIER_BASE = com.you.agentdeck
+   ```
+
+2. Open `apps/ios/AgentDeck.xcodeproj`, choose your iPhone and press Run.
+
+With a free Apple account, the app has to be installed again every 7 days.
+
 ### Reviewing changes
 
 <p align="center">
@@ -153,7 +172,7 @@ Agents can use that same page: open an address, read it, click, type, take a pic
 
 ### Settings
 
-`⌘,` opens the settings: language, color theme, background opacity, message color, default models, Master (model, voice, speed, interruptions, daily cap), verification, browser for the agents and desktop notifications.
+`⌘,` opens the settings: language, color theme, background opacity, message color, default models, Master (model, voice, speed, interruptions, daily cap), verification, browser for the agents, phone access and desktop notifications.
 
 ## Shortcuts
 
@@ -200,6 +219,8 @@ AgentDeck keeps its data in `~/Library/Application Support/AgentDeck/`: projects
 | `crates/backend-acp` | Cursor and Copilot over the Agent Client Protocol |
 | `crates/store` | State on disk, read-only access to CLI transcripts |
 | `crates/voice-io` | Audio engine for voice calls (Swift bridge) |
+| `crates/remote` | Encrypted link between the Mac and the iPhone |
+| `apps/ios` | iPhone app (SwiftUI) |
 | `crates/cli` | Headless test client (`agentdeck-cli`) |
 
 ```bash

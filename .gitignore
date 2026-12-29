@@ -1,3 +1,7 @@
 target/
 .DS_Store
 graphify-out/
+
+# iPhone app: your team, and what Xcode writes for you
+apps/ios/Signing.local.xcconfig
+xcuserdata/

@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "AgentDeck scans the code your Mac shows.";
+"NSLocalNetworkUsageDescription" = "AgentDeck talks to your Mac on the local network.";

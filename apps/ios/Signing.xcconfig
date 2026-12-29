@@ -1,0 +1,7 @@
+// To run on an iPhone, write your team and an identifier of your own in Signing.local.xcconfig
+// (git ignores it):
+//   DEVELOPMENT_TEAM = ABCDE12345
+//   PRODUCT_BUNDLE_IDENTIFIER_BASE = com.you.agentdeck
+PRODUCT_BUNDLE_IDENTIFIER_BASE = dev.agentdeck.phone
+CODE_SIGN_STYLE = Automatic
+#include? "Signing.local.xcconfig"
