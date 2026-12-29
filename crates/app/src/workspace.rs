@@ -1,5 +1,6 @@
 //! Root view: owns projects, panes, layout and focus; routes sidebar actions to panes.
 
+use crate::i18n::{t, Language};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -287,20 +288,20 @@ impl Workspace {
             async {}
         }));
 
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Rechercher", "Search")));
         subs.push(cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
             }
         }));
-        let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher une conversation, une action, un projet"));
-        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commenter cette ligne"));
+        let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Rechercher une conversation, une action, un projet", "Search chats, actions, projects")));
+        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Commenter cette ligne", "Comment on this line")));
         subs.push(cx.subscribe_in(&comment_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.queue_diff_comment(window, cx);
             }
         }));
-        let verify_cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder("Détection automatique"));
+        let verify_cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Détection automatique", "Auto-detect")));
         subs.push(cx.subscribe_in(&verify_cmd_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.save_verify_override(cx);
@@ -319,7 +320,7 @@ impl Workspace {
         let arena_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 8)
-                .placeholder("Décris la tâche. Chaque candidat la reçoit telle quelle.")
+                .placeholder(t("Décris la tâche. Chaque candidat la reçoit telle quelle.", "Describe the task. Each candidate gets it as written."))
         });
         subs.push(cx.subscribe_in(&arena_prompt, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -331,7 +332,7 @@ impl Workspace {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("Écris au Master")
+                .placeholder(t("Écris au Master", "Write to Master"))
         });
         subs.push(cx.subscribe_in(&master_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => this.master_send_input(window, cx),
@@ -536,7 +537,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Ajouter le projet".into()),
+            prompt: Some(t("Ajouter le projet", "Add project").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -692,7 +693,7 @@ impl Workspace {
             Slot::Start(ix) => (ix, true),
             Slot::Full => {
                 self.panes[self.focused].update(cx, |p, cx| {
-                    p.push_notice("Tous les agents travaillent déjà. Attends qu'un agent finisse ou arrête-le.".into(), cx)
+                    p.push_notice(t("Tous les agents travaillent déjà. Attends qu'un agent finisse ou arrête-le.", "All agents are busy. Wait for one to finish or stop it.").into(), cx)
                 });
                 return None;
             }
@@ -743,7 +744,7 @@ impl Workspace {
                 pane.update(cx, |p, cx| p.begin_with(kind, project, None, Some(wt), None, window, cx));
             }
             Err(e) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Impossible de créer la worktree : {e:#}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(tr!("Impossible de créer la worktree : {e:#}", "Could not create the worktree: {e:#}"), cx));
             }
         }
         cx.notify();
@@ -777,18 +778,18 @@ impl Workspace {
             Ok(ApplyResult::Applied { branch, .. }) => {
                 pane.update(cx, |p, cx| {
                     p.refresh_worktree_stat();
-                    p.push_notice(format!("Worktree appliquée sur {branch}."), cx);
+                    p.push_notice(tr!("Worktree appliquée sur {branch}.", "Worktree applied to {branch}."), cx);
                 });
             }
             Ok(ApplyResult::Conflict { files, output }) => {
                 let list = if files.is_empty() { output } else { files.join(", ") };
-                pane.update(cx, |p, cx| p.push_notice(format!("Conflit à l'application : {list}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(tr!("Conflit à l'application : {list}", "Conflict while applying: {list}"), cx));
             }
             Ok(ApplyResult::Failed { message }) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Application échouée : {message}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(tr!("Application échouée : {message}", "Apply failed: {message}"), cx));
             }
             Err(e) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Application échouée : {e:#}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(tr!("Application échouée : {e:#}", "Apply failed: {e:#}"), cx));
             }
         }
         self.reload_changes(cx);
@@ -799,7 +800,7 @@ impl Workspace {
         let Some(wt) = pane.read(cx).worktree.clone() else { return };
         pane.update(cx, |p, cx| p.close_session(cx));
         if let Err(e) = worktree::remove(&wt) {
-            pane.update(cx, |p, cx| p.push_notice(format!("Nettoyage de la worktree échoué : {e:#}"), cx));
+            pane.update(cx, |p, cx| p.push_notice(tr!("Nettoyage de la worktree échoué : {e:#}", "Worktree cleanup failed: {e:#}"), cx));
         }
         let _ = window;
         cx.notify();
@@ -932,7 +933,7 @@ impl Workspace {
         let store = match worktree::store_for_repo(&project.path, &worktree::default_store_root()) {
             Ok(s) => s,
             Err(e) => {
-                self.arena_setup_error = Some(format!("Arena a besoin d'un dépôt Git : {e:#}"));
+                self.arena_setup_error = Some(tr!("Arena a besoin d'un dépôt Git : {e:#}", "Arena needs a Git repository: {e:#}"));
                 cx.notify();
                 return;
             }
@@ -953,7 +954,7 @@ impl Workspace {
         let run = match ArenaRun::start(&project.path, &store, prompt.as_str(), slots.clone()) {
             Ok(r) => r,
             Err(e) => {
-                self.arena_setup_error = Some(format!("Impossible de lancer l'Arena : {e:#}"));
+                self.arena_setup_error = Some(tr!("Impossible de lancer l'Arena : {e:#}", "Could not launch Arena: {e:#}"));
                 cx.notify();
                 return;
             }
@@ -1074,15 +1075,15 @@ impl Workspace {
                 }
                 self.reload_all(cx);
                 self.panes[0].update(cx, |p, cx| {
-                    p.push_notice(format!("Arena {} retenu et appliqué sur {branch}.", winner.label()), cx);
+                    p.push_notice(tr!("Arena {} retenu et appliqué sur {branch}.", "Arena {} picked and applied to {branch}.", winner.label()), cx);
                 });
             }
             Ok(ApplyResult::Conflict { files, output }) => {
                 if let Some(live) = self.arena_live.as_mut() {
                     live.notice = Some(if files.is_empty() {
-                        format!("Conflit : {output}")
+                        tr!("Conflit : {output}", "Conflict: {output}")
                     } else {
-                        format!("Conflit : {}", files.join(", "))
+                        tr!("Conflit : {}", "Conflict: {}", files.join(", "))
                     });
                 }
             }
@@ -1737,8 +1738,8 @@ impl Workspace {
         let target = origin.unwrap_or_else(|| self.panes[self.focused].downgrade());
         let name = theme::agent_name(kind);
         let start = match action {
-            AuthAction::Login => format!("Connexion à {name}… terminez dans le navigateur."),
-            AuthAction::Logout => format!("Déconnexion de {name}…"),
+            AuthAction::Login => tr!("Connexion à {name}… terminez dans le navigateur.", "Signing in to {name}… finish in the browser."),
+            AuthAction::Logout => tr!("Déconnexion de {name}…", "Signing out of {name}…"),
         };
         target.update(cx, |p, cx| p.push_notice(start, cx)).ok();
         let task = crate::session::runtime().spawn(crate::auth::run(kind, action));
@@ -1768,18 +1769,18 @@ impl Workspace {
                         pane.update(cx, |p, cx| p.restart_session(window, cx));
                     }
                 }
-                format!("Connecté à {name}. Quotas actualisés.")
+                tr!("Connecté à {name}. Quotas actualisés.", "Signed in to {name}. Limits refreshed.")
             }
             (AuthAction::Login, AuthOutcome::OpenedTerminal) => {
-                format!("Terminez la connexion à {name} dans Terminal, puis tapez /usage.")
+                tr!("Terminez la connexion à {name} dans Terminal, puis tapez /usage.", "Finish signing in to {name} in Terminal, then type /usage.")
             }
             (AuthAction::Logout, AuthOutcome::Done | AuthOutcome::OpenedTerminal) => {
                 self.usage.update(cx, |u, cx| u.reset(kind, cx));
                 self.fetch_usage_kind(kind, false, cx);
-                format!("Déconnecté de {name}.")
+                tr!("Déconnecté de {name}.", "Signed out of {name}.")
             }
-            (AuthAction::Login, AuthOutcome::Failed(e)) => format!("Connexion à {name} échouée : {e}"),
-            (AuthAction::Logout, AuthOutcome::Failed(e)) => format!("Déconnexion de {name} échouée : {e}"),
+            (AuthAction::Login, AuthOutcome::Failed(e)) => tr!("Connexion à {name} échouée : {e}", "Signing in to {name} failed: {e}"),
+            (AuthAction::Logout, AuthOutcome::Failed(e)) => tr!("Déconnexion de {name} échouée : {e}", "Signing out of {name} failed: {e}"),
         };
         target.update(cx, |p, cx| p.push_notice(notice, cx)).ok();
     }
@@ -2003,7 +2004,7 @@ impl Workspace {
         self.changes.revert_armed = None;
         let Some(cwd) = self.focused_session_cwd(cx) else { return };
         if let Err(err) = git::revert_file(&cwd, &path) {
-            self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Annulation échouée : {err}"), cx));
+            self.panes[self.focused].update(cx, |p, cx| p.push_notice(tr!("Annulation échouée : {err}", "Revert failed: {err}"), cx));
         }
         self.changes.diffs.remove(&path);
         if self.changes.selected.as_deref() == Some(path.as_str()) {
@@ -2091,7 +2092,7 @@ impl Workspace {
         let override_cmd = settings::verify_override(&override_key);
         let Some(command) = verify::resolve_command(&cwd, override_cmd.as_deref()) else {
             self.verify_status = VerifyStatus::Unavailable;
-            self.verify_output = "Aucune commande de vérification pour ce projet.".into();
+            self.verify_output = t("Aucune commande de vérification pour ce projet.", "No verification command for this project.").into();
             cx.notify();
             return;
         };
@@ -2369,6 +2370,31 @@ impl Workspace {
         if !self.settings_sections.remove(&section) {
             self.settings_sections.insert(section);
         }
+        cx.notify();
+    }
+
+    /// Every open view follows at once: what is rendered redraws, and the texts the inputs
+    /// hold are set again. What was already written stays as it was.
+    pub(crate) fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        settings::persist(Settings { language, ..settings::current() });
+        for (input, placeholder) in [
+            (&self.search, t("Rechercher", "Search")),
+            (&self.palette_query, t("Rechercher une conversation, une action, un projet", "Search chats, actions, projects")),
+            (&self.comment_input, t("Commenter cette ligne", "Comment on this line")),
+            (&self.verify_cmd_input, t("Détection automatique", "Auto-detect")),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        for (input, placeholder) in [
+            (&self.arena_prompt, t("Décris la tâche. Chaque candidat la reçoit telle quelle.", "Describe the task. Each candidate gets it as written.")),
+            (&self.master_input, t("Écris au Master", "Write to Master")),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        for pane in self.panes.clone() {
+            pane.update(cx, |p, cx| p.follow_language(window, cx));
+        }
+        cx.refresh_windows();
         cx.notify();
     }
 

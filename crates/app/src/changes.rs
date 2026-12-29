@@ -1,5 +1,6 @@
 //! Right-side Changes / Diff panel: blast radius, revert, inline comments.
 
+use crate::i18n::{is_en, t};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -111,10 +112,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let selected_path = st.selected.clone().unwrap_or_default();
 
     let filters = [
-        (ChangesFilter::Session, "Session", "flt-session"),
-        (ChangesFilter::Unstaged, "Non indexés", "flt-unstaged"),
-        (ChangesFilter::Staged, "Indexés", "flt-staged"),
-        (ChangesFilter::All, "Tous", "flt-all"),
+        (ChangesFilter::Session, t("Session", "Session"), "flt-session"),
+        (ChangesFilter::Unstaged, t("Non indexés", "Unstaged"), "flt-unstaged"),
+        (ChangesFilter::Staged, t("Indexés", "Staged"), "flt-staged"),
+        (ChangesFilter::All, t("Tous", "All"), "flt-all"),
     ];
     let segs = filters
         .iter()
@@ -136,7 +137,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .p_3()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .child("Aucune modification"),
+                .child(t("Aucune modification", "No changes")),
         );
     }
     for (i, file) in files.iter().enumerate() {
@@ -184,7 +185,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                                 .when(armed, |d| d.bg(theme::red().opacity(0.12)))
                                 .cursor_pointer()
                                 .hover(|d| d.text_color(theme::red()))
-                                .tooltip(ui::tip("Annuler les modifications de ce fichier"))
+                                .tooltip(ui::tip(t("Annuler les modifications de ce fichier", "Discard changes to this file")))
                                 .on_click(cx.listener({
                                     let path = path.clone();
                                     move |this, _, _, cx| {
@@ -192,7 +193,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                                         cx.stop_propagation();
                                     }
                                 }))
-                                .map(|d| if armed { d.child("Confirmer") } else { d.child(icon("undo-2").size_3()) }),
+                                .map(|d| if armed { d.child(t("Confirmer", "Confirm")) } else { d.child(icon("undo-2").size_3()) }),
                         ),
                 )
                 .when(open && !split, |d| d.child(diff_view(&file.path, st.diffs.get(&file.path).map(String::as_str), i, cx))),
@@ -229,24 +230,24 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .h(px(theme::TOPBAR_H))
                 .px_3()
                 .flex_none()
-                .child(div().font_weight(FontWeight::MEDIUM).child("Modifications"))
+                .child(div().font_weight(FontWeight::MEDIUM).child(t("Modifications", "Changes")))
                 .child(
                     div()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
-                        .child(format!("{count} fichier{}", if count > 1 { "s" } else { "" })),
+                        .child(tr!("{count} fichier{}", "{count} file{}", if count > 1 { "s" } else { "" })),
                 )
                 .child(div().flex_1())
                 .child(
-                    ui::icon_button("chg-refresh", "refresh-cw", "Actualiser")
+                    ui::icon_button("chg-refresh", "refresh-cw", t("Actualiser", "Refresh"))
                         .on_click(cx.listener(|this, _, _, cx| this.reload_changes(cx))),
                 )
                 .child(
-                    ui::icon_button("chg-expand", "chevrons-down-up", "Tout déplier ou replier")
+                    ui::icon_button("chg-expand", "chevrons-down-up", t("Tout déplier ou replier", "Expand or collapse all"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_expand_all(cx))),
                 )
                 .child(
-                    ui::icon_button("chg-close", "x", "Fermer  ⌘⇧D")
+                    ui::icon_button("chg-close", "x", t("Fermer  ⌘⇧D", "Close  ⌘⇧D"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
                 ),
         )
@@ -274,7 +275,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     this.begin_interrogate(pane, window, cx);
                 }))
                 .child(icon("scan-search").size_4().flex_none())
-                .child("Auditer le diff dans une nouvelle session"),
+                .child(t("Auditer le diff dans une nouvelle session", "Audit the diff in a new session")),
         )
         .when(note_count > 0, |d| {
             d.child(
@@ -328,12 +329,12 @@ fn delta(adds: impl std::fmt::Display, dels: impl std::fmt::Display, size: f32) 
         .child(div().text_color(theme::red()).child(format!("−{dels}")))
 }
 
-/// "2 modifiés, 1 ajouté", without the empty categories.
+/// "2 modifiés, 1 ajouté" ("2 modified, 1 added"), without the empty categories.
 fn blast_label(blast: &BlastRadius) -> String {
-    [(blast.modified, "modifié"), (blast.added, "ajouté"), (blast.deleted, "supprimé")]
+    [(blast.modified, t("modifié", "modified")), (blast.added, t("ajouté", "added")), (blast.deleted, t("supprimé", "deleted"))]
         .into_iter()
         .filter(|(n, _)| *n > 0)
-        .map(|(n, word)| format!("{n} {word}{}", if n > 1 { "s" } else { "" }))
+        .map(|(n, word)| format!("{n} {word}{}", if n > 1 && !is_en() { "s" } else { "" }))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -352,7 +353,7 @@ fn blast_header(blast: &BlastRadius) -> impl IntoElement {
                 .h_flex()
                 .items_center()
                 .gap_2()
-                .child(div().text_size(px(theme::TEXT_SMALL)).font_weight(FontWeight::MEDIUM).child("Impact"))
+                .child(div().text_size(px(theme::TEXT_SMALL)).font_weight(FontWeight::MEDIUM).child(t("Impact", "Impact")))
                 .child(
                     div()
                         .text_size(px(theme::TEXT_TINY))
@@ -373,7 +374,7 @@ fn blast_header(blast: &BlastRadius) -> impl IntoElement {
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(theme::amber())
                     .child(icon("triangle-alert").size_3p5().flex_none())
-                    .child("Code modifié sans toucher aux tests"),
+                    .child(t("Code modifié sans toucher aux tests", "Code changed without touching tests")),
             )
         })
 }
@@ -408,7 +409,7 @@ fn comment_editor(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEleme
                         .cursor_pointer()
                         .text_size(px(theme::TEXT_SMALL))
                         .on_click(cx.listener(|this, _, window, cx| this.queue_diff_comment(window, cx)))
-                        .child("Ajouter"),
+                        .child(t("Ajouter", "Add")),
                 )
                 .child(
                     div()
@@ -419,7 +420,7 @@ fn comment_editor(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEleme
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_muted())
                         .on_click(cx.listener(|this, _, window, cx| this.cancel_diff_comment(window, cx)))
-                        .child("Annuler"),
+                        .child(t("Annuler", "Cancel")),
                 ),
         )
 }
@@ -477,14 +478,27 @@ fn diff_view(
             div()
                 .px_1()
                 .text_color(theme::text_faint())
-                .child("Diff tronqué à 400 lignes"),
+                .child(t("Diff tronqué à 400 lignes", "Diff cut at 400 lines")),
         );
     }
     let hint = match diff {
-        _ if path.is_empty() => Some("Choisis un fichier pour voir son diff."),
-        None => Some("Lecture du diff…"),
-        Some("") => Some("Aucun diff texte pour ce fichier."),
+        _ if path.is_empty() => Some(t("Choisis un fichier pour voir son diff.", "Pick a file to see its diff.")),
+        None => Some(t("Lecture du diff…", "Reading diff…")),
+        Some("") => Some(t("Aucun diff texte pour ce fichier.", "No text diff for this file.")),
         Some(_) => None,
     };
     col.when_some(hint, |d, hint| d.child(div().px_1().text_color(theme::text_faint()).child(hint)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{blast_label, BlastRadius};
+
+    #[test]
+    fn english_words_take_no_plural_mark() {
+        let blast = BlastRadius { modified: 2, added: 3, deleted: 1, ..Default::default() };
+        assert_eq!(blast_label(&blast), "2 modifiés, 3 ajoutés, 1 supprimé");
+        crate::i18n::set_language(crate::i18n::Language::En);
+        assert_eq!(blast_label(&blast), "2 modified, 3 added, 1 deleted");
+    }
 }

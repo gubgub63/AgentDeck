@@ -1,6 +1,7 @@
 //! One chat pane: state and behaviour, plus the pane chrome (title chip, empty state, composer).
 //! Transcript rendering lives in `messages.rs`.
 
+use crate::i18n::t;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -43,7 +44,9 @@ use crate::ui::{self, icon};
 use crate::working::WorkingIndicator;
 use crate::{session, settings, theme};
 
-const FOLLOW_UP: &str = "Envoyer un message";
+fn follow_up() -> &'static str {
+    t("Envoyer un message", "Send a message")
+}
 
 /// What a pane tells the workspace.
 pub enum PaneEvent {
@@ -202,7 +205,7 @@ impl ChatPane {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
-                .placeholder("Message…")
+                .placeholder(t("Message…", "Message…"))
         });
         let working = cx.new(|_| WorkingIndicator::new());
         let pane = cx.entity().downgrade();
@@ -228,7 +231,7 @@ impl ChatPane {
             TextareaState::new(window, cx)
                 .auto_grow(1, 12)
                 .submit_on_enter(true)
-                .placeholder("Modifier le message…")
+                .placeholder(t("Modifier le message…", "Edit message…"))
         });
         let edit_sub = cx.subscribe_in(&edit_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => this.submit_user_edit(window, cx),
@@ -242,7 +245,7 @@ impl ChatPane {
             }
             _ => {}
         });
-        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un modèle"));
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Rechercher un modèle", "Search models")));
         let model_search_sub = cx.subscribe_in(&model_search, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { .. } => this.confirm_model_search(window, cx),
             InputEvent::Change => cx.notify(),
@@ -342,7 +345,7 @@ impl ChatPane {
             .items
             .iter()
             .find_map(|i| if let Item::User(t) = i { Some(session::one_line(t, 80)) } else { None })
-            .unwrap_or_else(|| "Nouvelle conversation".into())
+            .unwrap_or_else(|| t("Nouvelle conversation", "New chat").into())
     }
 
     /// Snapshot of this pane's conversation for AgentDeck's own history store.
@@ -395,6 +398,14 @@ impl ChatPane {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    /// Whether that line is an error in the words of the app, not of the agent or its CLI.
+    pub fn last_snippet_is_ours(&self) -> bool {
+        let shown = self.transcript.items.iter().rev().find(|i| {
+            matches!(i, Item::Assistant(_) | Item::User(_) | Item::Error(_) | Item::Approval { state: ApprovalState::Pending, .. })
+        });
+        self.transcript.streaming.trim().is_empty() && matches!(shown, Some(Item::Error(e)) if session::is_reworded(e))
     }
 
     /// Full text of the latest assistant message (the Master reads its `RESULT:` line).
@@ -534,7 +545,7 @@ impl ChatPane {
         self.menu_sel = 0;
         self.menu_dismissed = None;
         if conversation.is_some() {
-            self.input.update(cx, |s, cx| s.set_placeholder(FOLLOW_UP, window, cx));
+            self.input.update(cx, |s, cx| s.set_placeholder(follow_up(), window, cx));
         } else {
             self.name_model_in_placeholder(window, cx);
         }
@@ -571,7 +582,7 @@ impl ChatPane {
                 .detach();
             }
             Err(e) => {
-                self.transcript.apply(AgentEvent::Error { message: format!("Impossible de démarrer {kind} : {e:#}") });
+                self.transcript.apply(AgentEvent::Error { message: tr!("Impossible de démarrer {kind} : {e:#}", "Could not start {kind}: {e:#}") });
                 self.sync_transcript_view(cx);
             }
         }
@@ -717,8 +728,7 @@ impl ChatPane {
         {
             let effort = effort.clone().unwrap_or_else(|| self.effort.clone());
             let kind = self.kind.map(theme::agent_name).unwrap_or("Agent");
-            self.transcript.items.push(Item::SystemNotice(format!(
-                "Passage à {kind} · {} ({})",
+            self.transcript.items.push(Item::SystemNotice(tr!("Passage à {kind} · {} ({})", "Switched to {kind} · {} ({})",
                 short_model(model),
                 effort
             )));
@@ -759,7 +769,7 @@ impl ChatPane {
                 }
                 self.input.update(cx, |s, cx| {
                     s.set_value("", window, cx);
-                    s.set_placeholder(FOLLOW_UP, window, cx);
+                    s.set_placeholder(follow_up(), window, cx);
                 });
                 if !command.is_empty() {
                     self.start_bash(command, cx);
@@ -846,7 +856,7 @@ impl ChatPane {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Joindre".into()),
+            prompt: Some(t("Joindre", "Attach").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -902,10 +912,32 @@ impl ChatPane {
         }));
     }
 
+    #[cfg(test)]
+    pub(crate) fn input_placeholder(&self, cx: &App) -> String {
+        self.input.read(cx).presentation().placeholder().to_string()
+    }
+
+    /// Set again what the inputs were given when they were made or last used.
+    pub(crate) fn follow_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_input.update(cx, |s, cx| s.set_placeholder(t("Modifier le message…", "Edit message…"), window, cx));
+        self.model_search.update(cx, |s, cx| s.set_placeholder(t("Rechercher un modèle", "Search models"), window, cx));
+        if self.kind.is_some() {
+            if self.is_fresh_chat() {
+                self.name_model_in_placeholder(window, cx);
+            } else {
+                self.input.update(cx, |s, cx| s.set_placeholder(follow_up(), window, cx));
+            }
+        }
+        // The live activity line holds its words.
+        self.sync_timer(cx);
+        self.remeasure_transcript(cx);
+        cx.notify();
+    }
+
     fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |s, cx| {
             s.set_value("", window, cx);
-            s.set_placeholder(FOLLOW_UP, window, cx);
+            s.set_placeholder(follow_up(), window, cx);
         });
     }
 
@@ -945,10 +977,10 @@ impl ChatPane {
         let Some(ckpt) = self.checkpoints.get(&ix).cloned() else { return };
         match crate::checkpoint::restore(&cwd, &ckpt) {
             Ok(()) => {
-                self.push_notice("Fichiers restaurés à leur état d'avant ce tour.".into(), cx);
+                self.push_notice(t("Fichiers restaurés à leur état d'avant ce tour.", "Files restored to how they were before this turn.").into(), cx);
                 cx.emit(PaneEvent::GitDirty);
             }
-            Err(err) => self.push_notice(format!("Restauration échouée : {err}"), cx),
+            Err(err) => self.push_notice(tr!("Restauration échouée : {err}", "Restore failed: {err}"), cx),
         }
     }
 
@@ -1057,8 +1089,7 @@ impl ChatPane {
         self.copied_user = None;
         self.edit_input.update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(err) = restore_err {
-            self.transcript.items.push(Item::SystemNotice(format!(
-                "Impossible de restaurer les fichiers avant la modification : {err}"
+            self.transcript.items.push(Item::SystemNotice(tr!("Impossible de restaurer les fichiers avant la modification : {err}", "Could not restore the files before the edit: {err}"
             )));
         }
         self.send_command(prepared.command);
@@ -1108,7 +1139,7 @@ impl ChatPane {
                 Some(id) => self.pick_model(id, window, cx),
                 None => {
                     let list = self.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>().join(", ");
-                    self.push_notice(format!("Modèle « {name} » inconnu. Disponibles : {list}"), cx);
+                    self.push_notice(tr!("Modèle « {name} » inconnu. Disponibles : {list}", "Unknown model “{name}”. Available: {list}"), cx);
                 }
             },
             NativeCommand::Permissions(None) => {
@@ -1118,18 +1149,18 @@ impl ChatPane {
             NativeCommand::Permissions(Some(arg)) => match slash::permission_arg(&arg) {
                 Some(level) => {
                     self.set_permission(level, cx);
-                    self.push_notice(format!("Permission : {}", composer_menu::permission_choice(level).label), cx);
+                    self.push_notice(tr!("Permission : {}", "Permission: {}", composer_menu::permission_choice(level).label), cx);
                 }
-                None => self.push_notice(format!("Mode « {arg} » inconnu. Choix : ask, auto-edit, plan, allow-all"), cx),
+                None => self.push_notice(tr!("Mode « {arg} » inconnu. Choix : ask, auto-edit, plan, allow-all", "Unknown mode “{arg}”. Options: ask, auto-edit, plan, allow-all"), cx),
             },
             NativeCommand::Plan(_) => {
                 self.set_permission(PermissionLevel::Plan, cx);
-                self.push_notice("Permission : Plan".into(), cx);
+                self.push_notice(t("Permission : Plan", "Permission: Plan").into(), cx);
             }
             NativeCommand::AllowAll | NativeCommand::AutoEdit => {
                 let level = if cmd == NativeCommand::AllowAll { PermissionLevel::AllowAll } else { PermissionLevel::AcceptEdits };
                 self.set_permission(level, cx);
-                self.push_notice(format!("Permission : {}", composer_menu::permission_choice(level).label), cx);
+                self.push_notice(tr!("Permission : {}", "Permission: {}", composer_menu::permission_choice(level).label), cx);
             }
             NativeCommand::Settings => cx.emit(PaneEvent::OpenSettings),
             NativeCommand::Diff => cx.emit(PaneEvent::ToggleChanges),
@@ -1155,19 +1186,18 @@ impl ChatPane {
     fn status_text(&self, kind: AgentKind, cx: &App) -> String {
         let u = self.usage.read(cx).get(kind);
         let auth = match u.unavailable_kind() {
-            _ if u.snapshot.is_some() => "connecté",
-            Some(UnavailableKind::NotLoggedIn) => "non connecté (/login)",
-            Some(UnavailableKind::BinaryNotFound) => "CLI introuvable",
-            _ if u.loading => "vérification…",
-            _ => "statut inconnu",
+            _ if u.snapshot.is_some() => t("connecté", "signed in"),
+            Some(UnavailableKind::NotLoggedIn) => t("non connecté (/login)", "not signed in (/login)"),
+            Some(UnavailableKind::BinaryNotFound) => t("CLI introuvable", "CLI not found"),
+            _ if u.loading => t("vérification…", "checking…"),
+            _ => t("statut inconnu", "status unknown"),
         };
-        let model = self.transcript.model.as_deref().map(short_model).unwrap_or_else(|| "défaut".into());
+        let model = self.transcript.model.as_deref().map(short_model).unwrap_or_else(|| t("défaut", "default").into());
         let session = self.session_id().unwrap_or_else(|| "—".into());
         let folder = self.project.as_ref().map(|p| p.path.display().to_string()).unwrap_or_else(|| "—".into());
-        format!(
-            "{} · {auth} · modèle {model} ({}) · permission {} · session {session} · {folder}",
+        tr!("{} · {auth} · modèle {model} ({}) · permission {} · session {session} · {folder}", "{} · {auth} · model {model} ({}) · permission {} · session {session} · {folder}",
             theme::agent_name(kind),
-            if self.effort.is_empty() { "effort défaut" } else { &self.effort },
+            if self.effort.is_empty() { t("effort défaut", "default effort") } else { &self.effort },
             composer_menu::permission_choice(self.permission).label
         )
     }
@@ -1672,7 +1702,7 @@ impl ChatPane {
     fn name_model_in_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.kind else { return };
         let name = self.model_name().unwrap_or_else(|| theme::agent_name(kind).to_string());
-        let text = format!("Demander à {name}…  ( / pour les commandes )");
+        let text = tr!("Demander à {name}…  ( / pour les commandes )", "Ask {name}…  ( / for commands )");
         self.input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
     }
 
@@ -1837,12 +1867,12 @@ impl ChatPane {
                 .child(
                     ui::pill_button(("wt-apply", self.index), false)
                         .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::ApplyWorktree)))
-                        .child("Appliquer"),
+                        .child(t("Appliquer", "Apply")),
                 )
                 .child(
                     ui::pill_button(("wt-clean", self.index), false)
                         .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(PaneEvent::CleanupWorktree)))
-                        .child("Nettoyer"),
+                        .child(t("Nettoyer", "Clean up")),
                 )
         });
 
@@ -1852,10 +1882,10 @@ impl ChatPane {
                 .ghost()
                 .xsmall()
                 .icon(icon("ellipsis"))
-                .tooltip("Plus d'actions")
+                .tooltip(t("Plus d'actions", "More actions"))
                 .dropdown_menu(move |menu, _, _| {
                     let this = this.clone();
-                    menu.item(PopupMenuItem::new("Terminer la session").on_click(move |_, _, cx| {
+                    menu.item(PopupMenuItem::new(t("Terminer la session", "End session")).on_click(move |_, _, cx| {
                         this.update(cx, |p, cx| {
                             let conv = p.conversation_record();
                             p.close_session(cx);
@@ -1913,9 +1943,9 @@ impl ChatPane {
                 .gap_1p5()
                 .text_size(px(15.))
                 .text_color(theme::text_muted())
-                .child("Nouvelle conversation dans")
+                .child(t("Nouvelle conversation dans", "New chat in"))
                 .child(div().text_color(theme::text()).child(p.name.clone())),
-            None => div().text_size(px(15.)).text_color(theme::text_muted()).child("Ajoute un projet pour commencer"),
+            None => div().text_size(px(15.)).text_color(theme::text_muted()).child(t("Ajoute un projet pour commencer", "Add a project to get started")),
         };
         let git_ok = project.as_ref().is_some_and(|p| worktree::in_git_folder(&p.path));
         let isolate = self.isolate_next;
@@ -1943,7 +1973,7 @@ impl ChatPane {
                         cx.notify();
                     }))
                     .child(icon(if isolate { "check" } else { "git-branch" }).size_3p5())
-                    .child("Démarrer dans une worktree isolée"),
+                    .child(t("Démarrer dans une worktree isolée", "Start in an isolated worktree")),
             )
         })
         .when(enabled, |d| {
@@ -2006,7 +2036,7 @@ impl ChatPane {
                                 .items_center()
                                 .gap_2()
                                 .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
-                                .child(format!("{agent} demande à utiliser {tool}"))
+                                .child(tr!("{agent} demande à utiliser {tool}", "{agent} wants to use {tool}"))
                                 .when(n > 1, |d| {
                                     d.child(div().text_color(theme::text_faint()).child(format!("1 / {n}")))
                                 }),
@@ -2032,7 +2062,7 @@ impl ChatPane {
                                         this.approval_expanded = !this.approval_expanded;
                                         cx.notify();
                                     }))
-                                    .child(if self.approval_expanded { "Réduire" } else { "Tout afficher" }),
+                                    .child(if self.approval_expanded { t("Réduire", "Show less") } else { t("Tout afficher", "Show all") }),
                             )
                         })
                         .child(
@@ -2055,7 +2085,7 @@ impl ChatPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.approve(a.clone(), ApprovalDecision::Allow, cx)
                                         }))
-                                        .child("Autoriser")
+                                        .child(t("Autoriser", "Allow"))
                                         .child(ui::kbd("↵")),
                                 )
                                 .child(
@@ -2073,7 +2103,7 @@ impl ChatPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.approve(b.clone(), ApprovalDecision::AllowForSession, cx)
                                         }))
-                                        .child("Autoriser pour la session")
+                                        .child(t("Autoriser pour la session", "Allow for this session"))
                                         .child(ui::kbd("⇧↵")),
                                 )
                                 .child(
@@ -2090,7 +2120,7 @@ impl ChatPane {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.approve(c.clone(), ApprovalDecision::Deny { message: None }, cx)
                                         }))
-                                        .child("Refuser")
+                                        .child(t("Refuser", "Deny"))
                                         .child(ui::kbd("Esc")),
                                 )
                                 .child(
@@ -2104,7 +2134,7 @@ impl ChatPane {
                                             this.focus_input(window, cx);
                                             cx.notify();
                                         }))
-                                        .child("Refuser avec un motif…"),
+                                        .child(t("Refuser avec un motif…", "Deny with a reason…")),
                                 ),
                         ),
                 )
@@ -2189,8 +2219,8 @@ impl ChatPane {
             .overflow_y_scroll()
             .child(note(theme::agent_name(tab)))
             .children(rows)
-            .when(empty, |d| d.child(note("Aucun modèle trouvé")))
-            .when(!selectable, |d| d.child(note("Ouvre un nouveau chat pour changer d'agent.")));
+            .when(empty, |d| d.child(note(t("Aucun modèle trouvé", "No models found"))))
+            .when(!selectable, |d| d.child(note(t("Ouvre un nouveau chat pour changer d'agent.", "Open a new chat to switch agents."))));
         Some(
             div()
                 .id(("model-popover", self.index))
@@ -2304,7 +2334,7 @@ impl ChatPane {
         let has_text = !input_value.trim().is_empty() || !self.pending_images.is_empty();
         let bash_line = matches!(bash::parse_composer(&input_value), ComposerLine::Bash { .. }) && self.project.is_some();
         let kind = self.kind;
-        let model_label = self.model_name().unwrap_or_else(|| "Modèle par défaut".to_string());
+        let model_label = self.model_name().unwrap_or_else(|| t("Modèle par défaut", "Default model").to_string());
 
         let model_pill = kind.map(|k| {
             let open = self.overlay == ComposerOverlay::Model;
@@ -2314,7 +2344,7 @@ impl ChatPane {
                 .px_2p5()
                 .when(!open, |d| d.bg(theme::white(0.06)))
                 .text_color(theme::text())
-                .tooltip(ui::tip("Modèle  ⌘/"))
+                .tooltip(ui::tip(t("Modèle  ⌘/", "Model  ⌘/")))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     this.toggle_model_popover(window, cx);
                     // Keep the focus the menu just gave to its search field.
@@ -2335,7 +2365,7 @@ impl ChatPane {
         let effort = kind.is_some().then(|| {
             div().flex_1().min_w(px(140.)).max_w(px(300.)).child(self.effort_slider.clone())
         });
-        let attach = ui::icon_button(("attach", self.index), "plus", "Joindre une image")
+        let attach = ui::icon_button(("attach", self.index), "plus", t("Joindre une image", "Attach an image"))
             .on_click(cx.listener(|this, _, _, cx| this.pick_images(cx)));
         let context_pill = self.transcript.context.filter(|_| kind.is_some()).map(|c| {
             let label = c.token_label();
@@ -2390,7 +2420,7 @@ impl ChatPane {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme::bg_hover()))
-                            .tooltip(ui::tip("Retirer l'image"))
+                            .tooltip(ui::tip(t("Retirer l'image", "Remove image")))
                             .on_click(cx.listener(move |this, _, _, cx| this.remove_pending_image(i, cx)))
                             .child(icon("x").size_3()),
                     )
@@ -2400,7 +2430,7 @@ impl ChatPane {
         let perm_pill = toolbar_button(("perm-pill", self.index), self.overlay == ComposerOverlay::Permission)
             .flex_none()
             .text_color(permission_tint(self.permission))
-            .tooltip(ui::tip("Permissions de l'agent"))
+            .tooltip(ui::tip(t("Permissions de l'agent", "Agent permissions")))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.toggle_permission_popover(cx);
                 cx.stop_propagation();
@@ -2410,13 +2440,13 @@ impl ChatPane {
             .child(icon("chevron-down").size_3().flex_none().text_color(theme::text_faint()));
 
         let button = if busy && !bash_line {
-            ui::composer_action(("stop", self.index), "square", "Arrêter", theme::primary())
+            ui::composer_action(("stop", self.index), "square", t("Arrêter", "Stop"), theme::primary())
                 .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
         } else if bash_line || has_text {
-            ui::composer_action(("send", self.index), "arrow-up", "Envoyer  ↵", theme::primary())
+            ui::composer_action(("send", self.index), "arrow-up", t("Envoyer  ↵", "Send  ↵"), theme::primary())
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         } else {
-            ui::icon_button(("send", self.index), "arrow-up", "Écris un message pour l'envoyer")
+            ui::icon_button(("send", self.index), "arrow-up", t("Écris un message pour l'envoyer", "Type a message to send"))
                 .cursor_default()
                 .bg(theme::white(0.05))
                 .text_color(theme::text_faint())
@@ -2424,14 +2454,14 @@ impl ChatPane {
 
         let listening = matches!(self.dictation, Dictation::Starting | Dictation::Listening);
         let mic = if listening {
-            ui::composer_action(("mic", self.index), "mic", "Arrêter la dictée", theme::red())
+            ui::composer_action(("mic", self.index), "mic", t("Arrêter la dictée", "Stop dictation"), theme::red())
         } else {
-            ui::icon_button(("mic", self.index), "mic", "Dicter")
+            ui::icon_button(("mic", self.index), "mic", t("Dicter", "Dictate"))
         }
         .on_click(cx.listener(|this, _, window, cx| this.toggle_dictation(window, cx)));
 
         let blocked = match &self.dictation {
-            Dictation::Blocked { message } => Some(message.clone()),
+            Dictation::Blocked { message } => Some(crate::i18n::relocalize(message)),
             _ => None,
         };
 
@@ -2476,7 +2506,7 @@ impl ChatPane {
                     .items_center()
                     .gap_1()
                     .when(listening, |d| {
-                        d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child("Écoute…"))
+                        d.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(t("Écoute…", "Listening…")))
                     })
                     .children(context_pill),
             );
@@ -2623,7 +2653,7 @@ fn offered_models(kind: AgentKind) -> Vec<ModelInfo> {
             .iter()
             .map(|m| ModelInfo {
                 id: m.id.into(),
-                display_name: m.label.into(),
+                display_name: m.name().into(),
                 is_default: m.id == settings::DEFAULT_CODEX_MODEL,
                 efforts: Vec::new(),
             })
@@ -2639,12 +2669,12 @@ fn filter_models(mut models: Vec<ModelInfo>, query: &str) -> Vec<ModelInfo> {
 
 pub(crate) fn effort_label(e: &str) -> SharedString {
     match e {
-        "" => "Défaut".into(),
+        "" => t("Défaut", "Default").into(),
         "minimal" => "Minimal".into(),
-        "low" => "Faible".into(),
-        "medium" => "Moyen".into(),
-        "high" => "Élevé".into(),
-        "xhigh" => "Très élevé".into(),
+        "low" => t("Faible", "Low").into(),
+        "medium" => t("Moyen", "Medium").into(),
+        "high" => t("Élevé", "High").into(),
+        "xhigh" => t("Très élevé", "Very high").into(),
         "max" => "Max".into(),
         "ultra" => "Ultra".into(),
         // A level this version does not know: show it as the CLI names it.
@@ -2812,7 +2842,7 @@ impl Render for ChatPane {
                             .font_family("Georgia")
                             .text_size(px(30.))
                             .text_color(theme::text())
-                            .child("Quoi de prévu ?"),
+                            .child(t("Quoi de prévu ?", "What's the plan?")),
                     )
                     .child(self.render_composer(window, cx))
                     .into_any_element()

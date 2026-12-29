@@ -1,5 +1,8 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
 
+// First: its `tr!` macro is used by the modules below.
+#[macro_use]
+mod i18n;
 mod activity;
 mod attention;
 mod audio_dsp;

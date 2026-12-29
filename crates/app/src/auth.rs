@@ -1,6 +1,7 @@
 //! Sign in / out through the official CLI subcommands only. AgentDeck never reads or writes
 //! credentials or the CLIs' config directories: `claude auth login` / `codex login` do it.
 
+use crate::i18n::t;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -78,14 +79,14 @@ async fn run_cli(kind: AgentKind, action: AuthAction) -> Result<(), String> {
     })
     .await;
     match waited {
-        Err(_) => Err("délai dépassé".into()),
+        Err(_) => Err(t("délai dépassé", "timed out").into()),
         Ok((Ok(status), _, _)) if status.success() => Ok(()),
         Ok((status, out, err)) => {
             let text = if err.trim().is_empty() { out } else { err };
             let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
             Err(match (last.is_empty(), status) {
                 (false, _) => last,
-                (true, Ok(s)) => format!("code de sortie {}", s.code().unwrap_or(-1)),
+                (true, Ok(s)) => tr!("code de sortie {}", "exit code {}", s.code().unwrap_or(-1)),
                 (true, Err(e)) => e.to_string(),
             })
         }
@@ -112,7 +113,7 @@ async fn open_in_terminal(kind: AgentKind, action: AuthAction) -> Result<(), Str
         .status()
         .await
         .map_err(|e| e.to_string())?;
-    if status.success() { Ok(()) } else { Err("Terminal n'a pas pu être ouvert".into()) }
+    if status.success() { Ok(()) } else { Err(t("Terminal n'a pas pu être ouvert", "Terminal could not be opened").into()) }
 }
 
 /// Run login / logout for `kind`, with the provider fallbacks. Must run on the tokio runtime.
@@ -137,7 +138,7 @@ pub async fn run(kind: AgentKind, action: AuthAction) -> AuthOutcome {
             match tokio::time::timeout(LOGIN_TIMEOUT, agentdeck_codex::login_via_app_server(bin(kind))).await {
                 Ok(Ok(())) => AuthOutcome::Done,
                 Ok(Err(e)) => AuthOutcome::Failed(format!("{e:#}")),
-                Err(_) => AuthOutcome::Failed("délai dépassé".into()),
+                Err(_) => AuthOutcome::Failed(t("délai dépassé", "timed out").into()),
             }
         }
     }

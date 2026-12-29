@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::audio_dsp::{dbfs, level_at, level_rms, norm_level, rms};
 use crate::call::CallPhase;
 use crate::dictation::RECOGNIZER_UNAVAILABLE;
-use crate::listen::{french_recognizer, AppleRecognizer, Ear, Heard, Listener};
+use crate::listen::{call_recognizer, AppleRecognizer, Ear, Heard, Listener};
 use crate::tts::FRAME_MS;
 
 /// What the audio side tells the UI.
@@ -192,7 +192,7 @@ impl CallAudio {
     /// recognition with names it cannot guess. Blocking.
     pub fn start(voice_processing: bool, vocabulary: Vec<String>) -> Result<(CallAudio, UnboundedReceiver<AudioEvent>), String> {
         agentdeck_voice_io::authorize_mic()?;
-        if !french_recognizer().is_available() {
+        if !call_recognizer().is_available() {
             return Err(RECOGNIZER_UNAVAILABLE.into());
         }
         let (tx, rx) = mpsc::channel::<Msg>();

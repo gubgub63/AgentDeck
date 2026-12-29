@@ -5,6 +5,7 @@
 //! The braid only moves while the pointer is on the slider, right after a change, or while the
 //! agent works, so an idle window never repaints.
 
+use crate::i18n::t;
 use std::cell::Cell;
 use std::f32::consts::TAU;
 use std::rc::Rc;
@@ -345,9 +346,9 @@ impl Render for EffortSlider {
             .bg(theme::white(0.06))
             .map(|d| if self.enabled { d.cursor_pointer() } else { d.opacity(0.5) })
             .tooltip(ui::tip(if self.enabled {
-                "Effort de réflexion"
+                t("Effort de réflexion", "Reasoning effort")
             } else {
-                "Choisis un modèle pour régler l'effort"
+                t("Choisis un modèle pour régler l'effort", "Pick a model to set the effort")
             }))
             .on_hover(cx.listener(|this, hovered, _, cx| {
                 this.hovered = *hovered;

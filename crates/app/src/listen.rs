@@ -245,12 +245,14 @@ impl<R: Recognizer> Listener<R> {
     }
 }
 
-/// The user talks to the Master in French, whatever the language of the system.
-const LOCALE: &str = "fr-FR";
+/// The user talks to the Master in the language of the app, whatever that of the system.
+pub fn locale() -> &'static str {
+    crate::i18n::t("fr-FR", "en-US")
+}
 
-/// The recognizer of the call; the system's own when French is not available.
-pub fn french_recognizer() -> SpeechRecognizer {
-    SpeechRecognizer::with_locale(LOCALE).ok().filter(|r| r.is_available()).unwrap_or_else(SpeechRecognizer::new)
+/// The recognizer of the call; the system's own when that language is not available.
+pub fn call_recognizer() -> SpeechRecognizer {
+    SpeechRecognizer::with_locale(locale()).ok().filter(|r| r.is_available()).unwrap_or_else(SpeechRecognizer::new)
 }
 
 /// Apple's recognizer, fed with our own buffers.
@@ -265,7 +267,7 @@ pub struct AppleRecognizer<M: Send + 'static> {
 impl<M: Send + 'static> AppleRecognizer<M> {
     /// Reports of the tasks are sent on `tx`, wrapped by `wrap`.
     pub fn new(vocabulary: Vec<String>, tx: Sender<M>, wrap: fn(u64, Heard) -> M) -> Self {
-        let recognizer = french_recognizer().with_callback_queue(CallbackQueue::background());
+        let recognizer = call_recognizer().with_callback_queue(CallbackQueue::background());
         Self { recognizer, vocabulary, tx, wrap }
     }
 }

@@ -3,6 +3,7 @@
 //! Helpers stay argument-free so existing call sites keep compiling. The active
 //! palette is swapped by [`apply`] / [`set_choice`].
 
+use crate::i18n::t;
 use std::sync::RwLock;
 
 use agentdeck_core::AgentKind;
@@ -479,13 +480,13 @@ pub fn user_bubble_style(c: UserBubbleColor, dark: bool) -> Option<BubbleStyle> 
 
 pub fn user_bubble_label(c: UserBubbleColor) -> &'static str {
     match c {
-        UserBubbleColor::None => "Sans bulle",
-        UserBubbleColor::Neutral => "Neutre",
-        UserBubbleColor::RustRed => "Rouge Rust",
-        UserBubbleColor::Blue => "Bleu",
-        UserBubbleColor::Amber => "Ambre",
-        UserBubbleColor::Green => "Vert",
-        UserBubbleColor::Violet => "Violet",
+        UserBubbleColor::None => t("Sans bulle", "No bubble"),
+        UserBubbleColor::Neutral => t("Neutre", "Neutral"),
+        UserBubbleColor::RustRed => t("Rouge Rust", "Rust red"),
+        UserBubbleColor::Blue => t("Bleu", "Blue"),
+        UserBubbleColor::Amber => t("Ambre", "Amber"),
+        UserBubbleColor::Green => t("Vert", "Green"),
+        UserBubbleColor::Violet => t("Violet", "Purple"),
     }
 }
 

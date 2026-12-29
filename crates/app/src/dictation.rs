@@ -96,7 +96,8 @@ pub fn authorize() -> Result<(), String> {
 }
 
 pub fn start_live(tx: UnboundedSender<LiveUpdate>) -> Result<LiveRecognition, String> {
-    let recognizer = SpeechRecognizer::new();
+    // French keeps the system's language, as before; English is asked for.
+    let recognizer = if crate::i18n::is_en() { crate::listen::call_recognizer() } else { SpeechRecognizer::new() };
     if !recognizer.is_available() {
         return Err(RECOGNIZER_UNAVAILABLE.into());
     }

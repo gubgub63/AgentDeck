@@ -4,6 +4,8 @@ use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::i18n::Language;
+
 const LOT_A_DARK: f32 = 0.55;
 const LOT_A_LIGHT: f32 = 0.58;
 
@@ -82,6 +84,13 @@ pub const DEFAULT_CODEX_MODEL: &str = "default";
 pub struct SessionModel {
     pub id: &'static str,
     pub label: &'static str,
+}
+
+impl SessionModel {
+    /// `label` as shown: only Codex's own default has words to translate.
+    pub fn name(self) -> &'static str {
+        if self.id == "default" { crate::i18n::t(self.label, "Codex default") } else { self.label }
+    }
 }
 
 pub fn claude_model(id: &str) -> SessionModel {
@@ -172,6 +181,9 @@ impl Interrupt {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Language of the app. French for who never chose.
+    #[serde(default, deserialize_with = "lenient")]
+    pub language: Language,
     #[serde(default)]
     pub chat_alpha: Option<f32>,
     #[serde(default, deserialize_with = "lenient")]
@@ -221,6 +233,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Language::Fr,
             chat_alpha: None,
             color_theme: ColorTheme::Blur,
             user_bubble: UserBubbleColor::RustRed,
@@ -357,6 +370,10 @@ pub fn user_bubble() -> UserBubbleColor {
     saved().read().map(|s| s.user_bubble).unwrap_or_default()
 }
 
+pub fn language() -> Language {
+    saved().read().map(|s| s.language).unwrap_or_default()
+}
+
 pub fn color_theme() -> ColorTheme {
     saved().read().map(|s| s.color_theme).unwrap_or_default()
 }
@@ -384,6 +401,7 @@ fn persist_to(path: Option<&Path>, settings: Settings) {
 }
 
 fn set_runtime(settings: Settings) {
+    crate::i18n::set_language(settings.language);
     if let Ok(mut slot) = saved().write() {
         *slot = settings;
     }
@@ -737,6 +755,26 @@ mod tests {
         persist_to(Some(&path), Settings { notifications: true, ..current() });
         assert!(load_from(&path).notifications);
         set_runtime(Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_language_survives_a_restart_and_old_files_stay_french() {
+        let _runtime = test_lock();
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"notifications":false}"#).unwrap();
+        assert_eq!(load_from(&path).language, Language::Fr);
+        std::fs::write(&path, br#"{"language":"klingon","notifications":false}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!((loaded.language, loaded.notifications), (Language::Fr, false));
+        save_to(&path, &Settings { language: Language::En, ..Settings::default() }).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""language": "en""#));
+        assert_eq!(load_from(&path).language, Language::En);
+        // Applied at once, to what is asked next.
+        persist_to(None, load_from(&path));
+        assert_eq!((language(), crate::i18n::language()), (Language::En, Language::En));
+        persist_to(None, Settings::default());
+        assert_eq!(crate::i18n::language(), Language::Fr);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

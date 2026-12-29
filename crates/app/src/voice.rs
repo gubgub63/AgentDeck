@@ -3,6 +3,7 @@
 //! Nothing is bundled: macOS speaks, AgentDeck only spawns `say` and kills it to
 //! interrupt. Listing parses `say -v ?` once and keeps the natural voices.
 
+use crate::i18n::t;
 use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
@@ -47,7 +48,7 @@ impl Voice {
         let base = self.name.split(" (").next().unwrap_or(&self.name).trim();
         match self.quality() {
             Quality::Premium => format!("{base} Premium"),
-            Quality::Enhanced => format!("{base} Améliorée"),
+            Quality::Enhanced => tr!("{base} Améliorée", "{base} Enhanced"),
             Quality::Standard => base.to_string(),
         }
     }
@@ -55,16 +56,16 @@ impl Voice {
     /// "France", "Canada", "États-Unis"... from the locale.
     pub fn region(&self) -> &'static str {
         match self.locale.as_str() {
-            "fr_FR" => "France",
-            "fr_CA" => "Canada",
-            "fr_BE" => "Belgique",
-            "fr_CH" => "Suisse",
-            "en_US" => "États-Unis",
-            "en_GB" => "Royaume-Uni",
-            "en_AU" => "Australie",
-            "en_IE" => "Irlande",
-            "en_IN" => "Inde",
-            "en_ZA" => "Afrique du Sud",
+            "fr_FR" => t("France", "France"),
+            "fr_CA" => t("Canada", "Canada"),
+            "fr_BE" => t("Belgique", "Belgium"),
+            "fr_CH" => t("Suisse", "Switzerland"),
+            "en_US" => t("États-Unis", "United States"),
+            "en_GB" => t("Royaume-Uni", "United Kingdom"),
+            "en_AU" => t("Australie", "Australia"),
+            "en_IE" => t("Irlande", "Ireland"),
+            "en_IN" => t("Inde", "India"),
+            "en_ZA" => t("Afrique du Sud", "South Africa"),
             _ => "",
         }
     }
@@ -126,17 +127,24 @@ pub fn natural_voices(all: &[Voice], langs: &[&str]) -> Vec<Voice> {
     keep
 }
 
-/// Installed natural voices (French first, then English), read once.
+/// Installed natural voices, those of the app's language first, then the other. Read once.
 pub fn installed() -> &'static [Voice] {
-    static VOICES: OnceLock<Vec<Voice>> = OnceLock::new();
-    VOICES.get_or_init(|| {
+    static ALL: OnceLock<Vec<Voice>> = OnceLock::new();
+    static FRENCH_FIRST: OnceLock<Vec<Voice>> = OnceLock::new();
+    static ENGLISH_FIRST: OnceLock<Vec<Voice>> = OnceLock::new();
+    let all = ALL.get_or_init(|| {
         let raw = Command::new("/usr/bin/say")
             .args(["-v", "?"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        natural_voices(&parse_voices(&raw), &["fr", "en"])
-    })
+        parse_voices(&raw)
+    });
+    if crate::i18n::is_en() {
+        ENGLISH_FIRST.get_or_init(|| natural_voices(all, &["en", "fr"]))
+    } else {
+        FRENCH_FIRST.get_or_init(|| natural_voices(all, &["fr", "en"]))
+    }
 }
 
 /// The voice to use: the saved one when still installed, else the best installed.
@@ -152,11 +160,11 @@ pub fn words_per_minute(speed: f32) -> u32 {
     (BASE_WPM * speed).round() as u32
 }
 
-/// "1,25x" — French decimal comma, no trailing zero.
+/// "1,25x" in French, "1.25x" in English; no trailing zero.
 pub fn speed_label(speed: f32) -> String {
     let s = format!("{speed:.2}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{}x", s.replace('.', ","))
+    if crate::i18n::is_en() { format!("{s}x") } else { format!("{}x", s.replace('.', ",")) }
 }
 
 /// `[label](target)` read as its label, bare web addresses as "un lien".
@@ -179,7 +187,7 @@ fn without_links(line: &str) -> String {
     let words = out.split_whitespace().map(|word| {
         let Some(at) = word.find("https://").or_else(|| word.find("http://")) else { return word.to_string() };
         let end = word.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', '"', '»']).len().max(at);
-        format!("{}un lien{}", &word[..at], &word[end..])
+        tr!("{}un lien{}", "{}a link{}", &word[..at], &word[end..])
     });
     words.collect::<Vec<_>>().join(" ")
 }

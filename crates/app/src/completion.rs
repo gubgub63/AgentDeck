@@ -2,6 +2,7 @@
 //!
 //! Pure logic first (testable), then the popup element used by the chat pane.
 
+use crate::i18n::t;
 use std::path::Path;
 
 use agentdeck_core::{CompletionItem, CompletionKind};
@@ -65,12 +66,12 @@ fn kind_rank(k: CompletionKind) -> u8 {
 
 pub fn kind_label(k: CompletionKind) -> &'static str {
     match k {
-        CompletionKind::Command => "Commande",
+        CompletionKind::Command => t("Commande", "Command"),
         CompletionKind::Skill => "Skill",
         CompletionKind::Agent => "Agent",
         CompletionKind::McpPrompt => "MCP prompt",
         CompletionKind::McpServer => "MCP",
-        CompletionKind::File => "Fichier",
+        CompletionKind::File => t("Fichier", "File"),
     }
 }
 
@@ -228,7 +229,7 @@ pub fn popup(
     };
 
     match state {
-        Popup::Items { items, .. } if items.is_empty() => shell.child(note("Aucun résultat")),
+        Popup::Items { items, .. } if items.is_empty() => shell.child(note(t("Aucun résultat", "No results"))),
         Popup::Items { items, selected } => {
             let mut list = div().id(("completion-list", pane)).v_flex().gap_px().max_h(px(ROW_H * MAX_ROWS as f32)).overflow_y_scroll().track_scroll(scroll);
             for (i, item) in items.iter().enumerate() {
