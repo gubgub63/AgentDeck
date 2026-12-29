@@ -1,3 +1,4 @@
+use crate::i18n::is_en;
 use agentdeck_core::PermissionLevel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,15 +43,40 @@ const CHOICES: [PermissionChoice; 4] = [
     },
 ];
 
+const CHOICES_EN: [PermissionChoice; 4] = [
+    PermissionChoice {
+        level: PermissionLevel::Ask,
+        icon: "shield",
+        label: "Ask",
+        hint: "Approve every edit and command",
+    },
+    PermissionChoice {
+        level: PermissionLevel::AcceptEdits,
+        icon: "file-pen",
+        label: "Auto edit",
+        hint: "Edit files without asking",
+    },
+    PermissionChoice {
+        level: PermissionLevel::Plan,
+        icon: "map",
+        label: "Plan",
+        hint: "Plan without changing anything",
+    },
+    PermissionChoice {
+        level: PermissionLevel::AllowAll,
+        icon: "zap",
+        label: "Allow all",
+        hint: "Edits and commands without asking",
+    },
+];
+
 pub(crate) fn permission_choices() -> &'static [PermissionChoice] {
-    &CHOICES
+    if is_en() { &CHOICES_EN } else { &CHOICES }
 }
 
 pub(crate) fn permission_choice(level: PermissionLevel) -> &'static PermissionChoice {
-    CHOICES
-        .iter()
-        .find(|choice| choice.level == level)
-        .unwrap_or(&CHOICES[0])
+    let choices = permission_choices();
+    choices.iter().find(|choice| choice.level == level).unwrap_or(&choices[0])
 }
 
 pub(crate) fn toggle_overlay(current: ComposerOverlay, target: ComposerOverlay) -> ComposerOverlay {

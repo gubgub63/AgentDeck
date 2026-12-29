@@ -1,5 +1,6 @@
 //! Floating result panel of the local verification run.
 
+use crate::i18n::t;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,22 +24,22 @@ fn status_icon(status: VerifyStatus) -> AnyElement {
 
 fn title(status: VerifyStatus) -> &'static str {
     match status {
-        VerifyStatus::Idle => "Prêt à vérifier",
-        VerifyStatus::Running => "Vérification…",
-        VerifyStatus::Passed => "Vérification réussie",
-        VerifyStatus::Failed => "Vérification échouée",
-        VerifyStatus::Disabled => "Vérification désactivée",
-        VerifyStatus::Unavailable => "Rien à lancer",
+        VerifyStatus::Idle => t("Prêt à vérifier", "Ready to verify"),
+        VerifyStatus::Running => t("Vérification…", "Verifying…"),
+        VerifyStatus::Passed => t("Vérification réussie", "Verification passed"),
+        VerifyStatus::Failed => t("Vérification échouée", "Verification failed"),
+        VerifyStatus::Disabled => t("Vérification désactivée", "Verification off"),
+        VerifyStatus::Unavailable => t("Rien à lancer", "Nothing to run"),
     }
 }
 
 fn message(status: VerifyStatus) -> &'static str {
     match status {
-        VerifyStatus::Idle => "Lance les tests du projet pour contrôler les modifications.",
-        VerifyStatus::Running => "La sortie s'affiche ici à la fin de la commande.",
-        VerifyStatus::Passed | VerifyStatus::Failed => "La commande n'a rien affiché.",
-        VerifyStatus::Disabled => "Réactive-la dans les Réglages (⌘,).",
-        VerifyStatus::Unavailable => "Aucune commande de test trouvée. Définis-en une dans les Réglages (⌘,).",
+        VerifyStatus::Idle => t("Lance les tests du projet pour contrôler les modifications.", "Run the project's tests to check the changes."),
+        VerifyStatus::Running => t("La sortie s'affiche ici à la fin de la commande.", "Output shows here when the command ends."),
+        VerifyStatus::Passed | VerifyStatus::Failed => t("La commande n'a rien affiché.", "The command printed nothing."),
+        VerifyStatus::Disabled => t("Réactive-la dans les Réglages (⌘,).", "Turn it back on in Settings (⌘,)."),
+        VerifyStatus::Unavailable => t("Aucune commande de test trouvée. Définis-en une dans les Réglages (⌘,).", "No test command found. Set one in Settings (⌘,)."),
     }
 }
 
@@ -88,7 +89,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         )
                     }),
             )
-            .child(ui::icon_button("verify-close", "x", "Fermer  Esc").on_click(cx.listener(|this, _, _, cx| {
+            .child(ui::icon_button("verify-close", "x", t("Fermer  Esc", "Close  Esc")).on_click(cx.listener(|this, _, _, cx| {
                 this.verify_drawer = false;
                 cx.notify();
             }))),
@@ -127,12 +128,12 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .px_3()
                 .justify_end()
                 .child(
-                    ui::outline_button("verify-rerun", if finished { "Relancer" } else { "Lancer" })
+                    ui::outline_button("verify-rerun", if finished { t("Relancer", "Run again") } else { t("Lancer", "Run") })
                         .on_click(cx.listener(|this, _, _, cx| this.start_verify(false, cx))),
                 )
                 .when(status == VerifyStatus::Failed, |d| {
                     d.child(
-                        ui::primary_button("verify-send-failure", "Ajouter l'échec au message", true)
+                        ui::primary_button("verify-send-failure", t("Ajouter l'échec au message", "Add failure to message"), true)
                             .on_click(cx.listener(|this, _, window, cx| this.send_verify_failure(window, cx))),
                     )
                 }),

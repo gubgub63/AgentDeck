@@ -9,6 +9,7 @@ use agentdeck_core::cli::installed_clis;
 use agentdeck_core::{AgentKind, ApprovalDecision, PermissionLevel};
 use gpui_kit::*;
 
+use super::arena_state::ONLY_FINISHER;
 use crate::session::Status;
 use crate::workspace::Workspace;
 
@@ -141,7 +142,7 @@ impl Workspace {
         if ready.len() < 2 {
             live.verdict = ready.first().map(|base| Verdict {
                 base: *base,
-                why: "Seul candidat arrivé au bout.".into(),
+                why: ONLY_FINISHER.into(),
                 grafts: Vec::new(),
             });
             live.round = Round::Done;

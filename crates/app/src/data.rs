@@ -4,6 +4,7 @@
 //! Every call goes through [`guard`]: a panic or an error becomes "no data" so the UI
 //! always runs. Calls are blocking: run them on the background executor.
 
+use crate::i18n::t;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -94,8 +95,8 @@ pub fn relative_time(updated_at_ms: i64) -> String {
         0..=59 => "<1m".into(),
         60..=3599 => format!("{}m", secs / 60),
         3600..=86_399 => format!("{}h", secs / 3600),
-        86_400..=2_591_999 => format!("{}j", secs / 86_400),
-        _ => format!("{}mois", secs / 2_592_000),
+        86_400..=2_591_999 => tr!("{}j", "{}d", secs / 86_400),
+        _ => tr!("{}mois", "{}mo", secs / 2_592_000),
     }
 }
 
@@ -107,11 +108,11 @@ pub fn ago(ms: i64) -> String {
         .unwrap_or(0);
     let secs = ((now - ms) / 1000).max(0);
     match secs {
-        0..=59 => "à l'instant".into(),
-        60..=3599 => format!("il y a {} min", secs / 60),
-        3600..=86_399 => format!("il y a {} h", secs / 3600),
-        86_400..=2_591_999 => format!("il y a {} j", secs / 86_400),
-        _ => format!("il y a {} mois", secs / 2_592_000),
+        0..=59 => t("à l'instant", "just now").into(),
+        60..=3599 => tr!("il y a {} min", "{} min ago", secs / 60),
+        3600..=86_399 => tr!("il y a {} h", "{} h ago", secs / 3600),
+        86_400..=2_591_999 => tr!("il y a {} j", "{} d ago", secs / 86_400),
+        _ => tr!("il y a {} mois", "{} mo ago", secs / 2_592_000),
     }
 }/// Branch checked out in `dir`, read from git's own files: cheap enough for the UI thread.
 /// `None` without git or on a detached commit.

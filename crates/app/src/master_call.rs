@@ -804,7 +804,7 @@ impl Workspace {
                     match result {
                         Ok(rendered) => ws.master.cv.ready.push_back((ix, rendered)),
                         Err(e) => {
-                            ws.master_push(FeedItem::Error(format!("Voix indisponible : {e}")), cx);
+                            ws.master_push(FeedItem::Error(tr!("Voix indisponible : {}", "Voice unavailable: {}", crate::i18n::relocalize(&e))), cx);
                         }
                     }
                     ws.master_voice_pump(window, cx);
@@ -844,7 +844,7 @@ impl Workspace {
                 cx.notify();
             }
             Err(e) => {
-                self.master_push(FeedItem::Error(format!("Voix indisponible : {e}")), cx);
+                self.master_push(FeedItem::Error(tr!("Voix indisponible : {}", "Voice unavailable: {}", crate::i18n::relocalize(&e))), cx);
             }
         }
     }

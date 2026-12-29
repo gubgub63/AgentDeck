@@ -1,5 +1,6 @@
 //! Command palette (`⌘K`): sessions, actions, projects.
 
+use crate::i18n::t;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,21 +24,21 @@ pub fn items(ws: &Workspace, query: &str) -> Vec<PaletteItem> {
     let q = query.trim().to_lowercase();
     let mut out = Vec::new();
     let actions = [
-        ("new-claude", "Nouvelle conversation Claude", "⌘N"),
-        ("new-codex", "Nouvelle conversation Codex", "⌘⇧N"),
-        ("arena", "Arena : comparer plusieurs agents", ""),
-        ("audit-diff", "Auditer le diff dans une nouvelle session", ""),
-        ("switch-model", "Changer de modèle", "⌘/"),
-        ("toggle-changes", "Afficher ou masquer les modifications", "⌘⇧D"),
-        ("run-verify", "Lancer la vérification", ""),
-        ("toggle-sidebar", "Afficher ou masquer la barre latérale", "⌘B"),
-        ("mission-control", "Mission Control", "⌘⇧J"),
-        ("jump-attention", "Prochaine session à traiter", "⌘J"),
-        ("layout-1", "Un seul volet", ""),
-        ("layout-2", "Deux volets", ""),
-        ("layout-4", "Quatre volets", ""),
-        ("theme", "Changer de mode : sombre, clair, système", ""),
-        ("refresh-usage", "Actualiser les quotas", ""),
+        ("new-claude", t("Nouvelle conversation Claude", "New Claude chat"), "⌘N"),
+        ("new-codex", t("Nouvelle conversation Codex", "New Codex chat"), "⌘⇧N"),
+        ("arena", t("Arena : comparer plusieurs agents", "Arena: compare several agents"), ""),
+        ("audit-diff", t("Auditer le diff dans une nouvelle session", "Audit the diff in a new session"), ""),
+        ("switch-model", t("Changer de modèle", "Switch model"), "⌘/"),
+        ("toggle-changes", t("Afficher ou masquer les modifications", "Show or hide changes"), "⌘⇧D"),
+        ("run-verify", t("Lancer la vérification", "Run verification"), ""),
+        ("toggle-sidebar", t("Afficher ou masquer la barre latérale", "Show or hide sidebar"), "⌘B"),
+        ("mission-control", t("Mission Control", "Mission Control"), "⌘⇧J"),
+        ("jump-attention", t("Prochaine session à traiter", "Next session to handle"), "⌘J"),
+        ("layout-1", t("Un seul volet", "Single pane"), ""),
+        ("layout-2", t("Deux volets", "Two panes"), ""),
+        ("layout-4", t("Quatre volets", "Four panes"), ""),
+        ("theme", t("Changer de mode : sombre, clair, système", "Change mode: dark, light, system"), ""),
+        ("refresh-usage", t("Actualiser les quotas", "Refresh limits"), ""),
     ];
     for (id, label, shortcut) in actions {
         if q.is_empty() || label.to_lowercase().contains(&q) {
@@ -70,7 +71,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let sel = ws.palette_sel.min(rows.len().saturating_sub(1));
     let mut list = div().id("palette-list").v_flex().gap_px().max_h(px(360.)).overflow_y_scroll().p_1p5();
     if rows.is_empty() {
-        list = list.child(div().px_3().py_4().text_color(theme::text_muted()).child("Aucun résultat"));
+        list = list.child(div().px_3().py_4().text_color(theme::text_muted()).child(t("Aucun résultat", "No results")));
     }
     for (i, item) in rows.iter().enumerate() {
         let active = i == sel;

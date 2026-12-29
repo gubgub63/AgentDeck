@@ -24,6 +24,7 @@ use serde_json::json;
 
 use crate::attention::AttentionState;
 use crate::call::{CallPhase, Speaker};
+use crate::i18n::Language;
 use crate::listen::Ear;
 use crate::master_jobs::JobState;
 use crate::master_panel::FeedItem;
@@ -364,6 +365,91 @@ fn an_empty_chat_opens_again() {
         // It replaced the old row instead of adding one.
         assert_eq!(ids(b).len(), 2, "{:?}", ids(b));
         assert!(b.log("agents.log").iter().all(|l| !l.contains("--resume")));
+    });
+}
+
+/// Clicked for real in Settings: applied at once, saved, kept by the other settings and by a
+/// restart, and back again.
+#[test]
+fn the_language_is_chosen_in_settings() {
+    trial("the_language_is_chosen_in_settings", |b| {
+        let file = settings::default_path().unwrap();
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.step();
+        // The chat is fresh, the palette and Settings hold their own texts.
+        let texts = |b: &Bench| {
+            b.ws.read_with(&*b.cx, |ws, cx| {
+                let chat = ws.panes[ws.focused].read(cx).input_placeholder(cx);
+                [ws.search.read(cx).presentation().placeholder().to_string(), ws.master_input.read(cx).presentation().placeholder().to_string(), chat]
+            })
+        };
+        let french = texts(b);
+        assert_eq!(french[..2], ["Rechercher", "Écris au Master"]);
+        assert!(french[2].starts_with("Demander à "), "{french:?}");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.open_settings(window, cx));
+        for (segment, language) in [("segment-en", Language::En), ("segment-fr", Language::Fr), ("segment-en", Language::En)] {
+            b.step();
+            let at = b.cx.debug_bounds(segment).expect("the language row").center();
+            b.cx.simulate_click(at, Modifiers::default());
+            b.step();
+            assert_eq!((crate::i18n::language(), settings::load_from(&file).language), (language, language));
+            let shown = texts(b);
+            match language {
+                Language::Fr => assert_eq!(shown, french),
+                Language::En => {
+                    assert_eq!(shown[..2], ["Search", "Write to Master"]);
+                    assert!(shown[2].starts_with("Ask "), "{shown:?}");
+                }
+            }
+        }
+        // Another setting does not bring French back.
+        b.ws.update_in(b.cx, |ws, _, cx| {
+            ws.set_notifications(false, cx);
+            ws.set_color_theme(settings::ColorTheme::Grok, cx);
+        });
+        settings::add_master_tokens("2026-12-28", 5);
+        assert_eq!(settings::load_from(&file).language, Language::En);
+        // The app starts again and only knows the file.
+        crate::i18n::set_language(Language::Fr);
+        settings::load_startup();
+        assert_eq!(crate::i18n::language(), Language::En);
+        b.restart();
+        assert_eq!(b.ws.read_with(&*b.cx, |ws, cx| ws.search.read(cx).presentation().placeholder().to_string()), "Search");
+    });
+}
+
+#[test]
+fn in_english_the_work_is_told_in_english() {
+    trial("in_english_the_work_is_told_in_english", |b| {
+        b.ws.update_in(b.cx, |ws, window, cx| ws.set_language(Language::En, window, cx));
+        b.agent("add", "echo a > a.txt");
+        b.reply("Launching it.", json!([isolated("a", "alpha", "Fix add", "add")]));
+        b.say("In alpha, fix add");
+        assert_eq!(b.settle(1), [merged()]);
+        assert!(b.feed_has("Fix add, on alpha, is verified and merged into main"), "{}", b.read(|ws| format!("{:?}", ws.master.feed)));
+        assert_eq!(b.model_calls(), 1);
+    });
+}
+
+#[test]
+fn in_english_only_a_plain_order_stops_an_agent() {
+    trial("in_english_only_a_plain_order_stops_an_agent", |b| {
+        b.ws.update_in(b.cx, |ws, window, cx| ws.set_language(Language::En, window, cx));
+        b.reply("Launching it.", json!([launch("a", "alpha", "Long job", "wait")]));
+        b.say("In alpha, start the long job");
+        b.until("the agent at work", |b| b.log("turns.log") == ["wait"]);
+        b.reply("Okay, it goes on.", json!([]));
+        b.say("Don't stop agent 1");
+        b.until("the answer", |b| b.feed_has("Okay, it goes on."));
+        assert_eq!((b.states(), b.model_calls()), (vec![JobState::Running], 2));
+        b.say("Stop agent 1");
+        assert_eq!(b.settle(1), [JobState::Stopped]);
+        assert!(b.feed_has("I stopped agent 1."));
+        assert_eq!(b.model_calls(), 2);
     });
 }
 
@@ -836,7 +922,7 @@ fn the_named_branch_model_and_effort_are_used() {
         b.say("Lance Opus 5.6 en très élevé sur la branche feature login de alpha, et le reste");
         let states = b.settle(2);
         assert_eq!(states[0], JobState::Done);
-        assert!(matches!(&states[1], JobState::Failed { reason } if reason.contains("n'existe pas")), "{states:?}");
+        assert!(matches!(&states[1], JobState::Failed { reason, .. } if reason.contains("n'existe pas")), "{states:?}");
         assert_eq!(std::fs::read_to_string(b.repo("alpha").join("where.txt")).unwrap().trim(), "feature/login");
         let agents = b.log("agents.log");
         assert_eq!(agents.len(), 1, "{agents:?}");

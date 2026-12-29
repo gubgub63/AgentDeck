@@ -1,5 +1,6 @@
 //! Single-CLI-first Arena: one prompt, 2 or 3 isolated worktree candidates, compare, keep winner.
 
+use crate::i18n::{relocalize, t};
 use agentdeck_core::arena::{Verdict, Winner};
 use agentdeck_core::cli::{default_arena_slots_n, selectable_backends, ArenaSlot};
 use agentdeck_core::worktree::DiffStat;
@@ -12,7 +13,7 @@ use gpui_kit::*;
 use super::arena_rounds::Round;
 use super::arena_state::{
     can_launch, candidate_label, modal_phase, outside_click_closes_modal, winner_for, ArenaModalPhase,
-    INTERROGATE_MODAL_MAX_W, INTERROGATE_SUBTITLE,
+    INTERROGATE_MODAL_MAX_W, INTERROGATE_SUBTITLE, ONLY_FINISHER,
 };
 
 pub use super::arena_state::{clamp_candidate_count, escape_closes_modal, launch_blocked_reason, secondary_cli_available};
@@ -65,13 +66,18 @@ impl ArenaLive {
         let verdict = self.verdict.as_ref();
         match &self.round {
             Round::Building => None,
-            Round::Judging { .. } => Some("Un juge compare les résultats…".into()),
+            Round::Judging { .. } => Some(t("Un juge compare les résultats…", "A judge is comparing the results…").into()),
             Round::Grafting { .. } => {
-                verdict.map(|v| format!("{} l'emporte et reprend les bonnes idées des autres…", v.base.label()))
+                verdict.map(|v| tr!("{} l'emporte et reprend les bonnes idées des autres…", "{} wins and is taking the good ideas from the others…", v.base.label()))
             }
-            Round::Done => verdict.map(|v| format!("{} l'emporte. {}", v.base.label(), v.why).trim_end().to_string()),
+            Round::Done => verdict.map(|v| tr!("{} l'emporte. {}", "{} wins. {}", v.base.label(), reason(&v.why)).trim_end().to_string()),
         }
     }
+}
+
+/// Why the winner won: the judge's own words, or ours when there was nothing to judge.
+fn reason(why: &str) -> String {
+    if why == ONLY_FINISHER { t(ONLY_FINISHER, "Only candidate that finished.").into() } else { why.to_string() }
 }
 
 impl Default for ArenaLive {
@@ -94,7 +100,7 @@ pub fn status_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElem
     let count = live.stats.len();
     let stats = live.stats.clone();
     let status = live.status.clone();
-    let notice = live.notice.clone();
+    let notice = live.notice.as_deref().map(relocalize);
     let compare = live.compare;
     let best = live.best();
     let mut bar = div()
@@ -125,7 +131,7 @@ pub fn status_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElem
         }
     }
     Some(
-        bar.child(ui::icon_button("arena-cancel", "x", "Fermer l'Arena").on_click(cx.listener(|this, _, window, cx| this.close_arena(window, cx))))
+        bar.child(ui::icon_button("arena-cancel", "x", t("Fermer l'Arena", "Close Arena")).on_click(cx.listener(|this, _, window, cx| this.close_arena(window, cx))))
             .into_any_element(),
     )
 }
@@ -134,7 +140,7 @@ fn compare_pill(compare: bool, cx: &mut Context<Workspace>) -> impl IntoElement 
     ui::pill_button("arena-compare", compare)
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.toggle_arena_compare(cx)))
         .child(icon("git-compare").size_3())
-        .child("Comparer les diffs")
+        .child(t("Comparer les diffs", "Compare diffs"))
 }
 
 fn keep_pill(ix: usize, best: Option<Winner>, cx: &mut Context<Workspace>) -> Option<impl IntoElement> {
@@ -142,7 +148,7 @@ fn keep_pill(ix: usize, best: Option<Winner>, cx: &mut Context<Workspace>) -> Op
     Some(
         ui::pill_button(("arena-keep", ix), best == Some(winner))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.keep_arena_winner(winner, window, cx)))
-            .child(format!("Garder {}", winner.label())),
+            .child(tr!("Garder {}", "Keep {}", winner.label())),
     )
 }
 
@@ -194,9 +200,9 @@ fn compare_header(cx: &mut Context<Workspace>) -> impl IntoElement {
         .flex_none()
         .border_b_1()
         .border_color(theme::border())
-        .child(div().font_weight(FontWeight::MEDIUM).child("Comparer les diffs"))
+        .child(div().font_weight(FontWeight::MEDIUM).child(t("Comparer les diffs", "Compare diffs")))
         .child(div().flex_1())
-        .child(ui::icon_button("arena-compare-close", "x", "Retour aux conversations").on_click(cx.listener(|this, _, _, cx| this.toggle_arena_compare(cx))))
+        .child(ui::icon_button("arena-compare-close", "x", t("Retour aux conversations", "Back to chats")).on_click(cx.listener(|this, _, _, cx| this.toggle_arena_compare(cx))))
 }
 
 fn diff_column(label: &str, diff: &str, salt: usize) -> impl IntoElement {
@@ -207,10 +213,10 @@ fn diff_column(label: &str, diff: &str, salt: usize) -> impl IntoElement {
         .min_h_0()
         .v_flex()
         .when(salt > 0, |d| d.border_l_1().border_color(theme::border()))
-        .child(div().h(px(28.)).px_3().flex_none().h_flex().items_center().text_size(px(theme::TEXT_SMALL)).child(format!("Candidat {label}")));
+        .child(div().h(px(28.)).px_3().flex_none().h_flex().items_center().text_size(px(theme::TEXT_SMALL)).child(tr!("Candidat {label}", "Candidate {label}")));
     let mut body = div().id(("arena-diff-body", salt)).flex_1().min_h_0().overflow_y_scroll().px_2().font_family(theme::MONO).text_size(px(12.));
     if diff.trim().is_empty() {
-        body = body.child(div().text_color(theme::text_faint()).child("Pas encore de diff"));
+        body = body.child(div().text_color(theme::text_faint()).child(t("Pas encore de diff", "No diff yet")));
     } else {
         for (i, line) in diff.lines().take(500).enumerate() {
             let color = if line.starts_with('+') && !line.starts_with("+++") {
@@ -256,7 +262,7 @@ pub fn setup_overlay(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyE
         return None;
     }
     let live = modal_phase(true, ws.arena_run.is_some()) == ArenaModalPhase::Live;
-    let close = ui::icon_button("arena-setup-close", "x", "Fermer  Esc")
+    let close = ui::icon_button("arena-setup-close", "x", t("Fermer  Esc", "Close  Esc"))
         .on_click(cx.listener(|this, _, _, cx| this.close_arena_setup(cx)));
     Some(
         ui::backdrop("arena-setup-backdrop")
@@ -270,7 +276,7 @@ pub fn setup_overlay(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyE
             )
             .child(
                 ui::dialog_card("arena-setup", 600.)
-                    .child(ui::dialog_header("Arena", "Donne la même tâche à plusieurs agents, puis garde le meilleur résultat.", close))
+                    .child(ui::dialog_header("Arena", t("Donne la même tâche à plusieurs agents, puis garde le meilleur résultat.", "Give the same task to several agents, then keep the best result."), close))
                     .child(setup_body(ws, live, cx))
                     .child(setup_footer(ws, live, cx)),
             )
@@ -281,7 +287,7 @@ pub fn setup_overlay(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyE
 fn setup_body(ws: &Workspace, live: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
     let body = div().id("arena-setup-body").v_flex().gap_5().px_5().pt_3().pb_5().flex_1().min_h_0().overflow_y_scroll();
     if live {
-        let notice = ws.arena_live.as_ref().and_then(|l| l.notice.clone());
+        let notice = ws.arena_live.as_ref().and_then(|l| l.notice.as_deref().map(relocalize));
         let progress = ws.arena_live.as_ref().and_then(|l| l.progress());
         body.child(live_task_preview(ws)).child(live_cards(ws, cx)).children(
             progress.map(|p| div().text_size(px(theme::TEXT_UI)).child(p)),
@@ -295,7 +301,7 @@ fn setup_body(ws: &Workspace, live: bool, cx: &mut Context<Workspace>) -> impl I
 
 /// Footer hint: a failed launch in amber, a missing prerequisite in plain text.
 fn setup_hint(ws: &Workspace, cx: &App) -> Option<Div> {
-    let (text, color) = match ws.arena_setup_error.clone() {
+    let (text, color) = match ws.arena_setup_error.as_deref().map(relocalize) {
         Some(err) => (err, theme::amber()),
         None => {
             let prompt = ws.arena_prompt.read(cx).value().to_string();
@@ -333,14 +339,14 @@ fn setup_candidates(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoEle
     div()
         .v_flex()
         .gap_2()
-        .child(div().h_flex().items_center().justify_between().child(ui::field_label("Candidats")).child(segments))
+        .child(div().h_flex().items_center().justify_between().child(ui::field_label(t("Candidats", "Candidates"))).child(segments))
         .child(ui::row_group(rows))
         .when(secondary_cli_available(&agentdeck_core::cli::installed_clis()), |d| d.child(setup_secondary_row(ws, cx)))
         .child(
             div()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .child("Chaque candidat travaille dans sa propre worktree Git, à partir du même commit. Un juge compare ensuite les résultats, et le meilleur reprend les bonnes idées des autres."),
+                .child(t("Chaque candidat travaille dans sa propre worktree Git, à partir du même commit. Un juge compare ensuite les résultats, et le meilleur reprend les bonnes idées des autres.", "Each candidate works in its own Git worktree, from the same commit. A judge then compares the results, and the best one takes the good ideas from the others.")),
         )
 }
 
@@ -353,12 +359,12 @@ fn setup_secondary_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl Into
         .gap_3()
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| this.toggle_arena_secondary_cli(cx)))
-        .child(div().flex_1().min_w_0().text_size(px(theme::TEXT_UI)).child("Mélanger Claude et Codex"))
+        .child(div().flex_1().min_w_0().text_size(px(theme::TEXT_UI)).child(t("Mélanger Claude et Codex", "Mix Claude and Codex")))
         .child(ui::switch(ws.arena_secondary_cli))
 }
 
 fn setup_prompt(ws: &Workspace) -> impl IntoElement {
-    div().v_flex().gap_2().child(ui::field_label("Tâche")).child(
+    div().v_flex().gap_2().child(ui::field_label(t("Tâche", "Task"))).child(
         div()
             .min_h(px(112.))
             .p_1()
@@ -375,7 +381,7 @@ fn live_task_preview(ws: &Workspace) -> impl IntoElement {
     div()
         .v_flex()
         .gap_2()
-        .child(ui::field_label("Tâche"))
+        .child(ui::field_label(t("Tâche", "Task")))
         .child(div().p_3().rounded(px(theme::RADIUS_CARD)).bg(theme::bg_surface()).border_1().border_color(theme::border()).text_size(px(theme::TEXT_UI)).child(preview))
 }
 
@@ -385,13 +391,13 @@ fn live_cards(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     for ix in 0..count {
         rows.push(live_candidate_card(ws, ix, cx));
     }
-    div().v_flex().gap_2().child(ui::field_label("Candidats")).child(ui::row_group(rows))
+    div().v_flex().gap_2().child(ui::field_label(t("Candidats", "Candidates"))).child(ui::row_group(rows))
 }
 
 fn setup_footer(ws: &Workspace, live: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
     if live {
         return ui::dialog_footer().justify_end().child(
-            ui::primary_button("arena-live-done", "Voir les volets", true)
+            ui::primary_button("arena-live-done", t("Voir les volets", "View panes"), true)
                 .on_click(cx.listener(|this, _, _, cx| this.close_arena_setup(cx))),
         );
     }
@@ -399,8 +405,8 @@ fn setup_footer(ws: &Workspace, live: bool, cx: &mut Context<Workspace>) -> impl
     let can_start = can_launch(&prompt, ws.selected.is_some(), selected_is_git(ws), ws.arena_candidate_count);
     ui::dialog_footer()
         .child(div().flex_1().min_w_0().children(setup_hint(ws, cx)))
-        .child(ui::ghost_button("arena-setup-cancel", "Annuler").on_click(cx.listener(|this, _, _, cx| this.close_arena_setup(cx))))
-        .child(ui::primary_button("arena-setup-start", "Lancer l'Arena", can_start).when(can_start, |d| {
+        .child(ui::ghost_button("arena-setup-cancel", t("Annuler", "Cancel")).on_click(cx.listener(|this, _, _, cx| this.close_arena_setup(cx))))
+        .child(ui::primary_button("arena-setup-start", t("Lancer l'Arena", "Launch Arena"), can_start).when(can_start, |d| {
             d.on_click(cx.listener(|this, _, window, cx| this.start_arena(window, cx)))
         }))
 }
@@ -408,7 +414,7 @@ fn setup_footer(ws: &Workspace, live: bool, cx: &mut Context<Workspace>) -> impl
 fn slot_row(ix: usize, slot: &ArenaSlot, secondary: bool, backends: &[AgentKind], cx: &mut Context<Workspace>) -> AnyElement {
     let kind = slot.kind;
     let model = match slot.model.as_deref() {
-        None => "Modèle par défaut".to_string(),
+        None => t("Modèle par défaut", "Default model").to_string(),
         Some(id) => crate::chat_pane::default_models(kind)
             .into_iter()
             .find(|m| m.id == id)
@@ -487,14 +493,14 @@ fn live_card_header(label: &'static str, kind: AgentKind, status: &str) -> impl 
         .gap_2()
         .child(letter_badge(label))
         .child(ui::agent_logo(kind, 14.))
-        .child(div().text_size(px(theme::TEXT_UI)).child(format!("Candidat {label}")))
+        .child(div().text_size(px(theme::TEXT_UI)).child(tr!("Candidat {label}", "Candidate {label}")))
         .child(div().flex_1())
         .child(ui::dot(status_color(status), 7.))
         .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(status.to_string()))
 }
 
 fn live_card_meta(branch: &str, stat: &DiffStat) -> impl IntoElement {
-    let files = format!("{} file{}", stat.files, if stat.files == 1 { "" } else { "s" });
+    let files = tr!("{} file{}", "{} file{}", stat.files, if stat.files == 1 { "" } else { "s" });
     div()
         .h_flex()
         .items_center()
@@ -511,16 +517,16 @@ fn live_card_actions(ix: usize, best: Option<Winner>, cx: &mut Context<Workspace
         .items_center()
         .gap_2()
         .pt_1()
-        .child(ui::outline_button(("arena-inspect", ix), "Voir le diff").on_click(cx.listener(move |this, _, _, cx| this.inspect_arena_candidate(ix, cx))))
+        .child(ui::outline_button(("arena-inspect", ix), t("Voir le diff", "View diff")).on_click(cx.listener(move |this, _, _, cx| this.inspect_arena_candidate(ix, cx))))
         .child(
-            ui::outline_button(("arena-interrogate", ix), "Auditer")
+            ui::outline_button(("arena-interrogate", ix), t("Auditer", "Audit"))
                 .on_click(cx.listener(move |this, _, window, cx| this.interrogate_arena_candidate(ix, window, cx))),
         )
         .child(div().flex_1())
         .children(winner_for(ix).map(|winner| {
             let id = ("arena-keep-card", ix);
             // Once the judge spoke, only its choice stands out.
-            if best.is_none_or(|b| b == winner) { ui::primary_button(id, "Garder", true) } else { ui::outline_button(id, "Garder") }
+            if best.is_none_or(|b| b == winner) { ui::primary_button(id, t("Garder", "Keep"), true) } else { ui::outline_button(id, t("Garder", "Keep")) }
                 .on_click(cx.listener(move |this, _, window, cx| this.keep_arena_winner(winner, window, cx)))
         }))
 }
@@ -528,7 +534,7 @@ fn live_card_actions(ix: usize, best: Option<Winner>, cx: &mut Context<Workspace
 /// Optional backend picker for Interrogate when more than one CLI is installed.
 pub fn interrogate_overlay(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement> {
     let pick = *ws.interrogate_pick.as_ref()?;
-    let close = ui::icon_button("interrogate-close", "x", "Fermer  Esc")
+    let close = ui::icon_button("interrogate-close", "x", t("Fermer  Esc", "Close  Esc"))
         .on_click(cx.listener(|this, _, _, cx| this.close_interrogate_pick(cx)));
     let mut rows = Vec::new();
     for kind in backends() {
@@ -539,16 +545,16 @@ pub fn interrogate_overlay(ws: &Workspace, cx: &mut Context<Workspace>) -> Optio
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_interrogate_pick(cx)))
             .child(
                 ui::dialog_card("interrogate-card", INTERROGATE_MODAL_MAX_W)
-                    .child(ui::dialog_header("Auditer", INTERROGATE_SUBTITLE, close))
+                    .child(ui::dialog_header(t("Auditer", "Audit"), t(INTERROGATE_SUBTITLE, "A fresh agent reviews this diff. You can edit the prompt before sending."), close))
                     .child(div().px_5().pt_3().pb_5().child(ui::row_group(rows)))
                     .child(
                         ui::dialog_footer()
                             .justify_end()
                             .child(
-                                ui::ghost_button("interrogate-cancel", "Annuler")
+                                ui::ghost_button("interrogate-cancel", t("Annuler", "Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_interrogate_pick(cx))),
                             )
-                            .child(ui::primary_button("interrogate-default", "Continuer", true).on_click(cx.listener(
+                            .child(ui::primary_button("interrogate-default", t("Continuer", "Continue"), true).on_click(cx.listener(
                                 move |this, _, window, cx| this.confirm_interrogate(pick, window, cx),
                             ))),
                     ),
@@ -576,4 +582,17 @@ fn interrogate_choice(kind: AgentKind, active: bool, cx: &mut Context<Workspace>
         .child(div().flex_1().text_size(px(theme::TEXT_UI)).child(theme::agent_name(kind)))
         .when(active, |d| d.child(icon("check").size_4()))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reason, ONLY_FINISHER};
+
+    #[test]
+    fn the_judge_is_quoted_as_it_wrote() {
+        assert_eq!(reason("No result: B"), "No result: B");
+        crate::i18n::set_language(crate::i18n::Language::En);
+        assert_eq!(reason(ONLY_FINISHER), "Only candidate that finished.");
+        assert_eq!(reason("Conflit : A casse l'export"), "Conflit : A casse l'export");
+    }
 }

@@ -1,5 +1,6 @@
 //! Pure Arena modal state: candidate count, launch validation, and dismissal.
 
+use crate::i18n::t;
 use agentdeck_core::arena::Winner;
 use agentdeck_core::AgentKind;
 
@@ -9,6 +10,9 @@ pub const MAX_CANDIDATES: usize = 3;
 pub const INTERROGATE_MODAL_MAX_W: f32 = 520.0;
 pub const INTERROGATE_SUBTITLE: &str =
     "Un agent neuf relit ce diff. Tu peux modifier la consigne avant l'envoi.";
+
+/// Why a candidate won without a judge. Shown through `t`.
+pub const ONLY_FINISHER: &str = "Seul candidat arrivé au bout.";
 
 /// Whether the Arena sheet is closed, collecting a task, or reviewing a live run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,16 +50,16 @@ pub fn modal_phase(open: bool, live: bool) -> ArenaModalPhase {
 /// Why Launch Arena is blocked. `None` means the run may start.
 pub fn launch_blocked_reason(prompt: &str, has_project: bool, is_git: bool, candidate_count: usize) -> Option<&'static str> {
     if !has_project {
-        return Some("Choisis d'abord un projet dans la barre latérale.");
+        return Some(t("Choisis d'abord un projet dans la barre latérale.", "Pick a project in the sidebar first."));
     }
     if !is_git {
-        return Some("L'Arena a besoin d'un dépôt Git.");
+        return Some(t("L'Arena a besoin d'un dépôt Git.", "Arena needs a Git repository."));
     }
     if prompt.trim().is_empty() {
-        return Some("Décris la tâche pour lancer.");
+        return Some(t("Décris la tâche pour lancer.", "Describe the task to launch."));
     }
     if !(MIN_CANDIDATES..=MAX_CANDIDATES).contains(&candidate_count) {
-        return Some("Choisis 2 ou 3 candidats.");
+        return Some(t("Choisis 2 ou 3 candidats.", "Pick 2 or 3 candidates."));
     }
     None
 }

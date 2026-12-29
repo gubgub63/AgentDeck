@@ -104,6 +104,7 @@ where
         row = row.child(
             div()
                 .id(seg.id)
+                .debug_selector(|| format!("segment-{}", seg.id))
                 .h(px(22.))
                 .px_2()
                 .rounded(px(6.))

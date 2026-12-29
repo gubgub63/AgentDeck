@@ -4,6 +4,7 @@
 //!
 //! What moves lives in `CallMeter`, an entity of its own. The call itself is in `master_call`.
 
+use crate::i18n::t;
 use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::Arc;
@@ -62,13 +63,13 @@ pub enum CallMood {
 impl CallMood {
     pub fn label(self) -> &'static str {
         match self {
-            CallMood::Connecting => "Connexion…",
-            CallMood::Listening => "À l'écoute",
-            CallMood::Muted => "Micro coupé",
-            CallMood::NoSound => "Micro sans son",
-            CallMood::Thinking => "Réfléchit",
-            CallMood::Speaking => "Parle",
-            CallMood::Ended => "Appel terminé",
+            CallMood::Connecting => t("Connexion…", "Connecting…"),
+            CallMood::Listening => t("À l'écoute", "Listening"),
+            CallMood::Muted => t("Micro coupé", "Mic muted"),
+            CallMood::NoSound => t("Micro sans son", "Mic is silent"),
+            CallMood::Thinking => t("Réfléchit", "Thinking"),
+            CallMood::Speaking => t("Parle", "Speaking"),
+            CallMood::Ended => t("Appel terminé", "Call ended"),
         }
     }
 
@@ -95,10 +96,10 @@ impl CallMood {
     /// What can be done now, in a few words. Nothing while the Master speaks: a button is there.
     fn hint(self) -> Option<&'static str> {
         match self {
-            CallMood::Listening => Some("Parle normalement, il répond quand tu t'arrêtes"),
-            CallMood::Thinking => Some("Reprends la parole pour compléter ta demande"),
-            CallMood::Muted => Some("Réactive le micro pour lui parler"),
-            CallMood::NoSound => Some("Écris-lui depuis la transcription"),
+            CallMood::Listening => Some(t("Parle normalement, il répond quand tu t'arrêtes", "Talk normally, it answers when you stop")),
+            CallMood::Thinking => Some(t("Reprends la parole pour compléter ta demande", "Speak again to add to your request")),
+            CallMood::Muted => Some(t("Réactive le micro pour lui parler", "Unmute your mic to talk")),
+            CallMood::NoSound => Some(t("Écris-lui depuis la transcription", "Type from the transcript")),
             CallMood::Connecting | CallMood::Speaking | CallMood::Ended => None,
         }
     }
@@ -188,8 +189,8 @@ fn caption(ws: &Workspace) -> (Caption, Option<String>) {
     match call.transcript.last() {
         Some(t) => (Caption::Last { text: tail(&t.text, 220), who: t.who }, (t.who == Speaker::Master).then(asked).flatten()),
         // Nothing is heard yet: do not invite to talk.
-        None if matches!(call.phase, CallPhase::Idle | CallPhase::Ringing) => (Caption::Hint("Un instant…"), None),
-        None => (Caption::Hint("Dis-lui ce que tu veux faire."), None),
+        None if matches!(call.phase, CallPhase::Idle | CallPhase::Ringing) => (Caption::Hint(t("Un instant…", "One moment…")), None),
+        None => (Caption::Hint(t("Dis-lui ce que tu veux faire.", "Tell it what you want to do.")), None),
     }
 }
 
@@ -532,7 +533,7 @@ fn caption_view(caption: &Caption, asked: Option<&str>, color: Hsla, now: Instan
                 .truncate()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .children(asked.map(|a| format!("« {a} »"))),
+                .children(asked.map(|a| tr!("« {a} »", "“{a}”"))),
         )
         .child(
             div()
@@ -590,7 +591,7 @@ pub fn call_page(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -
     let scene = Scene { mood, caption, asked, orb, crew: ws.crew_stage.clone() };
     ws.master_meter.update(cx, |s, _| s.show(scene));
 
-    let trouble = m.blocked.clone().or_else(|| match m.feed.get(m.cv.feed_from..).and_then(|f| f.last()) {
+    let trouble = m.blocked.as_deref().map(crate::i18n::relocalize).or_else(|| match m.feed.get(m.cv.feed_from..).and_then(|f| f.last()) {
         Some(FeedItem::Error(e)) => Some(e.clone()),
         _ => None,
     });
@@ -624,7 +625,7 @@ pub fn call_page(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -
             )
         })
         .when_some(m.pending_proposal(), |d, ix| {
-            d.child(div().flex_none().mb_2().child(master_panel::proposal_buttons(ix, "ou dis « oui »", cx)))
+            d.child(div().flex_none().mb_2().child(master_panel::proposal_buttons(ix, t("ou dis « oui »", "or say “yes”"), cx)))
         })
         .when(chips, |d| d.child(crew_view::strip(&members, cx)))
         .when(!cards.is_empty(), |d| {
@@ -699,14 +700,14 @@ fn header(ws: &Workspace, mood: CallMood, w: f32, cx: &mut Context<Workspace>) -
         .window_control_area(WindowControlArea::Drag)
         .child(div().flex_1().h_flex().when(!ws.sidebar_visible, |d| {
             d.pl(px(66.)).child(
-                ui::icon_button("master-show-sidebar", "panel-left", "Afficher la barre latérale  ⌘B")
+                ui::icon_button("master-show-sidebar", "panel-left", t("Afficher la barre latérale  ⌘B", "Show sidebar  ⌘B"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
         }))
         .child(state)
         .child(
             div().flex_1().h_flex().justify_end().child(
-                ui::icon_button("master-call-minimize", "minimize-2", "Réduire l'appel")
+                ui::icon_button("master-call-minimize", "minimize-2", t("Réduire l'appel", "Minimize call"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx))),
             ),
         )
@@ -764,7 +765,7 @@ fn dock(ws: &Workspace, mood: CallMood, cx: &mut Context<Workspace>) -> impl Int
                     .hover(move |d| d.bg(color.opacity(0.28)))
                     .on_click(cx.listener(|this, _, window, cx| this.master_cut_voice(window, cx)))
                     .child(ui::stop_glyph(9., ink(color)))
-                    .child("Interrompre"),
+                    .child(t("Interrompre", "Interrupt")),
             )
         });
     div()
@@ -785,7 +786,7 @@ fn dock(ws: &Workspace, mood: CallMood, cx: &mut Context<Workspace>) -> impl Int
                 .border_1()
                 .border_color(theme::border())
                 .shadow_lg()
-                .child(round_button("master-call-settings", "settings", "Réglages du Master", 44.).on_mouse_down(
+                .child(round_button("master-call-settings", "settings", t("Réglages du Master", "Master settings"), 44.).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.master.popover_open = !this.master.popover_open;
@@ -797,7 +798,7 @@ fn dock(ws: &Workspace, mood: CallMood, cx: &mut Context<Workspace>) -> impl Int
                     round_button(
                         "master-call-transcript",
                         "message-square",
-                        if m.transcript_open { "Masquer la transcription" } else { "Transcription et clavier" },
+                        if m.transcript_open { t("Masquer la transcription", "Hide transcript") } else { t("Transcription et clavier", "Transcript and keyboard") },
                         44.,
                     )
                     .when(m.transcript_open, |d| d.bg(theme::bg_selected()))
@@ -807,7 +808,7 @@ fn dock(ws: &Workspace, mood: CallMood, cx: &mut Context<Workspace>) -> impl Int
                     round_button(
                         "master-call-mute",
                         if muted { "mic-off" } else { "mic" },
-                        if muted { "Réactiver le micro" } else { "Couper le micro" },
+                        if muted { t("Réactiver le micro", "Unmute mic") } else { t("Couper le micro", "Mute mic") },
                         56.,
                     )
                     .bg(linear_gradient(
@@ -821,7 +822,7 @@ fn dock(ws: &Workspace, mood: CallMood, cx: &mut Context<Workspace>) -> impl Int
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_master_mute(window, cx))),
                 )
                 .child(
-                    round_button("master-call-hangup", "phone-off", "Raccrocher", 44.)
+                    round_button("master-call-hangup", "phone-off", t("Raccrocher", "Hang up"), 44.)
                         .bg(theme::red())
                         .text_color(rgb(0xFFFFFF))
                         .on_click(cx.listener(|this, _, window, cx| this.hangup_master_call(window, cx))),
@@ -849,7 +850,7 @@ fn bubble(who: Speaker, text: impl IntoElement) -> Div {
 /// One line of the transcript, in the call panel and in the card left in the chat.
 pub fn turn_line(turn: &Turn) -> Div {
     let row = div().w_full().v_flex().gap_1();
-    let cut = turn.interrupted.then(|| div().px_1().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child("coupé"));
+    let cut = turn.interrupted.then(|| div().px_1().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(t("coupé", "cut off")));
     match turn.who {
         Speaker::User => row.items_end().child(bubble(turn.who, turn.text.clone())).children(cut),
         Speaker::Master => row.items_start().child(
@@ -873,7 +874,7 @@ fn transcript_panel(ws: &Workspace) -> impl IntoElement {
         if !call.partial.is_empty() {
             col = col.child(div().w_full().v_flex().items_end().child(bubble(Speaker::User, format!("{}…", call.partial)).italic().opacity(0.7)));
         } else if call.transcript.is_empty() {
-            col = col.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Ce que tu dis s'écrit ici."));
+            col = col.child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(t("Ce que tu dis s'écrit ici.", "What you say shows up here.")));
         }
     }
     let inside = div()
@@ -892,7 +893,7 @@ fn transcript_panel(ws: &Workspace) -> impl IntoElement {
                 .items_center()
                 .text_size(px(theme::TEXT_UI))
                 .font_weight(FontWeight::MEDIUM)
-                .child("Transcription"),
+                .child(t("Transcription", "Transcript")),
         )
         .child(
             div()
@@ -938,7 +939,7 @@ pub fn call_pill(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
         .text_color(theme::text())
         .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx)))
         .child(icon(if muted { "mic-off" } else { "phone" }).size_3p5().text_color(ink(color)))
-        .child(div().flex_1().min_w_0().truncate().child(format!("Appel · {}", mood.label())))
+        .child(div().flex_1().min_w_0().truncate().child(tr!("Appel · {}", "Call · {}", mood.label())))
         .child(div().font_family(theme::MONO).text_size(px(theme::TEXT_TINY)).child(voice::format_call_timer(secs)))
 }
 

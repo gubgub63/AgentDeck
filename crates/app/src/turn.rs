@@ -93,17 +93,29 @@ const HANGING: &[&str] = &[
     "si", "comme", "exemple",
 ];
 
+const ROUTE_WORDS_EN: &[&str] = &[
+    "go", "go ahead", "do it", "stop", "no", "yes", "yeah", "ok", "okay", "cancel", "silence", "quiet", "approve", "allow",
+    "deny",
+];
+
+/// Words an English sentence cannot end on.
+const HANGING_EN: &[&str] = &[
+    "and", "or", "but", "so", "then", "um", "uh", "like", "because", "which", "of", "the", "a", "an", "on", "in", "with", "for",
+    "by", "to", "at", "my", "your", "this", "if", "as", "example",
+];
+
 /// How long a pause must last before `text` counts as a finished request.
 pub fn end_of_turn_silence(text: &str) -> Duration {
     let t = text.trim();
     let norm = normalize(t);
-    let secs = if ROUTE_WORDS.contains(&norm.as_str()) {
+    let (orders, hanging) = if crate::i18n::is_en() { (ROUTE_WORDS_EN, HANGING_EN) } else { (ROUTE_WORDS, HANGING) };
+    let secs = if orders.contains(&norm.as_str()) {
         0.6
     } else if t.ends_with(',') {
         2.5
     } else if t.ends_with(['.', '?', '!', '…']) {
         0.8
-    } else if norm.rsplit(' ').next().is_some_and(|w| HANGING.iter().any(|h| normalize(h) == w)) {
+    } else if norm.rsplit(' ').next().is_some_and(|w| hanging.iter().any(|h| normalize(h) == w)) {
         2.5
     } else {
         1.2
@@ -516,5 +528,13 @@ mod tests {
         assert_eq!(a.update("salut toi", &[(0.0, 1.0)]), "salut toi");
         // A different untimed hypothesis is appended as a new region.
         assert_eq!(a.update("autre chose", &[]), "salut toi autre chose");
+    }
+
+    #[test]
+    fn an_unfinished_english_sentence_is_waited_for() {
+        crate::i18n::set_language(crate::i18n::Language::En);
+        assert_eq!(end_of_turn_silence("go ahead"), Duration::from_secs_f32(0.6));
+        assert_eq!(end_of_turn_silence("add a button and"), Duration::from_secs_f32(2.5));
+        assert_eq!(end_of_turn_silence("add a button"), Duration::from_secs_f32(1.2));
     }
 }

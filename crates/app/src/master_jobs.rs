@@ -2,6 +2,7 @@
 //! Pure bookkeeping, no UI and no git; `master_run` starts the agents, runs the checks and
 //! feeds the results back.
 
+use crate::i18n::{relocalize, t};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -68,8 +69,14 @@ pub enum JobState {
     ToMerge { reason: String },
     /// Finished with nothing to merge: the work is in the project folder.
     Done,
-    Failed { reason: String },
+    /// `quoted`: the words of the agent, shown as they are.
+    Failed { reason: String, quoted: bool },
     Stopped,
+}
+
+/// Why a job failed, in the language of the app unless the agent wrote it.
+fn failure(reason: &str, quoted: bool) -> String {
+    if quoted { reason.to_string() } else { relocalize(reason) }
 }
 
 impl JobState {
@@ -94,15 +101,15 @@ impl JobState {
 
     pub fn label(&self) -> String {
         match self {
-            JobState::Queued => "en attente".into(),
-            JobState::Starting => "démarre".into(),
-            JobState::Running => "en cours".into(),
-            JobState::Checking { .. } => "vérification".into(),
-            JobState::Merged { branch } => format!("fusionné dans {branch}"),
-            JobState::ToMerge { reason } => format!("à fusionner, {reason}"),
-            JobState::Done => "terminé".into(),
-            JobState::Failed { reason } => format!("échec, {reason}"),
-            JobState::Stopped => "arrêté".into(),
+            JobState::Queued => t("en attente", "queued").into(),
+            JobState::Starting => t("démarre", "starting").into(),
+            JobState::Running => t("en cours", "working").into(),
+            JobState::Checking { .. } => t("vérification", "verifying").into(),
+            JobState::Merged { branch } => tr!("fusionné dans {branch}", "merged into {branch}"),
+            JobState::ToMerge { reason } => tr!("à fusionner, {}", "to merge, {}", relocalize(reason)),
+            JobState::Done => t("terminé", "done").into(),
+            JobState::Failed { reason, quoted } => tr!("échec, {}", "failed, {}", failure(reason, *quoted)),
+            JobState::Stopped => t("arrêté", "stopped").into(),
         }
     }
 }
@@ -172,7 +179,8 @@ pub enum JobEvent {
     /// A new message was sent to the settled agent.
     Reopened,
     Stop,
-    Lost { reason: String },
+    /// `quoted`: see [`JobState::Failed`].
+    Lost { reason: String, quoted: bool },
 }
 
 /// What the caller must do next.
@@ -204,12 +212,12 @@ pub fn step(state: &JobState, event: JobEvent, isolated: bool, retried: bool) ->
             Outcome::Red { command, output } if !retried => {
                 (S::Running, E::Fix { text: crate::verify::failure_prefill(&command, &output) })
             }
-            Outcome::Red { command, .. } => (S::Failed { reason: format!("« {command} » échoue encore") }, E::Settled),
+            Outcome::Red { command, .. } => (S::Failed { reason: format!("« {command} » échoue encore"), quoted: false }, E::Settled),
         },
         (s, V::MergeAsked) if s.mergeable() && isolated => (checking, E::None),
         (s, V::Reopened) if s.settled() => (S::Running, E::None),
         (s, V::Stop) if !s.settled() => (S::Stopped, E::Settled),
-        (S::Starting | S::Running, V::Lost { reason }) => (S::Failed { reason }, E::Settled),
+        (S::Starting | S::Running, V::Lost { reason, quoted }) => (S::Failed { reason, quoted }, E::Settled),
         (s, _) => (s.clone(), E::None),
     }
 }
@@ -419,16 +427,23 @@ fn outcome_briefing(job: &Job) -> String {
     let project = &job.brief.project_name;
     let result = job.result.as_deref().map(|r| r.trim().trim_end_matches('.').to_string()).filter(|r| !r.is_empty());
     let told = |head: String| match &result {
-        Some(r) => format!("{head} : {r}."),
+        Some(r) => tr!("{head} : {r}.", "{head}: {r}."),
         None => format!("{head}."),
     };
     match &job.state {
-        JobState::Merged { branch } => told(format!("{title}, sur {project}, est vérifié et fusionné dans {branch}")),
-        JobState::Done => told(format!("{title}, sur {project}, est terminé")),
-        JobState::ToMerge { reason } => format!("{} Je n'ai pas fusionné : {reason}.", told(format!("{title}, sur {project}, est terminé"))),
-        JobState::Failed { reason } => format!("{title}, sur {project}, n'a pas abouti : {reason}."),
-        JobState::Stopped => format!("{title} est arrêté."),
-        other => format!("{title} : {}.", other.label()),
+        JobState::Merged { branch } => told(tr!("{title}, sur {project}, est vérifié et fusionné dans {branch}", "{title}, on {project}, is verified and merged into {branch}")),
+        JobState::Done => told(tr!("{title}, sur {project}, est terminé", "{title}, on {project}, is done")),
+        JobState::ToMerge { reason } => tr!(
+            "{} Je n'ai pas fusionné : {}.",
+            "{} I did not merge it: {}.",
+            told(tr!("{title}, sur {project}, est terminé", "{title}, on {project}, is done")),
+            relocalize(reason)
+        ),
+        JobState::Failed { reason, quoted } => {
+            tr!("{title}, sur {project}, n'a pas abouti : {}.", "{title}, on {project}, failed: {}.", failure(reason, *quoted))
+        }
+        JobState::Stopped => tr!("{title} est arrêté.", "{title} is stopped."),
+        other => tr!("{title} : {}.", "{title}: {}.", other.label()),
     }
 }
 
@@ -646,6 +661,16 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_is_translated_unless_the_agent_wrote_it() {
+        let ours = crate::session::readable_error("agent exited with code 1");
+        let failed = |reason: &str, quoted| S::Failed { reason: reason.into(), quoted }.label();
+        crate::i18n::set_language(crate::i18n::Language::En);
+        assert_eq!(failed(&ours, false), "failed, The agent stopped (code 1). Send your message again to restart it.");
+        assert_eq!(failed("« npm test » échoue encore", false), "failed, “npm test” still fails");
+        assert_eq!(failed("conflit dans app.rs", true), "failed, conflit dans app.rs");
+    }
+
+    #[test]
     fn briefings_say_what_became_of_the_work() {
         let mut b = Board::default();
         let id = b.add(brief("nourino", "Bug connexion"), None);
@@ -658,7 +683,7 @@ mod tests {
         );
         job.state = S::ToMerge { reason: "conflit dans app.rs".into() };
         assert!(settled_briefing(&job).ends_with("Je n'ai pas fusionné : conflit dans app.rs."));
-        job.state = S::Failed { reason: "« npm test » échoue encore".into() };
+        job.state = S::Failed { reason: "« npm test » échoue encore".into(), quoted: false };
         assert!(settled_briefing(&job).contains("n'a pas abouti"));
         // Whatever became of the work, the user hears what is left to them.
         job.needs(vec!["Connecte-toi à npm.".into()]);

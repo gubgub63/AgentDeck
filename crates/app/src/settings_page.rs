@@ -1,11 +1,13 @@
 //! Settings page: fixed title, scrolling list of foldable sections.
 
+use crate::i18n::t;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::Language;
 use crate::settings::{self, ColorTheme};
 use crate::ui::{self, icon};
 use crate::verify;
@@ -24,11 +26,11 @@ pub enum Section {
 impl Section {
     fn title(self) -> &'static str {
         match self {
-            Section::Theme => "Thème",
-            Section::Bubble => "Couleur des messages envoyés",
-            Section::Models => "Modèles par défaut",
-            Section::Master => "Master vocal",
-            Section::Verify => "Vérification",
+            Section::Theme => t("Thème", "Theme"),
+            Section::Bubble => t("Couleur des messages envoyés", "Sent message color"),
+            Section::Models => t("Modèles par défaut", "Default models"),
+            Section::Master => t("Master vocal", "Voice Master"),
+            Section::Verify => t("Vérification", "Verification"),
         }
     }
 
@@ -51,10 +53,10 @@ impl Section {
             Section::Models => format!(
                 "{}, {}",
                 settings::claude_model(&s.default_claude_model).label,
-                settings::codex_model(&s.default_codex_model).label
+                settings::codex_model(&s.default_codex_model).name()
             ),
             Section::Master => settings::resolve_master_model(&s.master_model, &s.default_claude_model).label.into(),
-            Section::Verify => if s.verify_disabled { "Désactivée" } else { "Activée" }.into(),
+            Section::Verify => if s.verify_disabled { t("Désactivée", "Off") } else { t("Activée", "On") }.into(),
         }
     }
 }
@@ -83,11 +85,11 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                     .items_center()
                     .gap_2()
                     .child(
-                        ui::icon_button("settings-back", "arrow-left", "Retour  Esc")
+                        ui::icon_button("settings-back", "arrow-left", t("Retour  Esc", "Back  Esc"))
                             .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
                     )
                     .child(
-                        div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).text_color(theme::text()).child("Réglages"),
+                        div().text_size(px(18.)).font_weight(FontWeight::MEDIUM).text_color(theme::text()).child(t("Réglages", "Settings")),
                     ),
             ),
         )
@@ -99,6 +101,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .max_w(px(theme::CONTENT_MAX_W))
                         .v_flex()
                         .gap_2()
+                        .child(language_row(cx))
                         .child(section(ws, Section::Theme, theme_body, cx))
                         .child(section(ws, Section::Bubble, |_, cx| bubble_body(cx), cx))
                         .child(section(ws, Section::Models, |_, cx| models_body(cx), cx))
@@ -188,6 +191,32 @@ fn heading(title: impl Into<SharedString>, note: Option<SharedString>) -> Div {
 
 fn setting_row(title: &'static str, note: Option<SharedString>, control: impl IntoElement) -> Div {
     div().h_flex().items_center().gap_4().child(heading(title, note)).child(div().flex_none().child(control))
+}
+
+// ---- language ---------------------------------------------------------------------------------
+
+/// Each language is written in its own words, whatever the current one.
+const LANGUAGES: [(Language, &str, &str); 2] = [(Language::Fr, "fr", "Français"), (Language::En, "en", "English")];
+
+fn language_row(cx: &mut Context<Workspace>) -> impl IntoElement {
+    let current = settings::language();
+    let this = cx.entity().downgrade();
+    let control = ui::segmented_text(
+        LANGUAGES.iter().map(|(language, id, label)| ui::TextSegment { id, label, active: *language == current }).collect(),
+        move |ix, window, cx| {
+            this.update(cx, |ws, cx| ws.set_language(LANGUAGES[ix].0, window, cx)).ok();
+        },
+    );
+    panel().child(
+        div()
+            .px_4()
+            .py_3()
+            .h_flex()
+            .items_center()
+            .gap_3()
+            .child(icon("globe").size_4().text_color(theme::text_muted()))
+            .child(setting_row(t("Langue", "Language"), None, control).flex_1()),
+    )
 }
 
 // ---- theme ----------------------------------------------------------------------------------
@@ -292,7 +321,7 @@ fn transparency(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
                 .h_flex()
                 .items_center()
                 .gap_3()
-                .child(heading("Opacité du fond", None))
+                .child(heading(t("Opacité du fond", "Background opacity"), None))
                 .child(
                     div()
                         .id("restore-chat-alpha")
@@ -301,7 +330,7 @@ fn transparency(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
                         .text_color(theme::text_muted())
                         .hover(|d| d.text_color(theme::text()))
                         .on_click(cx.listener(|this, _, window, cx| this.restore_chat_alpha(window, cx)))
-                        .child("Rétablir"),
+                        .child(t("Rétablir", "Reset")),
                 )
                 .child(
                     div()
@@ -310,7 +339,7 @@ fn transparency(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
                         .justify_end()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text())
-                        .child(format!("{pct} %")),
+                        .child(tr!("{pct} %", "{pct}%")),
                 ),
         )
         .child(Slider::new(&ws.alpha_slider).horizontal())
@@ -364,7 +393,7 @@ fn bubble_body(cx: &mut Context<Workspace>) -> AnyElement {
                     .min_w_0()
                     .text_size(px(theme::TEXT_CHAT))
                     .line_height(relative(theme::LINE_CHAT))
-                    .child("Peux-tu relire le diff et ajouter un test ?"),
+                    .child(t("Peux-tu relire le diff et ajouter un test ?", "Can you review the diff and add a test?")),
             ),
         )
         .into_any_element()
@@ -382,7 +411,7 @@ fn models_body(cx: &mut Context<Workspace>) -> AnyElement {
                   cx: &mut Context<Workspace>| {
         let this = cx.entity().downgrade();
         ui::segmented_text(
-            models.iter().map(|m| ui::TextSegment { id: m.id, label: m.label, active: m.id == current }).collect(),
+            models.iter().map(|m| ui::TextSegment { id: m.id, label: m.name(), active: m.id == current }).collect(),
             move |ix, _, cx| {
                 this.update(cx, |ws, cx| set(ws, models[ix].id, cx)).ok();
             },
@@ -395,7 +424,7 @@ fn models_body(cx: &mut Context<Workspace>) -> AnyElement {
             div()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_muted())
-                .child("Utilisés pour chaque nouvelle session. Sans numéro, le CLI installé choisit la version."),
+                .child(t("Utilisés pour chaque nouvelle session. Sans numéro, le CLI installé choisit la version.", "Used for every new session. Without a number, the installed CLI picks the version.")),
         )
         .child(setting_row("Claude", None, picker(&settings::CLAUDE_MODELS, claude.id, Workspace::set_default_claude_model, cx)))
         .child(setting_row("Codex", None, picker(&settings::CODEX_MODELS, codex.id, Workspace::set_default_codex_model, cx)))
@@ -410,7 +439,7 @@ fn master_body(cx: &mut Context<Workspace>) -> AnyElement {
             div()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_muted())
-                .child("L'agent principal qui lance et suit les autres. Ouvre-le avec ⌘⇧M."),
+                .child(t("L'agent principal qui lance et suit les autres. Ouvre-le avec ⌘⇧M.", "The lead agent that launches and tracks the others. Open it with ⌘⇧M.")),
         )
         .child(master_panel::settings_body(cx))
         .into_any_element()
@@ -421,8 +450,8 @@ fn verify_body(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let detected = ws
         .focused_cwd()
         .and_then(|p| verify::detect_stack(&p).map(|d| d.command))
-        .map(|cmd| format!("Commande détectée : {cmd}"))
-        .unwrap_or_else(|| "Aucune commande détectée dans ce projet.".into());
+        .map(|cmd| tr!("Commande détectée : {cmd}", "Detected command: {cmd}"))
+        .unwrap_or_else(|| t("Aucune commande détectée dans ce projet.", "No command detected in this project.").into());
     div()
         .v_flex()
         .gap_4()
@@ -432,8 +461,8 @@ fn verify_body(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_disabled(cx)))
                 .child(setting_row(
-                    "Vérifier après chaque modification",
-                    Some("Lance les tests en local quand un agent a changé des fichiers.".into()),
+                    t("Vérifier après chaque modification", "Verify after every change"),
+                    Some(t("Lance les tests en local quand un agent a changé des fichiers.", "Runs tests locally when an agent has changed files.").into()),
                     ui::switch(enabled),
                 )),
         )
@@ -441,7 +470,7 @@ fn verify_body(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
             div()
                 .v_flex()
                 .gap_2()
-                .child(heading("Commande pour ce projet", Some(detected.into())))
+                .child(heading(t("Commande pour ce projet", "Command for this project"), Some(detected.into())))
                 .child(
                     div()
                         .h_flex()
@@ -449,7 +478,7 @@ fn verify_body(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                         .gap_2()
                         .child(div().flex_1().min_w_0().child(Input::new(&ws.verify_cmd_input).appearance(true)))
                         .child(
-                            ui::outline_button("save-verify-override", "Enregistrer")
+                            ui::outline_button("save-verify-override", t("Enregistrer", "Save"))
                                 .on_click(cx.listener(|this, _, _, cx| this.save_verify_override(cx))),
                         ),
                 ),
@@ -473,8 +502,8 @@ fn notifications_row(cx: &mut Context<Workspace>) -> impl IntoElement {
             .child(icon("bell").size_4().text_color(theme::text_muted()))
             .child(
                 heading(
-                    "Notifications bureau",
-                    Some("Alerter quand une session en arrière-plan termine ou demande une validation.".into()),
+                    t("Notifications bureau", "Desktop notifications"),
+                    Some(t("Alerter quand une session en arrière-plan termine ou demande une validation.", "Alert you when a background session finishes or needs approval.").into()),
                 )
                 .font_weight(FontWeight::NORMAL),
             )

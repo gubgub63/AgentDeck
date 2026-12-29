@@ -1,5 +1,6 @@
 //! Main area: minimal top bar (title chip, layout switcher) + grid of chat panes.
 
+use crate::i18n::t;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -181,8 +182,8 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let switcher = div()
         .h_flex()
         .gap_0p5()
-        .child(split("split-right", "columns-2", "Diviser côte à côte", Dir::Row, cx))
-        .child(split("split-down", "rows-2", "Diviser haut / bas", Dir::Column, cx));
+        .child(split("split-right", "columns-2", t("Diviser côte à côte", "Split side by side"), Dir::Row, cx))
+        .child(split("split-down", "rows-2", t("Diviser haut / bas", "Split top / bottom"), Dir::Column, cx));
     // With one pane its title chip lives in the bar; with several, each pane has its own.
     let single = ws.layout.count() == 1;
     let header = single.then(|| ws.panes[ws.layout.leaves()[0]].update(cx, |p, cx| p.header(cx)));
@@ -199,7 +200,7 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .window_control_area(WindowControlArea::Drag)
         .when(!ws.sidebar_visible, |d| {
             d.pl(px(TRAFFIC_LIGHTS_W)).child(
-                ui::icon_button("show-sidebar", "panel-left", "Afficher la barre latérale  ⌘B")
+                ui::icon_button("show-sidebar", "panel-left", t("Afficher la barre latérale  ⌘B", "Show sidebar  ⌘B"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
         })
@@ -225,7 +226,7 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             ws.panes.get(ws.focused).is_some_and(|p| p.read(cx).can_interrogate()),
             |d| {
                 d.child(
-                    ui::icon_button("audit-diff", "scan-search", "Auditer le diff dans une nouvelle session")
+                    ui::icon_button("audit-diff", "scan-search", t("Auditer le diff dans une nouvelle session", "Audit the diff in a new session"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             let pane = this.panes[this.focused].clone();
                             this.begin_interrogate(pane, window, cx);
@@ -241,7 +242,7 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .child(
-                    ui::icon_button("changes-btn", "git-compare", "Modifications  ⌘⇧D")
+                    ui::icon_button("changes-btn", "git-compare", t("Modifications  ⌘⇧D", "Changes  ⌘⇧D"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
                 )
                 .when(n > 0, |d| d.child(ui::badge(n.to_string(), theme::amber())))
@@ -249,11 +250,11 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .child({
             use crate::verify::VerifyStatus as V;
             let (name, label, color) = match ws.verify_status {
-                V::Idle => ("circle-check", "Vérifier", theme::text_muted()),
-                V::Running => ("loader-circle", "Vérification…", theme::amber()),
-                V::Passed => ("circle-check", "Vérifié", theme::green()),
-                V::Failed => ("circle-x", "Échec", theme::red()),
-                V::Disabled | V::Unavailable => ("circle-check", "Vérifier", theme::text_faint()),
+                V::Idle => ("circle-check", t("Vérifier", "Verify"), theme::text_muted()),
+                V::Running => ("loader-circle", t("Vérification…", "Verifying…"), theme::amber()),
+                V::Passed => ("circle-check", t("Vérifié", "Verified"), theme::green()),
+                V::Failed => ("circle-x", t("Échec", "Failed"), theme::red()),
+                V::Disabled | V::Unavailable => ("circle-check", t("Vérifier", "Verify"), theme::text_faint()),
             };
             div()
                 .id("verify-badge")
@@ -272,7 +273,7 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .text_color(color)
                 .hover(|d| d.bg(theme::bg_hover()))
                 .active(|d| d.bg(theme::bg_selected()))
-                .tooltip(ui::tip("Lancer les tests du projet"))
+                .tooltip(ui::tip(t("Lancer les tests du projet", "Run the project's tests")))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_drawer(cx)))
                 .child(ui::icon(name).size_3p5())
                 .child(label)
@@ -329,7 +330,7 @@ fn running_strip(running: &[crate::running::RunningEntry], cx: &mut Context<Work
                 .flex_none()
                 .text_size(px(theme::TEXT_TINY))
                 .text_color(theme::text_muted())
-                .child(format!("Agents en cours · {}", running.len())),
+                .child(tr!("Agents en cours · {}", "Running agents · {}", running.len())),
         );
     for (ix, entry) in running.iter().take(8).enumerate() {
         let pane = entry.pane;

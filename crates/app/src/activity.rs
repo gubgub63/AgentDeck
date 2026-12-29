@@ -3,6 +3,7 @@
 //! Pure data: maps transcript status, the in-flight tool, streaming text and
 //! subagents onto one [`Phase`] plus a short label. Nothing here touches GPUI.
 
+use crate::i18n::t;
 use crate::messages::tool_icon;
 use crate::session::{self, ApprovalState, Item, Status, Subagent, SubagentStatus, ToolState, Transcript};
 
@@ -60,13 +61,13 @@ pub fn activity(status: Status, items: &[Item], streaming: &str, subagents: &[Su
     match status {
         Status::WaitingApproval => Some(Activity {
             phase: Phase::Waiting,
-            label: "Attend ta validation".into(),
+            label: t("Attend ta validation", "Waiting for your approval").into(),
             detail: pending_approval_tool(items),
         }),
         Status::Error => Some(error_activity(items)),
         Status::Exited if matches!(last_turn_item(items), Some(Item::Error(_))) => Some(error_activity(items)),
         Status::Idle | Status::Starting if matches!(last_turn_item(items), Some(Item::Assistant(_))) => {
-            Some(Activity { phase: Phase::Done, label: "Terminé".into(), detail: None })
+            Some(Activity { phase: Phase::Done, label: t("Terminé", "Done").into(), detail: None })
         }
         _ => None,
     }
@@ -82,7 +83,7 @@ fn error_activity(items: &[Item]) -> Activity {
         Item::Error(msg) => Some(session::one_line(&session::readable_error(msg), DETAIL_MAX)),
         _ => None,
     });
-    Activity { phase: Phase::Error, label: "Arrêté sur une erreur".into(), detail }
+    Activity { phase: Phase::Error, label: t("Arrêté sur une erreur", "Stopped on an error").into(), detail }
 }
 
 /// Last item of the conversation that belongs to the agent turn (local `!` runs
@@ -142,12 +143,12 @@ pub fn live_activity_label(
         return Some(tool_activity_label(name, summary));
     }
     if running_sub {
-        return Some("Sous-agent en cours…".into());
+        return Some(t("Sous-agent en cours…", "Subagent working…").into());
     }
     if !streaming.trim().is_empty() {
-        return Some("Écrit…".into());
+        return Some(t("Écrit…", "Writing…").into());
     }
-    Some("Réfléchit…".into())
+    Some(t("Réfléchit…", "Thinking…").into())
 }
 
 fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
@@ -159,17 +160,17 @@ fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
 
 fn tool_activity_label(name: &str, summary: &str) -> String {
     if is_agent_tool(name) {
-        return "Sous-agent en cours…".into();
+        return t("Sous-agent en cours…", "Subagent working…").into();
     }
     match tool_icon(name) {
-        "file-text" => with_target("Lit", summary),
-        "file-pen" => with_target("Modifie", summary),
-        "terminal" => "Exécute une commande…".into(),
-        "search" => "Recherche…".into(),
+        "file-text" => with_target(t("Lit", "Reading"), summary),
+        "file-pen" => with_target(t("Modifie", "Editing"), summary),
+        "terminal" => t("Exécute une commande…", "Running a command…").into(),
+        "search" => t("Recherche…", "Searching…").into(),
         _ => {
             let title = name.trim();
             if title.is_empty() {
-                "Travaille…".into()
+                t("Travaille…", "Working…").into()
             } else {
                 format!("{title}…")
             }

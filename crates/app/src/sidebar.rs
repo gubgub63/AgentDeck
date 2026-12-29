@@ -1,5 +1,6 @@
 //! Left sidebar: quiet action rows, projects with their conversations, usage footer.
 
+use crate::i18n::t;
 use agentdeck_core::AgentKind;
 use agentdeck_store::{ChangeKind, ConversationSummary, FileChange};
 use gpui_kit::component::button::*;
@@ -133,7 +134,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .flex_none()
         .window_control_area(WindowControlArea::Drag)
         .child(
-            ui::icon_button("hide-sidebar", "panel-left", "Masquer la barre latérale  ⌘B")
+            ui::icon_button("hide-sidebar", "panel-left", t("Masquer la barre latérale  ⌘B", "Hide sidebar  ⌘B"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
         );
 
@@ -174,7 +175,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .pl_4()
         .pr_2()
         .flex_none()
-        .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Projets"))
+        .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(t("Projets", "Projects")))
         .child(
             div()
                 .h_flex()
@@ -182,12 +183,12 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .opacity(0.55)
                 .group_hover("projects-header", |s| s.opacity(1.))
                 .child(
-                    ui::icon_button("refresh", "refresh-cw", "Actualiser les conversations")
+                    ui::icon_button("refresh", "refresh-cw", t("Actualiser les conversations", "Refresh chats"))
                         .size(px(22.))
                         .on_click(cx.listener(|this, _, _, cx| this.reload_all(cx))),
                 )
                 .child(
-                    ui::icon_button("add-project", "folder-plus", "Ajouter un dossier de projet")
+                    ui::icon_button("add-project", "folder-plus", t("Ajouter un dossier de projet", "Add a project folder"))
                         .size(px(22.))
                         .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx))),
                 ),
@@ -209,7 +210,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .hover(|d| d.bg(theme::bg_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx)))
                 .child(icon("folder-plus").size_4())
-                .child("Ajouter un dossier"),
+                .child(t("Ajouter un dossier", "Add folder")),
         );
     }
 
@@ -335,11 +336,11 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_faint())
                         .child(if entry.loading {
-                            "Chargement…"
+                            t("Chargement…", "Loading…")
                         } else if entry.conversations.is_empty() {
-                            "Aucune conversation"
+                            t("Aucune conversation", "No chats")
                         } else {
-                            "Aucun résultat"
+                            t("Aucun résultat", "No results")
                         }),
                 );
             }
@@ -374,9 +375,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             }
             if matching.len() > COLLAPSED_LIMIT && query.is_empty() {
                 let label = if entry.show_all {
-                    "Afficher moins".to_string()
+                    t("Afficher moins", "Show less").to_string()
                 } else {
-                    format!("Afficher {} de plus", matching.len() - COLLAPSED_LIMIT)
+                    tr!("Afficher {} de plus", "Show {} more", matching.len() - COLLAPSED_LIMIT)
                 };
                 block = block.child(
                     div()
@@ -403,7 +404,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .p_3()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .child("Aucun projet ni conversation ne correspond"),
+                .child(t("Aucun projet ni conversation ne correspond", "No matching project or chat")),
         );
     }
 
@@ -438,7 +439,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
                 .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
                 .child(icon("settings").size_4().flex_none())
-                .child("Réglages"),
+                .child(t("Réglages", "Settings")),
         )
         .child(
             // Resize handle on the right edge.
@@ -487,10 +488,10 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let m = &ws.master;
     let active = ws.master_open;
     let subtitle = match m.status {
-        MasterStatus::Listening => "À l'écoute…".to_string(),
-        MasterStatus::Thinking => "Prépare une consigne…".to_string(),
-        MasterStatus::Speaking => "Parle…".to_string(),
-        MasterStatus::Ready if m.pending_proposal().is_some() => "Attend ton « oui »".to_string(),
+        MasterStatus::Listening => t("À l'écoute…", "Listening…").to_string(),
+        MasterStatus::Thinking => t("Prépare une consigne…", "Preparing a brief…").to_string(),
+        MasterStatus::Speaking => t("Parle…", "Speaking…").to_string(),
+        MasterStatus::Ready if m.pending_proposal().is_some() => t("Attend ton « oui »", "Waiting for your “yes”").to_string(),
         MasterStatus::Ready => m
             .feed
             .iter()
@@ -501,7 +502,7 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| "Parle-lui ou écris-lui".into()),
+            .unwrap_or_else(|| t("Parle-lui ou écris-lui", "Talk or type to it").into()),
     };
     let live = matches!(m.status, MasterStatus::Listening | MasterStatus::Speaking) || m.in_call();
     let bounds = ws.avatar_bounds.clone();
@@ -572,7 +573,7 @@ fn worktree_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
     let this = cx.entity().downgrade();
     let selected = ws.selected;
     let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
-        PopupMenuItem::new(format!("Conversation {} isolée", theme::agent_name(kind)))
+        PopupMenuItem::new(tr!("Conversation {} isolée", "Isolated {} chat", theme::agent_name(kind)))
             .disabled(selected.is_none())
             .on_click(move |_, window, cx| {
                 if let Some(pi) = selected {
@@ -618,7 +619,7 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
             .items_center()
             .text_size(px(theme::TEXT_TINY))
             .text_color(theme::text_faint())
-            .child("À traiter"),
+            .child(t("À traiter", "To handle")),
     );
     for item in queue {
         let pane = item.pane;
@@ -629,9 +630,9 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
             _ => theme::green(),
         };
         let label = match item.state {
-            crate::attention::AttentionState::NeedsApproval => "À valider",
-            crate::attention::AttentionState::Error => "Erreur",
-            _ => "Terminé",
+            crate::attention::AttentionState::NeedsApproval => t("À valider", "To approve"),
+            crate::attention::AttentionState::Error => t("Erreur", "Error"),
+            _ => t("Terminé", "Done"),
         };
         list = list.child(
             div()
@@ -669,8 +670,8 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
                             .gap_1()
                             .flex_none()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(queue_btn(("attn-allow", pane), "Autoriser", true, pane, cx))
-                            .child(queue_btn(("attn-deny", pane), "Refuser", false, pane, cx)),
+                            .child(queue_btn(("attn-allow", pane), t("Autoriser", "Allow"), true, pane, cx))
+                            .child(queue_btn(("attn-deny", pane), t("Refuser", "Deny"), false, pane, cx)),
                     )
                 }),
         );
@@ -771,7 +772,7 @@ fn conversation_row(
                     .rounded(px(theme::RADIUS_CONTROL))
                     .text_color(theme::text_faint())
                     .hover(|d| d.text_color(theme::text()))
-                    .tooltip(ui::tip("Fichiers modifiés"))
+                    .tooltip(ui::tip(t("Fichiers modifiés", "Changed files")))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_summary(&toggle_id, cx);
@@ -806,7 +807,7 @@ fn conversation_row(
                         .border_color(theme::amber())
                         .text_color(theme::amber())
                         .text_size(px(theme::TEXT_TINY))
-                        .child("Valider")
+                        .child(t("Valider", "Approve"))
                         .into_any_element()
                 } else if state.busy {
                     div()
@@ -862,8 +863,8 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
             .into_any_element()
     };
     let body = match &conv.summary {
-        None => note("Résumé indisponible"),
-        Some(s) if s.files.is_empty() => note("Aucun fichier modifié"),
+        None => note(t("Résumé indisponible", "Summary unavailable")),
+        Some(s) if s.files.is_empty() => note(t("Aucun fichier modifié", "No changed files")),
         Some(s) => {
             let (adds, dels) = summary::totals(&s.files);
             let (shown, hidden) = summary::visible_rows(&s.files, summary::MAX_ROWS);
@@ -890,7 +891,7 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
                                     .px_1p5()
                                     .text_size(px(theme::TEXT_TINY))
                                     .text_color(theme::text_faint())
-                                    .child(format!("+{hidden} autres")),
+                                    .child(tr!("+{hidden} autres", "+{hidden} more")),
                             )
                         }),
                 )
@@ -899,7 +900,7 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
                         .font_family(theme::MONO)
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child(format!("{} fichier{}  +{adds} -{dels}", s.files.len(), if s.files.len() > 1 { "s" } else { "" })),
+                        .child(tr!("{} fichier{}  +{adds} -{dels}", "{} file{}  +{adds} -{dels}", s.files.len(), if s.files.len() > 1 { "s" } else { "" })),
                 )
                 .into_any_element()
         }
@@ -941,7 +942,7 @@ fn conversation_trash(pi: usize, ci: usize, conv: ConversationSummary, cx: &mut 
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("trash"))
-        .tooltip("Supprimer la conversation")
+        .tooltip(t("Supprimer la conversation", "Delete chat"))
         .on_click(move |_, window, cx| {
             this.update(cx, |ws, cx| ws.delete_conversation(pi, conv.clone(), window, cx)).ok();
             cx.stop_propagation();
@@ -953,7 +954,7 @@ fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
     let this = cx.entity().downgrade();
     let selected = ws.selected;
     let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
-        PopupMenuItem::new(format!("Conversation {}", theme::agent_name(kind)))
+        PopupMenuItem::new(tr!("Conversation {}", "{} chat", theme::agent_name(kind)))
             .disabled(selected.is_none())
             .on_click(move |_, window, cx| {
                 if let Some(pi) = selected {
@@ -966,7 +967,7 @@ fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         .w_full()
         .h(px(30.))
         .px_0()
-        .child(action_row("square-pen").w_full().text_color(theme::text()).child("Nouvelle conversation"))
+        .child(action_row("square-pen").w_full().text_color(theme::text()).child(t("Nouvelle conversation", "New chat")))
         .dropdown_menu(move |menu, _, _| {
             menu.item(item(AgentKind::Claude, this.clone())).item(item(AgentKind::Codex, this.clone()))
         })
@@ -980,13 +981,13 @@ fn new_chat_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("plus"))
-        .tooltip("Nouvelle conversation")
+        .tooltip(t("Nouvelle conversation", "New chat"))
         .dropdown_menu({
             let this = this.clone();
             move |menu, _, _| {
                 let mk = |kind: AgentKind| {
                     let this = this.clone();
-                    PopupMenuItem::new(format!("Conversation {}", theme::agent_name(kind))).on_click(
+                    PopupMenuItem::new(tr!("Conversation {}", "{} chat", theme::agent_name(kind))).on_click(
                         move |_, window, cx| {
                             this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
                         },
@@ -1014,12 +1015,12 @@ fn project_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("trash"))
-        .tooltip("Retirer le projet")
+        .tooltip(t("Retirer le projet", "Remove project"))
         .dropdown_menu({
             let this = this.clone();
             move |menu, _, _| {
                 let this = this.clone();
-                menu.item(PopupMenuItem::new("Retirer de la liste").on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new(t("Retirer de la liste", "Remove from list")).on_click(move |_, _, cx| {
                     this.update(cx, |ws, cx| ws.remove_project(pi, cx)).ok();
                 }))
             }

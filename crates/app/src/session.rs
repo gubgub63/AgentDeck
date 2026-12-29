@@ -3,6 +3,7 @@
 //! [`Transcript`] is pure data: it folds [`AgentEvent`]s into a list of [`Item`]s the
 //! UI renders. Nothing here touches GPUI, so it is easy to reason about and test.
 
+use crate::i18n::t;
 use std::sync::OnceLock;
 
 use agentdeck_claude::ClaudeBackend;
@@ -608,19 +609,28 @@ fn is_generic_error(message: &str) -> bool {
     matches!(message.trim(), "error_during_execution" | "turn failed") || message.starts_with("agent exited with code ")
 }
 
+fn without_transport(message: &str) -> &str {
+    let m = message.trim();
+    m.strip_prefix("claude stderr:").or_else(|| m.strip_prefix("codex stderr:")).unwrap_or(m).trim()
+}
+
+/// Whether `readable_error` says `message` in its own words.
+pub fn is_reworded(message: &str) -> bool {
+    readable_error(message) != without_transport(message)
+}
+
 /// Error text for the user: no transport prefix, and plain words for the known codes.
 pub fn readable_error(message: &str) -> String {
-    let m = message.trim();
-    let m = m.strip_prefix("claude stderr:").or_else(|| m.strip_prefix("codex stderr:")).unwrap_or(m).trim();
+    let m = without_transport(message);
     if m.starts_with("No conversation found with session ID") {
-        return "Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.".into();
+        return t("Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.", "This chat was not found on this Mac. Start a new chat to continue.").into();
     }
     if let Some(code) = m.strip_prefix("agent exited with code ") {
-        return format!("L'agent s'est arrêté (code {code}). Renvoie ton message pour le relancer.");
+        return tr!("L'agent s'est arrêté (code {code}). Renvoie ton message pour le relancer.", "The agent stopped (code {code}). Send your message again to restart it.");
     }
     match m {
-        "error_during_execution" | "turn failed" => "L'agent a rencontré une erreur. Renvoie ton message pour réessayer.".into(),
-        "error_max_turns" => "L'agent a atteint son nombre maximal d'étapes. Envoie un message pour qu'il continue.".into(),
+        "error_during_execution" | "turn failed" => t("L'agent a rencontré une erreur. Renvoie ton message pour réessayer.", "The agent ran into an error. Send your message again to retry.").into(),
+        "error_max_turns" => t("L'agent a atteint son nombre maximal d'étapes. Envoie un message pour qu'il continue.", "The agent reached its maximum number of steps. Send a message so it keeps going.").into(),
         _ => m.to_string(),
     }
 }

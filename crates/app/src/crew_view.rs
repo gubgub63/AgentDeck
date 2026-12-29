@@ -6,6 +6,7 @@
 //! user, failed or is done ([`tone`]). A call keeps the phase colours of the chats. Nothing moves
 //! when nobody works, and under reduced motion the stage is a still picture.
 
+use crate::i18n::t;
 use std::f32::consts::PI;
 use std::time::{Duration, Instant};
 
@@ -451,11 +452,11 @@ impl CrewStage {
         // Not at work yet, and no panel to say so: nothing to open.
         let opens = project || !self.jump || jump.is_some();
         let hint = match (project, opens, jump.is_some()) {
-            (true, ..) => "Lui confier un travail",
-            (_, false, _) => "Attend son tour",
-            (_, _, true) => "Ouvrir la conversation de l'agent",
-            _ if selected => "Revenir à tous les agents",
-            _ => "Voir l'avancement",
+            (true, ..) => crate::i18n::t("Lui confier un travail", "Give it a task"),
+            (_, false, _) => crate::i18n::t("Attend son tour", "Waiting its turn"),
+            (_, _, true) => crate::i18n::t("Ouvrir la conversation de l'agent", "Open the agent's chat"),
+            _ if selected => crate::i18n::t("Revenir à tous les agents", "Back to all agents"),
+            _ => crate::i18n::t("Voir l'avancement", "See progress"),
         };
         div()
             .id(ElementId::Name(format!("crew-node-{:?}", m.who).into()))
@@ -762,7 +763,7 @@ impl Workspace {
     pub(crate) fn crew_pick(&mut self, who: Who, window: &mut Window, cx: &mut Context<Self>) {
         if let Who::Project(name) = &who {
             self.master_input.update(cx, |s, cx| {
-                s.set_value(format!("Dans {name}, "), window, cx);
+                s.set_value(tr!("Dans {name}, ", "In {name}, "), window, cx);
                 s.focus(window, cx);
             });
             self.master_show_field(window, cx);
@@ -788,10 +789,10 @@ fn tally(members: &[Member]) -> Vec<(String, bool)> {
     let queued = count(|m| m == Mood::Queued);
     let done = count(|m| m == Mood::Done);
     [
-        (calls, "à voir", "à voir", true),
-        (busy, "au travail", "au travail", false),
-        (queued, "en file", "en file", false),
-        (done, "terminé", "terminés", false),
+        (calls, t("à voir", "to check"), t("à voir", "to check"), true),
+        (busy, t("au travail", "working"), t("au travail", "working"), false),
+        (queued, t("en file", "queued"), t("en file", "queued"), false),
+        (done, t("terminé", "done"), t("terminés", "done"), false),
     ]
     .into_iter()
     .filter(|(n, ..)| *n > 0)
@@ -846,7 +847,7 @@ pub fn panel(ws: &Workspace, members: &[Member], width: f32, stage_h: f32, cx: &
                 .h_flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Agents"))
+                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child(t("Agents", "Agents")))
                 .child(tally_row(members)),
         )
         .child(div().flex_none().w_full().h(px(stage_h)).child(ws.crew_stage.clone()))
@@ -1018,7 +1019,7 @@ fn progress(m: &Member, steps: &[Step], cx: &mut Context<Workspace>) -> impl Int
                     .active(|d| d.bg(theme::bg_selected()))
                     .on_click(cx.listener(move |this, _, _, cx| this.crew_unfold(who.clone(), cx)))
                     .child(icon("chevron-left").size_3p5())
-                    .child("Tous les agents"),
+                    .child(t("Tous les agents", "All agents")),
             ),
         )
         .child(
@@ -1042,7 +1043,7 @@ fn progress(m: &Member, steps: &[Step], cx: &mut Context<Workspace>) -> impl Int
                 })
                 .children(figures(m))
                 .child(match steps.is_empty() {
-                    true => div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child("Ses étapes s'afficheront ici dès qu'il aura commencé."),
+                    true => div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(t("Ses étapes s'afficheront ici dès qu'il aura commencé.", "Its steps will show here once it starts.")),
                     false => div().w_full().v_flex().pt_2().border_t_1().border_color(theme::border_faint()).children(timeline),
                 }),
         )
@@ -1120,16 +1121,16 @@ fn figures(m: &Member) -> Option<Div> {
     let w = &m.work;
     let mut parts: Vec<Div> = Vec::new();
     if w.files > 0 {
-        parts.push(div().child(plural(w.files, "fichier", "fichiers")));
+        parts.push(div().child(plural(w.files, t("fichier", "file"), t("fichiers", "files"))));
     }
     if w.added + w.removed > 0 {
         parts.push(lines(w.added, w.removed));
     }
     if w.commands > 0 {
-        parts.push(div().child(plural(w.commands, "commande", "commandes")));
+        parts.push(div().child(plural(w.commands, t("commande", "command"), t("commandes", "commands"))));
     }
     if m.subagents > 0 {
-        parts.push(div().child(plural(m.subagents, "sous-agent", "sous-agents")));
+        parts.push(div().child(plural(m.subagents, t("sous-agent", "subagent"), t("sous-agents", "subagents"))));
     }
     (!parts.is_empty()).then(|| {
         div().h_flex().flex_wrap().items_center().gap_3().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).children(parts)
@@ -1314,8 +1315,8 @@ fn decisions(m: &Member, accent: Accent, cx: &mut Context<Workspace>) -> Vec<Sta
     let Some(pane) = m.pane else { return Vec::new() };
     let mut out = Vec::new();
     if m.mood == Mood::Waiting {
-        out.push(solid("crew-allow", "Autoriser", accent).on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, true, cx))));
-        out.push(action("crew-deny", "Refuser").on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, false, cx))));
+        out.push(solid("crew-allow", t("Autoriser", "Allow"), accent).on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, true, cx))));
+        out.push(action("crew-deny", t("Refuser", "Deny")).on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, false, cx))));
     }
     if let (Some(id), Some(label)) = (job_of(m), m.merge) {
         out.push(solid("crew-merge", label, accent).on_click(cx.listener(move |this, _, window, cx| this.master_merge_job(id, window, cx))));
@@ -1328,15 +1329,15 @@ fn actions(m: &Member, accent: Accent, cx: &mut Context<Workspace>) -> Div {
     let mut row = div().w_full().h_flex().flex_wrap().items_center().gap_1().children(decisions(m, accent, cx));
     if let Some(pane) = m.pane {
         row = row
-            .child(action("crew-open", "Ouvrir").on_click(cx.listener(move |this, _, window, cx| {
+            .child(action("crew-open", t("Ouvrir", "Open")).on_click(cx.listener(move |this, _, window, cx| {
                 this.master_open = false;
                 this.jump_to_pane(pane, window, cx);
             })))
-            .child(action("crew-write", "Écrire").on_click(cx.listener(move |this, _, window, cx| this.master_answer(pane, window, cx))));
+            .child(action("crew-write", t("Écrire", "Write")).on_click(cx.listener(move |this, _, window, cx| this.master_answer(pane, window, cx))));
     }
     if let Some(id) = job_of(m).filter(|_| working) {
         row = row.child(
-            action("crew-stop", "Arrêter")
+            action("crew-stop", t("Arrêter", "Stop"))
                 .debug_selector(|| "crew-stop".into())
                 .on_click(cx.listener(move |this, _, window, cx| this.master_stop_job(id, window, cx))),
         );
