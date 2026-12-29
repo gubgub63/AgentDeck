@@ -4,6 +4,8 @@ use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::i18n::Language;
+
 const LOT_A_DARK: f32 = 0.55;
 const LOT_A_LIGHT: f32 = 0.58;
 
@@ -44,7 +46,7 @@ pub enum ColorTheme {
 pub const COLOR_THEME_ORDER: [ColorTheme; 4] =
     [ColorTheme::Blur, ColorTheme::Grok, ColorTheme::Claude, ColorTheme::Codex];
 
-fn default_notifications() -> bool {
+fn default_on() -> bool {
     true
 }
 
@@ -84,6 +86,13 @@ pub struct SessionModel {
     pub label: &'static str,
 }
 
+impl SessionModel {
+    /// `label` as shown: only Codex's own default has words to translate.
+    pub fn name(self) -> &'static str {
+        if self.id == "default" { crate::i18n::t(self.label, "Codex default") } else { self.label }
+    }
+}
+
 pub fn claude_model(id: &str) -> SessionModel {
     let find = |id: &str| CLAUDE_MODELS.iter().copied().find(|m| m.id == id);
     find(id).or_else(|| find(DEFAULT_CLAUDE_MODEL)).unwrap_or(CLAUDE_MODELS[0])
@@ -107,6 +116,8 @@ pub fn default_model_for(kind: agentdeck_core::AgentKind) -> String {
     match kind {
         agentdeck_core::AgentKind::Claude => claude_model(&s.default_claude_model).id.to_string(),
         agentdeck_core::AgentKind::Codex => codex_model(&s.default_codex_model).id.to_string(),
+        // Their own choice, made in their own settings.
+        agentdeck_core::AgentKind::Cursor | agentdeck_core::AgentKind::Copilot => "default".into(),
     }
 }
 
@@ -172,6 +183,9 @@ impl Interrupt {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    /// Language of the app. French for who never chose.
+    #[serde(default, deserialize_with = "lenient")]
+    pub language: Language,
     #[serde(default)]
     pub chat_alpha: Option<f32>,
     #[serde(default, deserialize_with = "lenient")]
@@ -185,8 +199,11 @@ pub struct Settings {
     #[serde(default)]
     pub verify_commands: HashMap<String, String>,
     /// Native desktop notifications for background sessions. Default on.
-    #[serde(default = "default_notifications")]
+    #[serde(default = "default_on")]
     pub notifications: bool,
+    /// Agents may use the browser panel. Default on.
+    #[serde(default = "default_on")]
+    pub browser_tools: bool,
     /// Model of the Master (`claude --model` value).
     #[serde(default = "default_master_model")]
     pub master_model: String,
@@ -196,10 +213,10 @@ pub struct Settings {
     #[serde(default = "default_master_speed")]
     pub master_speed: f32,
     /// Speak when a session the Master follows finishes or asks for approval.
-    #[serde(default = "default_notifications")]
+    #[serde(default = "default_on")]
     pub master_announce: bool,
     /// Play a short chime when a Master call starts and ends.
-    #[serde(default = "default_notifications")]
+    #[serde(default = "default_on")]
     pub master_call_sounds: bool,
     /// Barge-in during a Master call.
     #[serde(default, deserialize_with = "lenient_interrupt")]
@@ -221,12 +238,14 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Language::Fr,
             chat_alpha: None,
             color_theme: ColorTheme::Blur,
             user_bubble: UserBubbleColor::RustRed,
             verify_disabled: false,
             verify_commands: HashMap::new(),
             notifications: true,
+            browser_tools: true,
             master_model: default_master_model(),
             master_voice: None,
             master_speed: 1.0,
@@ -357,8 +376,16 @@ pub fn user_bubble() -> UserBubbleColor {
     saved().read().map(|s| s.user_bubble).unwrap_or_default()
 }
 
+pub fn language() -> Language {
+    saved().read().map(|s| s.language).unwrap_or_default()
+}
+
 pub fn color_theme() -> ColorTheme {
     saved().read().map(|s| s.color_theme).unwrap_or_default()
+}
+
+pub fn browser_tools_enabled() -> bool {
+    saved().read().map(|s| s.browser_tools).unwrap_or(true)
 }
 
 pub fn notifications_enabled() -> bool {
@@ -384,6 +411,7 @@ fn persist_to(path: Option<&Path>, settings: Settings) {
 }
 
 fn set_runtime(settings: Settings) {
+    crate::i18n::set_language(settings.language);
     if let Ok(mut slot) = saved().write() {
         *slot = settings;
     }
@@ -737,6 +765,26 @@ mod tests {
         persist_to(Some(&path), Settings { notifications: true, ..current() });
         assert!(load_from(&path).notifications);
         set_runtime(Settings::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_language_survives_a_restart_and_old_files_stay_french() {
+        let _runtime = test_lock();
+        let path = temp_settings();
+        std::fs::write(&path, br#"{"notifications":false}"#).unwrap();
+        assert_eq!(load_from(&path).language, Language::Fr);
+        std::fs::write(&path, br#"{"language":"klingon","notifications":false}"#).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!((loaded.language, loaded.notifications), (Language::Fr, false));
+        save_to(&path, &Settings { language: Language::En, ..Settings::default() }).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains(r#""language": "en""#));
+        assert_eq!(load_from(&path).language, Language::En);
+        // Applied at once, to what is asked next.
+        persist_to(None, load_from(&path));
+        assert_eq!((language(), crate::i18n::language()), (Language::En, Language::En));
+        persist_to(None, Settings::default());
+        assert_eq!(crate::i18n::language(), Language::Fr);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

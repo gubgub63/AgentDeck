@@ -2,6 +2,7 @@
 //! (0 token) and only calls a model for open requests, with a fresh, compact
 //! context each time so it never costs more than writing the brief yourself.
 
+use crate::i18n::t;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
@@ -23,7 +24,21 @@ pub struct MasterModel {
     /// Value passed to `claude --model`.
     pub id: &'static str,
     pub label: &'static str,
+    /// In French: `about` gives it in the language of the app.
     pub note: &'static str,
+}
+
+impl MasterModel {
+    pub fn about(self) -> &'static str {
+        match self.note {
+            "Rapide et sûr, par défaut" => t("Rapide et sûr, par défaut", "Fast and reliable, the default"),
+            "Équilibré" => t("Équilibré", "Balanced"),
+            "Consignes plus fines" => t("Consignes plus fines", "Sharper briefs"),
+            "Le plus capable" => t("Le plus capable", "Most capable"),
+            "Consignes plus fines, dernière version" => t("Consignes plus fines, dernière version", "Sharper briefs, latest version"),
+            other => other,
+        }
+    }
 }
 
 pub const MODELS: [MasterModel; 5] = [
@@ -51,7 +66,7 @@ pub const CAPS: [u64; 4] = [20_000, 50_000, 100_000, 0];
 pub const DEFAULT_CAP: u64 = 50_000;
 
 pub fn cap_label(cap: u64) -> String {
-    if cap == 0 { "Illimité".into() } else { format!("{}k", cap / 1000) }
+    if cap == 0 { t("Illimité", "Unlimited").into() } else { format!("{}k", cap / 1000) }
 }
 
 /// "12,4k" / "860".
@@ -61,7 +76,8 @@ pub fn tokens_label(n: u64) -> String {
     } else {
         let k = n as f64 / 1000.0;
         let s = if k < 10.0 { format!("{k:.1}") } else { format!("{k:.0}") };
-        format!("{}k", s.trim_end_matches(".0").replace('.', ","))
+        let s = s.trim_end_matches(".0");
+        if crate::i18n::is_en() { format!("{s}k") } else { format!("{}k", s.replace('.', ",")) }
     }
 }
 
@@ -87,28 +103,25 @@ pub struct AgentLine {
 
 fn state_fr(state: AttentionState) -> &'static str {
     match state {
-        AttentionState::Idle => "en attente",
-        AttentionState::Working => "en cours",
-        AttentionState::NeedsApproval => "attend une validation",
-        AttentionState::Error => "en erreur",
-        AttentionState::DoneUnread => "a terminé",
+        AttentionState::Idle => t("en attente", "idle"),
+        AttentionState::Working => t("en cours", "working"),
+        AttentionState::NeedsApproval => t("attend une validation", "needs approval"),
+        AttentionState::Error => t("en erreur", "in error"),
+        AttentionState::DoneUnread => t("a terminé", "done"),
     }
 }
 
 fn agent_fr(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Claude => "Claude",
-        AgentKind::Codex => "Codex",
-    }
+    crate::theme::agent_name(kind)
 }
 
 /// Spoken name of a session: "l'agent 2 (export PDF)".
 pub fn spoken_name(a: &AgentLine) -> String {
     let title = crate::session::one_line(&a.title, 40);
-    if title.is_empty() || title == "New chat" {
-        format!("l'agent {}", a.pane + 1)
+    if agentdeck_store::is_placeholder_title(&title) {
+        tr!("l'agent {}", "agent {}", a.pane + 1)
     } else {
-        format!("l'agent {} ({title})", a.pane + 1)
+        tr!("l'agent {} ({title})", "agent {} ({title})", a.pane + 1)
     }
 }
 
@@ -191,12 +204,95 @@ const POLITE: &[&str] = &[
     "vas", "y", "maintenant", "la", "stp", "s'il", "te", "plait", "et", "alors", "donc", "puis", "je", "vais",
 ];
 
+// English orders, same rules. Only whole, short sentences: "don't stop" or "not yet" match none.
+
+const CONFIRM_EN: &[&str] = &[
+    "go", "go ahead", "go for it", "do it", "yes", "yeah", "yep", "ok", "okay", "sure", "confirm", "launch", "launch it",
+    "start", "start it", "let's go", "ok go", "yes go", "yes go ahead", "yes do it",
+];
+const CANCEL_EN: &[&str] = &["cancel", "cancel that", "no", "no thanks", "never mind", "nevermind", "forget it", "not now", "drop it"];
+const SILENCE_EN: &[&str] = &["stop", "stop talking", "quiet", "be quiet", "silence", "shush", "hush", "shut up"];
+const APPROVE_EN: &[&str] = &["approve", "allow", "accept", "permit", "authorize", "authorise"];
+const DENY_EN: &[&str] = &["deny", "refuse", "reject", "block"];
+/// What may follow "approve" or "deny" when no agent is named.
+const THAT_EN: &[&str] = &["", "it", "that", "this", "the command", "the request", "that command", "that request"];
+const STATUS_EN: &[&str] = &[
+    "status", "status report", "status update", "agent status", "agents status", "what's the status", "what is the status",
+    "where are we", "where are we at", "what's new", "any news", "give me a status update", "give me an update", "update me",
+    "sum it up", "summary", "how's it going",
+];
+const STOP_EN: &[&str] = &["stop", "cancel", "halt", "interrupt", "kill"];
+const STOP_ALL_EN: &[&str] = &[
+    "stop everything", "stop all", "cancel everything", "cancel all", "halt everything", "stop all agents", "stop all the agents",
+    "stop the agents",
+];
+const MERGE_EN: &[&str] = &["merge"];
+const HANG_UP_EN: &[&str] = &[
+    "hang up", "hang up the phone", "hang up the call", "end call", "end the call", "end this call", "stop the call",
+    "drop the call", "goodbye", "bye", "bye bye",
+];
+const POLITE_EN: &[&str] = &[
+    "ok", "okay", "yes", "yeah", "alright", "all", "right", "well", "that's", "it", "everything", "perfect", "great", "super",
+    "thanks", "thank", "you", "very", "much", "master", "can", "could", "we", "now", "please", "and", "so", "then", "good",
+];
+
+/// The orders understood without a model, in one language.
+struct Orders {
+    /// Polite words that may trail an order, stripped in this order.
+    thanks: &'static [&'static str],
+    confirm: &'static [&'static str],
+    cancel: &'static [&'static str],
+    silence: &'static [&'static str],
+    approve: &'static [&'static str],
+    deny: &'static [&'static str],
+    status: &'static [&'static str],
+    stop: &'static [&'static str],
+    stop_all: &'static [&'static str],
+    merge: &'static [&'static str],
+    /// What may follow "merge" to mean all that waits.
+    merge_all: &'static [&'static str],
+    hang_up: &'static [&'static str],
+    polite: &'static [&'static str],
+}
+
+const FRENCH: Orders = Orders {
+    thanks: &[" merci", " stp", " s'il te plait"],
+    confirm: CONFIRM,
+    cancel: CANCEL,
+    silence: SILENCE,
+    approve: APPROVE,
+    deny: DENY,
+    status: STATUS,
+    stop: STOP,
+    stop_all: STOP_ALL,
+    merge: MERGE,
+    merge_all: &["", "le", "tout"],
+    hang_up: HANG_UP,
+    polite: POLITE,
+};
+
+const ENGLISH: Orders = Orders {
+    thanks: &[" please", " thank you", " thanks"],
+    confirm: CONFIRM_EN,
+    cancel: CANCEL_EN,
+    silence: SILENCE_EN,
+    approve: APPROVE_EN,
+    deny: DENY_EN,
+    status: STATUS_EN,
+    stop: STOP_EN,
+    stop_all: STOP_ALL_EN,
+    merge: MERGE_EN,
+    merge_all: &["", "it", "that", "them", "all", "everything"],
+    hang_up: HANG_UP_EN,
+    polite: POLITE_EN,
+};
+
 /// "Merci, tu peux raccrocher" and the like, never "ne raccroche pas".
-fn is_hang_up(norm: &str) -> bool {
+fn is_hang_up(norm: &str, orders: &Orders) -> bool {
     let words: Vec<&str> = norm.split(' ').collect();
-    let start = words.iter().take_while(|w| POLITE.contains(w)).count();
-    let end = words[start..].iter().rev().take_while(|w| POLITE.contains(w)).count();
-    HANG_UP.contains(&words[start..words.len() - end].join(" ").as_str())
+    let start = words.iter().take_while(|w| orders.polite.contains(w)).count();
+    let end = words[start..].iter().rev().take_while(|w| orders.polite.contains(w)).count();
+    orders.hang_up.contains(&words[start..words.len() - end].join(" ").as_str())
 }
 
 fn starts_with_word(text: &str, word: &str) -> bool {
@@ -209,7 +305,12 @@ fn number(word: &str) -> Option<usize> {
         ("un", "premier"), ("deux", "deuxieme"), ("trois", "troisieme"), ("quatre", "quatrieme"),
         ("cinq", "cinquieme"), ("six", "sixieme"), ("sept", "septieme"), ("huit", "huitieme"),
     ];
-    let spelled = WORDS.iter().position(|(a, b)| *a == word || *b == word).map(|i| i + 1);
+    const WORDS_EN: [(&str, &str); 8] = [
+        ("one", "first"), ("two", "second"), ("three", "third"), ("four", "fourth"),
+        ("five", "fifth"), ("six", "sixth"), ("seven", "seventh"), ("eight", "eighth"),
+    ];
+    let words = if crate::i18n::is_en() { WORDS_EN } else { WORDS };
+    let spelled = words.iter().position(|(a, b)| *a == word || *b == word).map(|i| i + 1);
     spelled.or_else(|| word.parse().ok()).filter(|n| (1..=99).contains(n))
 }
 
@@ -227,6 +328,13 @@ fn numbered_target(words: &str, agents: &[AgentLine]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Pane an English order names, and nothing more: "stop agent 2 now", never "cancel session 2 timeout".
+fn only_target(rest: &str, agents: &[AgentLine]) -> Option<usize> {
+    let rest = rest.strip_prefix("the ").unwrap_or(rest);
+    let rest = rest.strip_suffix(" now").unwrap_or(rest);
+    (rest.split(' ').count() <= 2).then(|| numbered_target(rest, agents)).flatten()
 }
 
 /// Pane named in `words` ("agent 2", "session 2", "2", or a title/project word).
@@ -249,11 +357,40 @@ fn target_in(words: &str, agents: &[AgentLine]) -> Option<usize> {
 
 const HIM: &[&str] = &["dis lui ", "demande lui ", "reponds lui ", "ecris lui "];
 
+const HIM_EN: &[&str] =
+    &["tell him ", "tell her ", "tell it ", "ask him ", "ask her ", "ask it ", "reply to him ", "reply to her ", "reply to it "];
+
+/// "tell agent 2 to run the tests". "tell" and "ask" open ordinary requests too, so the
+/// target has to say it is an agent.
+fn split_addressed_en(norm: &str, raw: &str) -> Option<(String, String)> {
+    let message = |rest: &str| {
+        let msg = ["to ", "that "].iter().find_map(|sep| rest.strip_prefix(sep)).unwrap_or(rest).trim();
+        (!msg.is_empty()).then(|| original_tail(raw, msg).unwrap_or_else(|| msg.to_string()))
+    };
+    if let Some(rest) = HIM_EN.iter().find_map(|l| norm.strip_prefix(l)) {
+        return Some(("lui".to_string(), message(rest)?));
+    }
+    let rest = ["tell ", "ask "].iter().find_map(|l| norm.strip_prefix(l))?;
+    let words: Vec<&str> = rest.strip_prefix("the ").unwrap_or(rest).split(' ').collect();
+    let at = words.iter().take(4).position(|w| matches!(*w, "agent" | "session" | "pane"))?;
+    let end = match words.get(at + 1).and_then(|w| number(w)) {
+        Some(_) => at + 2,
+        // "the export agent", "the second agent": named by what comes before. "one agent" is any.
+        None if at > 0 && words[0] != "one" => at + 1,
+        None => return None,
+    };
+    let target = if end == at + 1 { &words[..at] } else { &words[..end] };
+    Some((target.join(" "), message(&words[end..].join(" "))?))
+}
+
 /// Split "dis à l'agent 2 de lancer les tests" into (target words, message).
 fn split_addressed(norm: &str, raw: &str) -> Option<(String, String)> {
     if let Some(rest) = raw.trim().strip_prefix('@') {
         let (target, msg) = rest.split_once(char::is_whitespace)?;
         return Some((normalize(target), msg.trim().to_string()));
+    }
+    if crate::i18n::is_en() {
+        return split_addressed_en(norm, raw);
     }
     // "Dis-lui de ..." names nobody: the caller knows who it is about.
     if let Some(rest) = HIM.iter().find_map(|l| norm.strip_prefix(l)) {
@@ -295,52 +432,73 @@ fn original_tail(raw: &str, norm_tail: &str) -> Option<String> {
 
 /// Decide what an utterance means without calling a model.
 pub fn route(text: &str, agents: &[AgentLine], has_proposal: bool) -> Route {
+    let en = crate::i18n::is_en();
+    let orders = if en { &ENGLISH } else { &FRENCH };
     let norm = normalize(text);
-    let bare = norm.trim_end_matches(" merci").trim_end_matches(" stp").trim_end_matches(" s'il te plait");
-    if SILENCE.contains(&bare) {
+    let mut bare = orders.thanks.iter().fold(norm.as_str(), |t, polite| t.trim_end_matches(polite));
+    if en {
+        bare = bare.trim_start_matches("please ");
+    }
+    if orders.silence.contains(&bare) {
         return Route::Silence;
     }
-    if is_hang_up(&norm) {
+    if is_hang_up(&norm, orders) {
         return Route::HangUp;
     }
     if has_proposal {
-        if CONFIRM.contains(&bare) {
+        if orders.confirm.contains(&bare) {
             return Route::Confirm;
         }
-        if CANCEL.contains(&bare) {
+        if orders.cancel.contains(&bare) {
             return Route::Cancel;
         }
     }
     let waiting = agents.iter().any(|a| a.state == AttentionState::NeedsApproval);
     if waiting {
-        if let Some(word) = APPROVE.iter().find(|w| starts_with_word(bare, w)) {
-            return Route::Approve(target_in(bare[word.len()..].trim(), agents));
+        // The pane an approval order names. English ones are everyday verbs ("allow users to
+        // log in" is work): anything but a bare order goes to the model.
+        let named = |words: &[&str]| -> Option<Option<usize>> {
+            let word = words.iter().find(|w| starts_with_word(bare, w))?;
+            let rest = bare[word.len()..].trim();
+            if !en {
+                return Some(target_in(rest, agents));
+            }
+            if THAT_EN.contains(&rest) {
+                return Some(None);
+            }
+            only_target(rest, agents).map(Some)
+        };
+        if let Some(pane) = named(orders.approve) {
+            return Route::Approve(pane);
         }
-        if let Some(word) = DENY.iter().find(|w| starts_with_word(bare, w)) {
-            return Route::Deny(target_in(bare[word.len()..].trim(), agents));
+        if let Some(pane) = named(orders.deny) {
+            return Route::Deny(pane);
         }
-        if !has_proposal && CONFIRM.contains(&bare) {
+        if !has_proposal && orders.confirm.contains(&bare) {
             return Route::Approve(None);
         }
     }
-    if STOP_ALL.contains(&bare) {
+    if orders.stop_all.contains(&bare) {
         return Route::StopAll;
     }
     // Only a bare order with a number is local: "arrête l'agent 2 et fais plutôt X" is for the model.
     let ordered = |words: &[&str]| words.iter().find(|w| starts_with_word(bare, w)).map(|w| bare[w.len()..].trim());
     let short = |rest: &str| rest.split(' ').count() <= 3;
-    if let Some(pane) = ordered(STOP).filter(|r| short(r)).and_then(|r| numbered_target(r, agents)) {
+    let named = |rest: &str| if en { only_target(rest, agents) } else { numbered_target(rest, agents) };
+    if let Some(pane) = ordered(orders.stop).filter(|r| short(r)).and_then(named) {
         return Route::Stop(pane);
     }
-    if let Some(rest) = ordered(MERGE).filter(|r| short(r)) {
-        if rest.is_empty() || rest == "le" || rest == "tout" {
+    if let Some(rest) = ordered(orders.merge).filter(|r| short(r)) {
+        if orders.merge_all.contains(&rest) {
             return Route::Merge(None);
         }
-        if let Some(pane) = numbered_target(rest, agents) {
+        if let Some(pane) = named(rest) {
             return Route::Merge(Some(pane));
         }
     }
-    if STATUS.iter().any(|w| bare == *w || bare.starts_with(&format!("{w} ")) || bare.ends_with(&format!(" {w}"))) {
+    // French lets words surround a status question; "fix the status bar" is work in English.
+    let status = |w: &&str| bare == *w || (!en && (bare.starts_with(&format!("{w} ")) || bare.ends_with(&format!(" {w}"))));
+    if orders.status.iter().any(status) {
         return Route::Status;
     }
     if let Some((target, msg)) = split_addressed(&norm, text)
@@ -378,7 +536,7 @@ pub fn voice_approvable(tool: &str) -> bool {
 /// Above three sessions, those in the same state share a line: a long list is tiring to hear.
 pub fn status_briefing(agents: &[AgentLine], waiting: &[String]) -> String {
     if agents.is_empty() && waiting.is_empty() {
-        return "Aucun agent n'est lancé pour l'instant.".into();
+        return t("Aucun agent n'est lancé pour l'instant.", "No agent is running yet.").into();
     }
     let mut lines = Vec::new();
     let mut grouped: Vec<(&str, Vec<usize>)> = Vec::new();
@@ -395,9 +553,9 @@ pub fn status_briefing(agents: &[AgentLine], waiting: &[String]) -> String {
             }
             continue;
         }
-        let mut line = format!("{} : {state}", capitalize(&spoken_name(a)));
+        let mut line = tr!("{} : {state}", "{}: {state}", capitalize(&spoken_name(a)));
         if let (AttentionState::NeedsApproval, Some(tool)) = (a.state, &a.approval_tool) {
-            line.push_str(&format!(" pour {tool}"));
+            line.push_str(&tr!(" pour {tool}", " for {tool}"));
         }
         lines.push(format!("{line}."));
     }
@@ -406,16 +564,16 @@ pub fn status_briefing(agents: &[AgentLine], waiting: &[String]) -> String {
             [one] => agents.iter().find(|a| a.pane + 1 == *one).map(spoken_name).unwrap_or_default(),
             [first @ .., last] => {
                 let first: Vec<String> = first.iter().map(usize::to_string).collect();
-                format!("les agents {} et {last}", first.join(", "))
+                tr!("les agents {} et {last}", "agents {} and {last}", first.join(", "))
             }
             [] => continue,
         };
-        lines.push(format!("{} : {who}.", capitalize(state)));
+        lines.push(tr!("{} : {who}.", "{}: {who}.", capitalize(state)));
     }
     match waiting {
         [] => {}
-        [one] => lines.push(format!("En attente : {one}.")),
-        many => lines.push(format!("{} en attente : {}.", many.len(), many.join(", "))),
+        [one] => lines.push(tr!("En attente : {one}.", "Waiting: {one}.")),
+        many => lines.push(tr!("{} en attente : {}.", "{} waiting: {}.", many.len(), many.join(", "))),
     }
     lines.join(" ")
 }
@@ -425,21 +583,27 @@ pub fn status_briefing(agents: &[AgentLine], waiting: &[String]) -> String {
 pub fn finished_briefing(a: &AgentLine, result: Option<&str>) -> String {
     let who = capitalize(&spoken_name(a));
     if a.state == AttentionState::Error {
-        return format!("{who} s'est arrêté sur une erreur.");
+        return tr!("{who} s'est arrêté sur une erreur.", "{who} stopped on an error.");
     }
     let gist = match result.map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => r.to_string(),
         None => crate::session::one_line(&a.snippet, 110),
     };
-    if gist.is_empty() { format!("{who} a terminé.") } else { format!("{who} a terminé : {gist}") }
+    if gist.is_empty() { tr!("{who} a terminé.", "{who} is done.") } else { tr!("{who} a terminé : {gist}", "{who} is done: {gist}") }
 }
 
 pub fn approval_briefing(a: &AgentLine, tool: &str) -> String {
     let who = capitalize(&spoken_name(a));
+    if tool == agentdeck_core::ASK_TOOL {
+        return tr!("{who} te pose une question. Réponds dans sa conversation.", "{who} is asking you a question. Answer in its chat.");
+    }
+    if tool == agentdeck_core::PLAN_TOOL {
+        return tr!("{who} propose un plan. Lis-le dans sa conversation.", "{who} suggests a plan. Read it in its chat.");
+    }
     if voice_approvable(tool) {
-        format!("{who} veut utiliser {tool}. Dis « autorise » ou « refuse ».")
+        tr!("{who} veut utiliser {tool}. Dis « autorise » ou « refuse ».", "{who} wants to use {tool}. Say “approve” or “deny”.")
     } else {
-        format!("{who} demande à utiliser {tool}. Cette action se valide au clic.")
+        tr!("{who} demande à utiliser {tool}. Cette action se valide au clic.", "{who} wants to use {tool}. This one has to be approved by clicking.")
     }
 }
 
@@ -572,6 +736,25 @@ OTHER
 - Deploy, publish, delete data, force-push: keep "do", add "confirm":true next to it, and "say" asks for a yes. All of "do" then waits for that yes.
 - "merge" only when the user asks.
 - The user wants the call to end: "hangup", last."#;
+
+/// What `SYSTEM_PROMPT` says of French, and what replaces it in English.
+const IN_ENGLISH: &[(&str, &str)] = &[
+    ("French speech, transcribed", "English speech, transcribed"),
+    ("\"À faire de ton côté\" in it is", "\"To do on your side\" (or \"À faire de ton côté\") in it is"),
+    ("spoken French, max 20 words", "spoken English, max 20 words"),
+    ("\"title\":\"2-5 French words\"", "\"title\":\"2-5 English words\""),
+    ("\"Lui\" is the session tagged latest", "\"Him\", \"her\" or \"it\" is the session tagged latest"),
+    ("(faible low, moyen medium, élevé high, très élevé xhigh, maximum max)", "(low, medium, high, very high xhigh, maximum max)"),
+];
+
+/// The instructions of the Master, in the language the user speaks to it.
+pub fn system_prompt() -> String {
+    let french = SYSTEM_PROMPT.to_string();
+    if !crate::i18n::is_en() {
+        return french;
+    }
+    IN_ENGLISH.iter().fold(french, |prompt, (from, to)| prompt.replace(from, to))
+}
 
 /// A project the Master can launch agents in.
 #[derive(Debug, Clone, PartialEq)]
@@ -706,19 +889,23 @@ const ALONE: &str = "Work alone to the end: decide, do not ask. Do not push, dep
 const SHARED: &str = "You work directly in the user's folder; others may be working in it too. Change only what your task needs, never undo changes you did not make, and do not commit, stash, reset or switch branch unless the task says so. Run the checks that cover your change and fix what you broke.";
 const ISOLATED: &str = "Your work is committed and merged for you: do not mention git.";
 const RESULT: &str = "End your final message with one line: RESULT: <what changed, one French sentence to be read aloud, max 20 words, no code or file names>.";
+const RESULT_EN: &str = "End your final message with one line: RESULT: <what changed, one English sentence to be read aloud, max 20 words, no code or file names>.";
 
 /// The Master only reads these lines: what the user must do has to be in one of its own.
 const ACTION: &str = "If the user must do something themselves for this to work or be finished (allow it in Settings, sign in, restart the app, decide...), write it just above that line, one line each: ACTION: <what to do and where, one French sentence to be read aloud, max 25 words>. No ACTION line when there is nothing to do.";
+const ACTION_EN: &str = "If the user must do something themselves for this to work or be finished (allow it in Settings, sign in, restart the app, decide...), write it just above that line, one line each: ACTION: <what to do and where, one English sentence to be read aloud, max 25 words>. No ACTION line when there is nothing to do.";
 
 /// The brief sent to an agent, ending with the RESULT and ACTION instructions (added once).
 /// `isolated`: it has its own copy of the project.
 pub fn with_result_footer(prompt: &str, isolated: bool) -> String {
     let mut out = prompt.to_string();
+    let (result, action) = if crate::i18n::is_en() { (RESULT_EN, ACTION_EN) } else { (RESULT, ACTION) };
     if !prompt.contains("RESULT:") {
-        out = format!("{}\n\n{ALONE} {}\n{RESULT}", prompt.trim_end(), if isolated { ISOLATED } else { SHARED });
+        out = format!("{}\n\n{ALONE} {}\n{result}", prompt.trim_end(), if isolated { ISOLATED } else { SHARED });
     }
-    if !prompt.contains(ACTION) {
-        out = format!("{}\n{ACTION}", out.trim_end());
+    // Added once, whatever the language was then.
+    if !prompt.contains(ACTION) && !prompt.contains(ACTION_EN) {
+        out = format!("{}\n{action}", out.trim_end());
     }
     out
 }
@@ -732,7 +919,7 @@ pub fn action_lines(text: &str) -> Vec<String> {
         // French puts a space before the colon.
         let Some(rest) = clean.strip_prefix("ACTION").and_then(|r| r.trim_start().strip_prefix(':')) else { continue };
         let action = crate::session::one_line(rest, 200);
-        let none = matches!(normalize(&action).as_str(), "" | "aucune" | "aucun" | "aucune action" | "rien" | "none" | "n a");
+        let none = matches!(normalize(&action).as_str(), "" | "aucune" | "aucun" | "aucune action" | "rien" | "none" | "n a" | "no action" | "nothing");
         // "<what to do>" is the instruction itself, quoted.
         if !none && !action.starts_with('<') && !found.contains(&action) {
             found.push(action);
@@ -743,6 +930,12 @@ pub fn action_lines(text: &str) -> Vec<String> {
 
 /// Opens every report of a work that leaves something to the user.
 pub const TODO: &str = "À faire de ton côté";
+const TODO_EN: &str = "To do on your side";
+
+/// `text` opens with what the user must do, in either language: it may date from before a switch.
+pub fn is_todo(text: &str) -> bool {
+    text.starts_with(TODO) || text.starts_with(TODO_EN)
+}
 
 /// `text` behind what the user must do: first, so that no shortening drops it.
 pub fn with_actions(actions: &[String], text: &str) -> String {
@@ -750,7 +943,8 @@ pub fn with_actions(actions: &[String], text: &str) -> String {
         return text.to_string();
     }
     let actions: Vec<&str> = actions.iter().map(|a| a.trim_end_matches('.')).collect();
-    format!("{TODO} : {}.\n\n{text}", actions.join(" ; "))
+    let actions = actions.join(t(" ; ", "; "));
+    tr!("{TODO} : {actions}.\n\n{text}", "{TODO_EN}: {actions}.\n\n{text}")
 }
 
 /// The last `RESULT:` line of an agent's final message, markdown stripped.
@@ -799,9 +993,9 @@ impl Size {
 /// "Opus" alone the latest one. `None` when it names no model of `kind`.
 pub fn agent_model(raw: &str, kind: AgentKind) -> Option<String> {
     let norm = normalize(raw);
-    let words: Vec<&str> = norm.split(' ').filter(|w| !matches!(*w, "claude" | "codex" | "modele" | "version")).collect();
+    let words: Vec<&str> = norm.split(' ').filter(|w| !matches!(*w, "claude" | "codex" | "modele" | "model" | "version")).collect();
     match kind {
-        AgentKind::Codex => {
+        AgentKind::Codex | AgentKind::Cursor | AgentKind::Copilot => {
             let name = raw.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
             (!words.is_empty()).then_some(name)
         }
@@ -837,7 +1031,7 @@ pub fn agent_effort(raw: &str) -> Option<&'static str> {
         "low" | "faible" | "bas" | "leger" | "minimal" => "low",
         "medium" | "moyen" | "normal" => "medium",
         "high" | "eleve" | "haut" | "fort" => "high",
-        "xhigh" | "x high" | "extra high" | "tres eleve" | "tres haut" => "xhigh",
+        "xhigh" | "x high" | "extra high" | "very high" | "tres eleve" | "tres haut" => "xhigh",
         "max" | "maximum" | "maximal" | "ultra" => "max",
         _ => return None,
     })
@@ -987,13 +1181,13 @@ pub fn parse_reply(raw: &str) -> MasterReply {
         // Broken JSON is never read aloud: only its "say", if there is one.
         let say = match decode_say(text) {
             Some((say, _)) => say.trim().to_string(),
-            None if text.starts_with(['{', '`']) => "Je n'ai pas compris ma propre réponse. Redis-le moi.".into(),
+            None if text.starts_with(['{', '`']) => t("Je n'ai pas compris ma propre réponse. Redis-le moi.", "I didn't understand my own reply. Say it again.").into(),
             None => text.to_string(),
         };
         return MasterReply { say, actions: Vec::new(), confirm: false };
     };
     let actions: Vec<MasterAction> = r.actions.into_iter().filter_map(parse_action).take(MAX_ACTIONS).collect();
-    let say = if r.say.trim().is_empty() && !actions.is_empty() { "C'est parti.".to_string() } else { r.say.trim().to_string() };
+    let say = if r.say.trim().is_empty() && !actions.is_empty() { t("C'est parti.", "On it.").to_string() } else { r.say.trim().to_string() };
     MasterReply { say, confirm: r.confirm && !actions.is_empty(), actions }
 }
 
@@ -1030,8 +1224,8 @@ struct RawResult {
 /// Parse the `result` object of `claude -p`. Every token is counted, cached ones included.
 pub fn parse_cli_output(stdout: &str) -> Result<CallOutcome, String> {
     let r: RawResult = serde_json::from_str(stdout.trim()).map_err(|_| {
-        let first = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("réponse vide");
-        format!("Réponse illisible du modèle : {}", crate::session::one_line(first, 120))
+        let first = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or(t("réponse vide", "empty reply"));
+        tr!("Réponse illisible du modèle : {}", "Unreadable model reply: {}", crate::session::one_line(first, 120))
     })?;
     let u = r.usage.unwrap_or_default();
     Ok(CallOutcome {
@@ -1045,8 +1239,9 @@ pub fn parse_cli_output(stdout: &str) -> Result<CallOutcome, String> {
 /// so the context is only the system prompt and the user turn (~1.5k tokens).
 /// Streamed, so the voice can start before the reply is complete.
 pub fn cli_args(model: &str, user: &str) -> Vec<String> {
+    let prompt = system_prompt();
     [
-        "-p", user, "--model", model, "--effort", "low", "--system-prompt", SYSTEM_PROMPT, "--tools", "", "--strict-mcp-config",
+        "-p", user, "--model", model, "--effort", "low", "--system-prompt", &prompt, "--tools", "", "--strict-mcp-config",
         "--setting-sources", "", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages",
     ]
@@ -1234,7 +1429,7 @@ pub fn call_streaming(
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("Impossible de lancer claude : {e}"))?;
+        .map_err(|e| tr!("Impossible de lancer claude : {e}", "Could not start claude: {e}"))?;
     let pid = child.id() as i32;
     if !handle.running(pid) {
         // SAFETY: our own child, not yet reaped.
@@ -1263,7 +1458,7 @@ pub fn call_streaming(
     if handle.is_killed() {
         return Err(CANCELLED.into());
     }
-    outcome.unwrap_or_else(|| Err(format!("Le Master n'a pas répondu : {}", crate::session::one_line(&err, 140))))
+    outcome.unwrap_or_else(|| Err(tr!("Le Master n'a pas répondu : {}", "Master did not answer: {}", crate::session::one_line(&err, 140))))
 }
 
 /// "2026-12-21" in local time, for the daily token counter.
@@ -1756,5 +1951,102 @@ mod tests {
         assert_eq!(cap_label(0), "Illimité");
         assert_eq!(model("nope").id, DEFAULT_MODEL);
         assert_eq!(model("haiku").id, DEFAULT_MODEL);
+    }
+
+    fn english() {
+        crate::i18n::set_language(crate::i18n::Language::En);
+    }
+
+    #[test]
+    fn english_orders_are_local() {
+        english();
+        let agents = [agent(0, "Export PDF", AttentionState::Working), agent(2, "Tests", AttentionState::NeedsApproval)];
+        for (said, proposal, route_) in [
+            ("Go ahead.", true, Route::Confirm),
+            ("No thanks", true, Route::Cancel),
+            ("Be quiet, please.", false, Route::Silence),
+            ("Thanks, you can hang up now.", false, Route::HangUp),
+            ("End the call", false, Route::HangUp),
+            ("Approve", false, Route::Approve(None)),
+            ("yes", false, Route::Approve(None)),
+            ("allow agent three", false, Route::Approve(Some(2))),
+            ("Deny it", false, Route::Deny(None)),
+            ("Stop agent 1", false, Route::Stop(0)),
+            ("Stop everything", false, Route::StopAll),
+            ("Merge", false, Route::Merge(None)),
+            ("merge agent one", false, Route::Merge(Some(0))),
+            ("Where are we?", false, Route::Status),
+            ("Stop agent 1 now, please", false, Route::Stop(0)),
+            ("Ask the export agent to add a test", false, Route::SendTo { pane: 0, text: "add a test".into() }),
+            ("Tell the third agent to go on", false, Route::SendTo { pane: 2, text: "go on".into() }),
+            ("Tell agent 1 to run the tests", false, Route::SendTo { pane: 0, text: "run the tests".into() }),
+        ] {
+            assert_eq!(route(said, &agents, proposal), route_, "{said}");
+        }
+    }
+
+    #[test]
+    fn ordinary_english_is_never_an_order() {
+        english();
+        let mut agents = [agent(0, "Export PDF", AttentionState::Working), agent(2, "Tests", AttentionState::NeedsApproval)];
+        agents[0].latest = true;
+        for said in [
+            "Don't stop",
+            "don't stop agent 1",
+            "Don't hang up",
+            "do not hang up yet",
+            "Not yet",
+            "yes but not yet",
+            "don't approve it",
+            "allow users to log in with Google",
+            "block the ads on the home page",
+            "stop the export from crashing",
+            "merge the two config files into one",
+            "fix the status bar",
+            "add a summary",
+            "cancel the subscription flow when the card expires",
+            "tell me what is left to do",
+            "ask the user for their name before saving",
+            "cancel session 1 timeout",
+            "merge agent 1 styles",
+            "allow session 3 cookies",
+            "tell one agent to fix the login",
+            "I don't want to cancel",
+            "don't merge",
+        ] {
+            for proposal in [false, true] {
+                assert_eq!(route(said, &agents, proposal), Route::Ask(said.into()), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_prompts_ask_for_the_language_of_the_app() {
+        assert_eq!(system_prompt(), SYSTEM_PROMPT);
+        assert!(with_result_footer("x", false).contains("one French sentence"));
+        let french = with_result_footer("x", false);
+        english();
+        let prompt = system_prompt();
+        assert!(!prompt.contains("French words") && !prompt.contains("spoken French") && !prompt.contains("French speech"));
+        assert!(prompt.contains("spoken English") && prompt.contains("To do on your side"));
+        // Every replacement found its place.
+        assert!(IN_ENGLISH.iter().all(|(from, _)| SYSTEM_PROMPT.contains(from)));
+        let footer = with_result_footer("x", false);
+        assert!(footer.contains("one English sentence") && !footer.contains("French"), "{footer}");
+        // A brief written before the switch is not given a second footer.
+        assert_eq!(with_result_footer(&french, false), french);
+    }
+
+    #[test]
+    fn what_the_user_must_do_is_read_in_both_languages() {
+        let french = with_actions(&["Redémarre l'app".into()], "Fini.");
+        assert_eq!(french, "À faire de ton côté : Redémarre l'app.\n\nFini.");
+        english();
+        let english_ = with_actions(&["Restart the app".into()], "Done.");
+        assert_eq!(english_, "To do on your side: Restart the app.\n\nDone.");
+        assert!(is_todo(&french) && is_todo(&english_) && !is_todo("Done."));
+        assert_eq!(result_line("ok\nRESULT: Export added.").as_deref(), Some("Export added."));
+        assert_eq!(action_lines("ACTION: Sign in again\nACTION: no action"), ["Sign in again"]);
+        assert_eq!(tokens_label(1_200), "1.2k");
     }
 }

@@ -3,6 +3,7 @@
 //! Trigger rules, the settings toggle, per-turn deduplication and rate-limiting live
 //! here and are unit-tested. The OS backend is a trait, so tests can record what is posted.
 
+use crate::i18n::t;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
@@ -183,7 +184,7 @@ fn pane_tag(pane: usize) -> String {
 pub fn master_finished_note(summary: &str) -> Notification {
     Notification {
         tag: MASTER_TAG.into(),
-        title: if summary.starts_with(crate::master::TODO) { "Le Master a besoin de toi" } else { "Le Master a terminé" }.into(),
+        title: if crate::master::is_todo(summary) { t("Le Master a besoin de toi", "Master needs you") } else { t("Le Master a terminé", "Master is done") }.into(),
         body: crate::session::one_line(summary, BODY_MAX),
     }
 }
@@ -194,8 +195,12 @@ pub fn turn_finished_note(pane: usize, title: &str, snippet: &str) -> Notificati
 }
 
 pub fn approval_note(pane: usize, title: &str, tool: &str) -> Notification {
-    let body = if tool.is_empty() { "Waiting for approval.".to_string() } else { format!("Approve {tool}?") };
-    Notification { tag: pane_tag(pane), title: format!("{title} needs approval"), body }
+    let body = if tool == agentdeck_core::ASK_TOOL {
+        "It has a question for you.".to_string()
+    } else if tool == agentdeck_core::PLAN_TOOL {
+        "Its plan is ready to review.".to_string()
+    } else if tool.is_empty() { "Waiting for approval.".to_string() } else { format!("Approve {tool}?") };
+    Notification { tag: pane_tag(pane), title: format!("{title} {}", if tool == agentdeck_core::ASK_TOOL { "needs an answer" } else { "needs approval" }), body }
 }
 
 #[cfg(test)]

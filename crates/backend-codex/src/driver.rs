@@ -6,7 +6,7 @@ use std::process::Stdio;
 
 use agentdeck_core::{
     AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, ModelInfo, PermissionLevel,
-    SessionConfig, SessionHandle,
+    SessionConfig, SessionHandle, ToolServer,
 };
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -47,6 +47,10 @@ fn approval_policy_for(p: PermissionLevel) -> &'static str {
 
 /// Whether an approval of this kind is already covered by the current permission level.
 fn should_auto_approve(level: PermissionLevel, kind: &ApprovalKind) -> bool {
+    // A question is for the user to answer, whatever the mode.
+    if *kind == ApprovalKind::Question {
+        return false;
+    }
     match level {
         PermissionLevel::AllowAll => true,
         PermissionLevel::AcceptEdits => {
@@ -77,9 +81,30 @@ fn slash_rpc(text: &str, thread: &str) -> Option<(&'static str, Value)> {
     }
 }
 
+/// Arguments of `codex`: each tool server is one configuration override. What it says only reads
+/// runs freely, the rest asks.
+fn server_args(servers: &[ToolServer]) -> Vec<String> {
+    // A JSON string is also a TOML one.
+    let text = |s: &str| Value::from(s).to_string();
+    let mut args = vec!["app-server".to_string()];
+    for s in servers {
+        let list: Vec<String> = s.args.iter().map(|a| text(a)).collect();
+        let env: Vec<String> = s.env.iter().map(|(k, v)| format!("{k}={}", text(v))).collect();
+        args.push("-c".into());
+        args.push(format!(
+            "mcp_servers.{}={{command={},args=[{}],env={{{}}},default_tools_approval_mode=\"writes\"}}",
+            s.name,
+            text(&s.command.to_string_lossy()),
+            list.join(","),
+            env.join(","),
+        ));
+    }
+    args
+}
+
 pub fn start(bin: PathBuf, config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let mut child = tokio::process::Command::new(&bin)
-        .arg("app-server")
+        .args(server_args(&config.tool_servers))
         .current_dir(&config.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

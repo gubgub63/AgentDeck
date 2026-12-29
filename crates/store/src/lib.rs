@@ -82,9 +82,15 @@ pub struct ConversationSummary {
     /// Files changed during the session; `None` when never computed (older chats, no git).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SessionSummary>,
+    /// Conversation whose agent asked for this one: a subagent's work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Git branch it last worked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TranscriptEntry {
     User(String),
     Assistant(String),
@@ -237,6 +243,7 @@ impl Store {
         if !self.path.as_os_str().is_empty() {
             let sidecar = bash_sidecar_path(&self.path, id);
             let _ = std::fs::remove_file(sidecar);
+            let _ = std::fs::remove_file(history_path(&self.path, id));
         }
         Ok(())
     }
@@ -263,9 +270,11 @@ impl Store {
             if conv.summary.is_some() {
                 existing.summary = conv.summary;
             }
+            existing.parent = conv.parent.or(existing.parent.take());
+            existing.branch = conv.branch.or(existing.branch.take());
         } else {
             if is_placeholder_title(&conv.title) {
-                conv.title = "New chat".into();
+                conv.title = UNTITLED.into();
             }
             self.conversations.push(conv);
         }
@@ -273,9 +282,13 @@ impl Store {
     }
 }
 
-fn is_placeholder_title(title: &str) -> bool {
+/// Title of a chat until its first message is known. A resumed chat is saved under it before its
+/// history is loaded, so it never replaces a real title.
+pub const UNTITLED: &str = "Nouvelle conversation";
+
+pub fn is_placeholder_title(title: &str) -> bool {
     let t = title.trim();
-    t.is_empty() || t == "New chat" || t == "(untitled)"
+    t.is_empty() || t == UNTITLED || t == "New chat" || t == "(untitled)"
 }
 
 fn belongs_to_project(cwd: &Path, project_path: &Path, canon: Option<&Path>) -> bool {
@@ -308,13 +321,16 @@ fn locate_source(agent: AgentKind, id: &str) -> Option<PathBuf> {
             }
             None
         }
+        AgentKind::Cursor | AgentKind::Copilot => {
+            default_state_path().ok().map(|state| history_path(&state, id)).filter(|p| p.is_file())
+        }
     }
 }
 
 /// True for a chat that never got a message: the CLI saved nothing under its id, so it
 /// cannot be resumed. A titled chat whose file is gone is a lost one, not an unused one.
 pub fn is_unused(conv: &ConversationSummary) -> bool {
-    (is_placeholder_title(&conv.title) || conv.title == "Nouvelle conversation")
+    is_placeholder_title(&conv.title)
         && !conv.source.is_file()
         && locate_source(conv.agent, &conv.id).is_none()
 }
@@ -334,6 +350,26 @@ pub fn state_dir(state_path: &Path) -> PathBuf {
 
 fn bash_sidecar_path(state_path: &Path, conv_id: &str) -> PathBuf {
     state_dir(state_path).join("bash").join(format!("{}.json", sanitize_conv_id(conv_id)))
+}
+
+/// Where the app keeps the messages of a conversation whose agent has no history it can read.
+fn history_path(state_path: &Path, conv_id: &str) -> PathBuf {
+    state_dir(state_path).join("history").join(format!("{}.json", sanitize_conv_id(conv_id)))
+}
+
+/// Keep the messages of `conv_id`, replacing the ones saved before.
+pub fn save_history(state_path: &Path, conv_id: &str, entries: &[TranscriptEntry]) -> anyhow::Result<()> {
+    if conv_id.is_empty() {
+        return Ok(());
+    }
+    let path = history_path(state_path, conv_id);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(entries)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 fn sanitize_conv_id(id: &str) -> String {
@@ -421,6 +457,7 @@ pub fn load_transcript(conversation: &ConversationSummary) -> anyhow::Result<Vec
             }
         }
         AgentKind::Codex => codex::transcript(src)?,
+        AgentKind::Cursor | AgentKind::Copilot => serde_json::from_slice(&std::fs::read(src)?)?,
     };
     Ok(entries)
 }
@@ -523,6 +560,8 @@ mod tests {
             updated_at_ms: 1_700_000_000_000,
             source: PathBuf::new(),
             summary: None,
+            parent: None,
+            branch: None,
         };
         store.upsert_conversation(app_chat.clone()).unwrap();
         let listed = store.conversations_for(&proj);
@@ -544,13 +583,15 @@ mod tests {
 
         // Placeholder titles from a fresh resume must not wipe the saved title.
         let mut store = reopened;
-        store
-            .upsert_conversation(ConversationSummary {
-                title: "New chat".into(),
-                updated_at_ms: 1_700_000_000_100,
-                ..app_chat
-            })
-            .unwrap();
+        for title in [UNTITLED, "New chat"] {
+            store
+                .upsert_conversation(ConversationSummary {
+                    title: title.into(),
+                    updated_at_ms: 1_700_000_000_100,
+                    ..app_chat.clone()
+                })
+                .unwrap();
+        }
         assert_eq!(store.conversations_for(&proj)[0].title, "started in AgentDeck");
 
         for (path, fp) in &before {
@@ -597,6 +638,8 @@ mod tests {
                 updated_at_ms: 2,
                 source: PathBuf::new(),
                 summary: None,
+                parent: None,
+                branch: None,
             })
             .unwrap();
         store
@@ -608,6 +651,8 @@ mod tests {
                 updated_at_ms: 1,
                 source: PathBuf::new(),
                 summary: None,
+                parent: None,
+                branch: None,
             })
             .unwrap();
         save_bash_sidecar(&state, "drop-me", br#"[{"id":"b1"}]"#).unwrap();
@@ -633,6 +678,8 @@ mod tests {
             updated_at_ms: 1,
             source,
             summary: None,
+            parent: None,
+            branch: None,
         };
         assert!(is_unused(&conv("New chat", PathBuf::new())));
         assert!(is_unused(&conv("Nouvelle conversation", PathBuf::new())));
@@ -655,6 +702,8 @@ mod tests {
             updated_at_ms: 1,
             source: PathBuf::new(),
             summary,
+            parent: None,
+            branch: None,
         };
         store.upsert_conversation(conv(None)).unwrap();
         assert_eq!(store.conversations_for(&proj)[0].summary, None);

@@ -138,6 +138,11 @@ const MAX_JUDGE_NOTE_BYTES: usize = 4_000;
 /// Ideas ported from the losers, at most.
 const MAX_GRAFTS: usize = 4;
 
+/// The task alone, out of a [`candidate_prompt`]: what the user typed.
+pub fn task_of(prompt: &str) -> &str {
+    prompt.split_once("\n\n---\nArena: ").map_or(prompt, |(task, _)| task)
+}
+
 /// What every candidate receives: the task, then the rules of the contest. The task comes first
 /// so that a slash command still works; a `!` command is not for a model and stays as it is.
 pub fn candidate_prompt(task: &str, count: usize) -> String {
@@ -393,6 +398,7 @@ mod tests {
         assert!(prompt.starts_with("/fix the parser\n\n---\nArena: 3 agents"), "{prompt}");
         assert!(prompt.contains("rationale"));
         assert_eq!(candidate_prompt("!cargo test", 2), "!cargo test");
+        assert_eq!((task_of(&prompt), task_of("a\n\n---\nb")), ("/fix the parser", "a\n\n---\nb"));
     }
 
     #[test]

@@ -17,6 +17,7 @@ fn main() {
             match c.agent {
                 agentdeck_core::AgentKind::Claude => cl += 1,
                 agentdeck_core::AgentKind::Codex => cx += 1,
+                _ => {}
             }
             if samples.len() < 3 {
                 samples.push((c.agent, c.title.clone()));

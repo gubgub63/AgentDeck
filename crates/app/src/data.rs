@@ -4,6 +4,7 @@
 //! Every call goes through [`guard`]: a panic or an error becomes "no data" so the UI
 //! always runs. Calls are blocking: run them on the background executor.
 
+use crate::i18n::t;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -62,6 +63,12 @@ pub fn transcript(conv: &ConversationSummary) -> Vec<TranscriptEntry> {
     guard(|| agentdeck_store::load_transcript(conv).ok()).flatten().unwrap_or_default()
 }
 
+/// Keep the messages of a conversation whose agent has no history the app can read.
+pub fn save_history(conv_id: &str, entries: &[TranscriptEntry]) {
+    let Some(path) = state_path() else { return };
+    let _ = guard(|| agentdeck_store::save_history(&path, conv_id, entries));
+}
+
 fn state_path() -> Option<std::path::PathBuf> {
     agentdeck_store::default_state_path().ok()
 }
@@ -94,8 +101,8 @@ pub fn relative_time(updated_at_ms: i64) -> String {
         0..=59 => "<1m".into(),
         60..=3599 => format!("{}m", secs / 60),
         3600..=86_399 => format!("{}h", secs / 3600),
-        86_400..=2_591_999 => format!("{}j", secs / 86_400),
-        _ => format!("{}mois", secs / 2_592_000),
+        86_400..=2_591_999 => tr!("{}j", "{}d", secs / 86_400),
+        _ => tr!("{}mois", "{}mo", secs / 2_592_000),
     }
 }
 
@@ -107,13 +114,33 @@ pub fn ago(ms: i64) -> String {
         .unwrap_or(0);
     let secs = ((now - ms) / 1000).max(0);
     match secs {
-        0..=59 => "à l'instant".into(),
-        60..=3599 => format!("il y a {} min", secs / 60),
-        3600..=86_399 => format!("il y a {} h", secs / 3600),
-        86_400..=2_591_999 => format!("il y a {} j", secs / 86_400),
-        _ => format!("il y a {} mois", secs / 2_592_000),
+        0..=59 => t("à l'instant", "just now").into(),
+        60..=3599 => tr!("il y a {} min", "{} min ago", secs / 60),
+        3600..=86_399 => tr!("il y a {} h", "{} h ago", secs / 3600),
+        86_400..=2_591_999 => tr!("il y a {} j", "{} d ago", secs / 86_400),
+        _ => tr!("il y a {} mois", "{} mo ago", secs / 2_592_000),
     }
-}/// Branch checked out in `dir`, read from git's own files: cheap enough for the UI thread.
+}
+
+/// What the repository around `dir` is on: its branch, else the short commit. `None` without git.
+pub fn checked_out(dir: &std::path::Path) -> Option<String> {
+    let root = dir.ancestors().find(|d| d.join(".git").exists())?;
+    head_branch(root).or_else(|| {
+        let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
+        Some(format!("commit {}", head.trim().get(..7)?))
+    })
+}
+
+/// How a branch is written where room is short: the copy of an Arena candidate goes by its letter.
+pub fn short_branch(branch: &str) -> String {
+    let letter = branch.strip_prefix("agentdeck/arena-").and_then(|rest| rest.split('-').next());
+    match letter {
+        Some(letter @ ("a" | "b" | "c")) => format!("Arena {}", letter.to_uppercase()),
+        _ => branch.to_string(),
+    }
+}
+
+/// Branch checked out in `dir`, read from git's own files: cheap enough for the UI thread.
 /// `None` without git or on a detached commit.
 pub fn head_branch(dir: &std::path::Path) -> Option<String> {
     let dot = dir.join(".git");
@@ -127,4 +154,13 @@ pub fn head_branch(dir: &std::path::Path) -> Option<String> {
     head.trim().strip_prefix("ref: refs/heads/").map(str::to_string)
 }
 
-
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_copy_of_a_candidate_goes_by_its_letter() {
+        use super::short_branch;
+        assert_eq!(short_branch("agentdeck/arena-b-18f5b1d50b0305982"), "Arena B");
+        assert_eq!(short_branch("agentdeck/fix-login"), "agentdeck/fix-login");
+        assert_eq!(short_branch("arena-b"), "arena-b");
+    }
+}

@@ -2,6 +2,7 @@
 //! user asks for one), with every permission, forwards messages, checks and merges the isolated
 //! work. The rules live in `master_jobs`.
 
+use crate::i18n::t;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -68,9 +69,9 @@ fn project_question(pick: &ProjectPick, lines: &[ProjectLine]) -> String {
     match pick {
         ProjectPick::Ambiguous(ixs) => {
             let names: Vec<&str> = ixs.iter().filter_map(|i| lines.get(*i)).map(|l| l.name.as_str()).collect();
-            format!("Sur quel projet : {} ?", names.join(" ou "))
+            tr!("Sur quel projet : {} ?", "Which project: {}?", names.join(t(" ou ", " or ")))
         }
-        ProjectPick::Unknown => "Je ne trouve pas ce projet. Redis son nom.".to_string(),
+        ProjectPick::Unknown => t("Je ne trouve pas ce projet. Redis son nom.", "I can't find that project. Say its name again.").to_string(),
     }
 }
 
@@ -254,7 +255,7 @@ impl Workspace {
             match action {
                 MasterAction::Launch { id, kind, project, title, size, after, options, prompt } => {
                     let Some(path) = project.map(PathBuf::from).filter(|p| p.is_dir()) else {
-                        problems.push(format!("Le dossier du projet de « {title} » est introuvable."));
+                        problems.push(tr!("Le dossier du projet de « {title} » est introuvable.", "The project folder for “{title}” was not found."));
                         continue;
                     };
                     let project_name = self
@@ -270,14 +271,14 @@ impl Workspace {
                             Some(model) => Some(model),
                             // Another model than the one asked for would be a costly surprise.
                             None => {
-                                problems.push(format!("Je ne connais pas le modèle « {raw} » : je n'ai pas lancé « {title} »."));
+                                problems.push(tr!("Je ne connais pas le modèle « {raw} » : je n'ai pas lancé « {title} ».", "I don't know the model “{raw}”, so I did not launch “{title}”."));
                                 continue;
                             }
                         },
                     };
                     let repo = is_repo(&path);
                     if !repo && (options.isolated || options.branch.is_some()) {
-                        problems.push(format!("{project_name} n'est pas un dépôt git : l'agent travaille directement dans le dossier."));
+                        problems.push(tr!("{project_name} n'est pas un dépôt git : l'agent travaille directement dans le dossier.", "{project_name} is not a git repository: the agent works directly in the folder."));
                     }
                     let branch = options.branch.filter(|_| repo);
                     let brief = Brief {
@@ -330,7 +331,7 @@ impl Workspace {
     /// `now` cuts that work short. True when the message waits.
     pub(crate) fn master_send_to_pane(&mut self, pane_ix: usize, text: String, now: bool, cx: &mut Context<Self>) -> Result<bool, String> {
         let Some(pane) = self.panes.get(pane_ix).cloned().filter(|p| p.read(cx).kind.is_some()) else {
-            return Err(format!("L'agent {} n'est plus ouvert.", pane_ix + 1));
+            return Err(tr!("L'agent {} n'est plus ouvert.", "Agent {} is no longer open.", pane_ix + 1));
         };
         let title = self.master_title(pane_ix, cx);
         let working = pane.read(cx).has_live_work();
@@ -363,7 +364,7 @@ impl Workspace {
 
     pub(crate) fn master_stop_pane(&mut self, pane_ix: usize, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(pane) = self.panes.get(pane_ix).cloned().filter(|p| p.read(cx).kind.is_some()) else {
-            return Err(format!("L'agent {} n'est plus ouvert.", pane_ix + 1));
+            return Err(tr!("L'agent {} n'est plus ouvert.", "Agent {} is no longer open.", pane_ix + 1));
         };
         self.master.board.take_messages(pane_ix);
         if let Some(id) = self.master.board.on_pane(pane_ix).map(|j| j.id) {
@@ -413,8 +414,8 @@ impl Workspace {
         };
         if ids.is_empty() {
             return Err(match pane {
-                Some(pane) => format!("L'agent {} n'a rien à fusionner.", pane + 1),
-                None => "Rien n'attend d'être fusionné.".into(),
+                Some(pane) => tr!("L'agent {} n'a rien à fusionner.", "Agent {} has nothing to merge.", pane + 1),
+                None => t("Rien n'attend d'être fusionné.", "Nothing is waiting to be merged.").into(),
             });
         }
         for id in &ids {
@@ -507,7 +508,7 @@ impl Workspace {
         }
         let mut ends: Vec<String> = std::mem::take(&mut self.master.finished).into_iter().map(|(_, text)| text).collect();
         // What the user must do comes first: a notification only shows the beginning.
-        ends.sort_by_key(|text| !text.starts_with(master::TODO));
+        ends.sort_by_key(|text| !master::is_todo(text));
         if !settings::notifications_enabled() || !notify::session_unfocused(self.master_on_screen(), self.window_active) {
             return;
         }
@@ -515,7 +516,7 @@ impl Workspace {
             // Already the last message of the chat.
             [one] => one.clone(),
             _ => {
-                let text = format!("Tout est fini. Voici le résumé :\n\n- {}", ends.iter().map(|e| e.replace("\n\n", " ")).collect::<Vec<_>>().join("\n- "));
+                let text = tr!("Tout est fini. Voici le résumé :\n\n- {}", "All done. Here is the summary:\n\n- {}", ends.iter().map(|e| e.replace("\n\n", " ")).collect::<Vec<_>>().join("\n- "));
                 self.master_push(FeedItem::Master { text: text.clone(), tokens: 0, model: None, spoken_ms: None }, cx);
                 text
             }
@@ -599,7 +600,7 @@ impl Workspace {
         let wt = match made {
             Ok(wt) => wt,
             Err(e) => {
-                self.master_job_lost(id, e, window, cx);
+                self.master_job_lost(id, e, false, window, cx);
                 return;
             }
         };
@@ -617,6 +618,7 @@ impl Workspace {
         pane.update(cx, |p, cx| {
             p.permission = PermissionLevel::AllowAll;
             p.effort = job.brief.effort().into();
+            p.solo = true;
             p.begin_with(job.brief.kind, project, None, wt.clone(), job.brief.model.clone(), window, cx);
         });
         let session = pane.read(cx).conv_gen;
@@ -629,7 +631,7 @@ impl Workspace {
             window.focus(&focus, cx);
         }
         if pane.read(cx).transcript.status == crate::session::Status::Error {
-            self.master_job_lost(id, "l'agent n'a pas démarré".into(), window, cx);
+            self.master_job_lost(id, "l'agent n'a pas démarré".into(), false, window, cx);
             return;
         }
         self.master.board.apply(id, JobEvent::Began);
@@ -685,7 +687,7 @@ impl Workspace {
             // No job keeps them for the end of the next turn.
             if !actions.is_empty() {
                 let title = self.master_title(ix, cx);
-                let text = master::with_actions(&actions, &format!("C'est l'agent {} ({title}) qui le demande.", ix + 1));
+                let text = master::with_actions(&actions, &tr!("C'est l'agent {} ({title}) qui le demande.", "Agent {} ({title}) is asking.", ix + 1));
                 self.master_report(Some(ix), title, text, window, cx);
             }
             return;
@@ -704,8 +706,9 @@ impl Workspace {
             return;
         }
         if error {
-            let reason = self.panes[ix].read(cx).last_snippet();
-            self.master_job_lost(job.0, reason, window, cx);
+            let pane = self.panes[ix].read(cx);
+            let (reason, quoted) = (pane.last_snippet(), !pane.last_snippet_is_ours());
+            self.master_job_lost(job.0, reason, quoted, window, cx);
             return;
         }
         if let Some(j) = self.master.board.get_mut(job.0) {
@@ -776,14 +779,15 @@ impl Workspace {
         let running = self.master.board.on_pane(ix).filter(|j| j.state == JobState::Running).map(|j| j.id);
         if let Some(id) = running.filter(|_| dead) {
             self.master_note_actions(ix, cx);
-            let why = self.panes[ix].read(cx).last_snippet();
-            let reason = if why.is_empty() { "la session s'est arrêtée".into() } else { why };
-            self.master_job_lost(id, reason, window, cx);
+            let pane = self.panes[ix].read(cx);
+            let (why, quoted) = (pane.last_snippet(), !pane.last_snippet_is_ours());
+            let (reason, quoted) = if why.is_empty() { ("la session s'est arrêtée".into(), false) } else { (why, quoted) };
+            self.master_job_lost(id, reason, quoted, window, cx);
         }
     }
 
-    fn master_job_lost(&mut self, id: JobId, reason: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.master.board.apply(id, JobEvent::Lost { reason }) == JobEffect::Settled {
+    fn master_job_lost(&mut self, id: JobId, reason: String, quoted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.master.board.apply(id, JobEvent::Lost { reason, quoted }) == JobEffect::Settled {
             self.master_job_settled(id, window, cx);
         }
         self.master_pump(window, cx);

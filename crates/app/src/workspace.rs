@@ -1,5 +1,6 @@
 //! Root view: owns projects, panes, layout and focus; routes sidebar actions to panes.
 
+use crate::i18n::{t, Language};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use agentdeck_core::arena::{candidate_prompt, ArenaRun, Winner};
 use agentdeck_core::cli::{installed_clis, ArenaSlot};
 use agentdeck_core::interrogate;
 use agentdeck_core::worktree::{self, ApplyMode, ApplyResult, Worktree};
-use agentdeck_core::{AgentBackend, AgentKind};
+use agentdeck_core::{AgentBackend, AgentKind, ImageAttachment};
 use agentdeck_store::{ConversationSummary, Project, Store};
 use gpui_kit::component::input::{Escape, InputEvent, InputState, TextareaState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -25,6 +26,7 @@ use crate::attention::{self, AttentionState, SessionAttention};
 use crate::auth::{AuthAction, AuthOutcome};
 use crate::avatar::{AvatarAnimState, AvatarCue, AvatarPose, GAZE_MAX_PX};
 use crate::chat_pane::{ChatPane, PaneEvent};
+use crate::browser::{Browser, bridge};
 use crate::changes::{self, ChangesState, CommentTarget};
 use crate::diff_notes::{self, DiffNote};
 use crate::verify::{self, VerifyStatus};
@@ -37,9 +39,10 @@ use crate::notify::{self, AppNotifier, NotifyGate, NotifyKind};
 use crate::pstack::arena::{self as arena_ui, ArenaLive};
 use crate::master_panel::{self, MasterState};
 use crate::settings::{self, Settings, UserBubbleColor};
+use crate::side::{SideState, Tab};
 use crate::tiles::Layout;
 use crate::usage::{self, UsageModel};
-use crate::{settings_page, sidebar, theme, tiles, verify_panel};
+use crate::{settings_page, side, sidebar, theme, tiles, verify_panel};
 
 actions!(
     agentdeck,
@@ -50,7 +53,11 @@ actions!(
         FocusPane4,
         ToggleSidebar,
         ToggleChanges,
+        ToggleBrowser,
+        ToggleFiles,
+        ToggleTerminal,
         TogglePalette,
+        ToggleShip,
         NewClaude,
         NewCodex,
         OpenModelSwitcher,
@@ -62,6 +69,9 @@ actions!(
         Quit
     ]
 );
+
+/// Largest part of the window the side panel takes.
+const SIDE_MAX: f32 = 0.65;
 
 /// Drag payload of the sidebar resize handle.
 #[derive(Clone)]
@@ -80,8 +90,6 @@ impl Render for DragGhost {
 
 pub struct ProjectEntry {
     pub project: Project,
-    pub expanded: bool,
-    pub show_all: bool,
     pub loading: bool,
     pub conversations: Vec<ConversationSummary>,
 }
@@ -91,33 +99,39 @@ pub struct Workspace {
     pub projects: Vec<ProjectEntry>,
     pub selected: Option<usize>,
     pub panes: Vec<Entity<ChatPane>>,
+    /// The browser of each pane, by the same index.
+    pub browsers: Vec<Entity<Browser>>,
     pub layout: Layout,
     pub focused: usize,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     /// Project row under the pointer; used to reveal the quiet `+` / `…` actions.
-    pub hovered_project: Option<usize>,
+    pub project_filter: Option<PathBuf>,
+    /// Conversations the sidebar lists.
+    pub listed: usize,
     /// Conversation id under the pointer; used to reveal the quiet trash action.
     pub hovered_conversation: Option<String>,
     /// Conversations whose change summary is unfolded in the sidebar.
     pub summary_open: HashSet<String>,
-    /// Project whose `+` or `…` menu is open, so the actions stay visible.
-    pub sidebar_menu_project: Option<usize>,
     /// Sidebar filter field (projects and conversation titles).
     pub search: Entity<InputState>,
     /// Subscription limits of both agents (sidebar footer).
     pub usage: Entity<UsageModel>,
     pub usage_open: bool,
     pub changes: ChangesState,
+    pub side: SideState,
+    pub files: Entity<crate::files::Files>,
+    pub terminals: crate::terminal::Terminals,
     pub comment_input: Entity<InputState>,
     pub verify_cmd_input: Entity<InputState>,
     pub verify_status: VerifyStatus,
     pub verify_command: String,
     pub verify_output: String,
     pub verify_drawer: bool,
+    pub ship: crate::ship_panel::ShipPanel,
     verify_generation: u64,
     verify_armed: bool,
-    sidebar_before_changes: Option<bool>,
+    pub(crate) sidebar_before_changes: Option<bool>,
     media_viewer: Entity<MediaViewer>,
     pub palette_open: bool,
     pub palette_query: Entity<InputState>,
@@ -152,8 +166,6 @@ pub struct Workspace {
     pub arena_setup_open: bool,
     pub arena_prompt: Entity<TextareaState>,
     pub arena_slots: Vec<ArenaSlot>,
-    pub arena_candidate_count: usize,
-    pub arena_secondary_cli: bool,
     pub arena_setup_error: Option<String>,
     pub arena_run: Option<ArenaRun>,
     pub arena_live: Option<ArenaLive>,
@@ -163,6 +175,7 @@ pub struct Workspace {
     interrogate_base: Option<String>,
     /// The Master page replaces the pane tiles while true.
     pub master_open: bool,
+    pub(crate) delegated: crate::delegate::Delegated,
     pub master: MasterState,
     pub master_input: Entity<TextareaState>,
     /// Level bars and timer of the call bar.
@@ -181,6 +194,8 @@ impl Workspace {
         let pane = cx.new(|cx| ChatPane::new(i, usage, window, cx));
         let changed = cx.observe_in(&pane, window, move |this, _, window, cx| {
             this.master_pane_changed(i, window, cx);
+            this.tasks_on_change(i, cx);
+            this.arena_end_if_left(cx);
             this.arena_advance(window, cx);
             cx.notify();
         });
@@ -191,6 +206,7 @@ impl Workspace {
                 if let Some(pi) = this.selected {
                     this.start_in_pane(pane.clone(), pi, *kind, None, window, cx);
                 }
+                pane.update(cx, |p, cx| p.finish_draft(window, cx));
             }
             PaneEvent::Activity(path) => {
                 let path_buf = PathBuf::from(path);
@@ -212,7 +228,7 @@ impl Workspace {
                 this.remember_pane_conversation(pane, cx);
                 this.reload_all(cx);
                 // The Master checks the work of its own agents.
-                if this.master.board.on_pane(i).is_some_and(|j| j.state.active()) {
+                if this.master.board.on_pane(i).is_some_and(|j| j.state.active()) || this.on_a_task(i, cx) {
                     this.reload_changes(cx);
                 } else {
                     this.on_turn_completed(cx);
@@ -229,6 +245,7 @@ impl Workspace {
                     return;
                 }
                 this.on_turn_finished(i, *is_error, cx);
+                this.tasks_on_turn_finished(i, *is_error, cx);
                 this.master_on_turn_finished(i, *is_error, window, cx);
             }
             PaneEvent::ApprovalNeeded { tool } => {
@@ -249,10 +266,26 @@ impl Workspace {
                 if let Some(pi) = this.selected {
                     this.start_isolated_in_pane(pane.clone(), pi, *kind, window, cx);
                 }
+                pane.update(cx, |p, cx| p.finish_draft(window, cx));
+            }
+            PaneEvent::Arena { task, slots, images } => {
+                this.set_focus(i, window, cx);
+                let refused = this.arena_from_pane(i, task, slots.clone(), images.clone(), window, cx).err();
+                pane.update(cx, |p, cx| p.arena_answered(refused, window, cx));
+            }
+            PaneEvent::Interrupted => this.stop_tasks_of(i, cx),
+            PaneEvent::OpenMember(place) => {
+                this.set_focus(i, window, cx);
+                this.open_member(place, window, cx);
             }
             PaneEvent::ApplyWorktree => this.apply_pane_worktree(pane.clone(), cx),
             PaneEvent::CleanupWorktree => this.cleanup_pane_worktree(pane.clone(), window, cx),
-            PaneEvent::OpenArena => this.open_arena_setup(window, cx),
+            PaneEvent::AddProject => this.pick_project(cx),
+            PaneEvent::Hide => this.hide_pane(i, window, cx),
+            PaneEvent::ShowAlone => {
+                this.set_focus(i, window, cx);
+                this.set_layout(Layout::Leaf(i), cx);
+            }
             PaneEvent::Close(conv) => this.close_pane(i, conv.clone(), window, cx),
         });
         (pane, [changed, events])
@@ -264,6 +297,8 @@ impl Workspace {
         let (pane, subs) = Self::new_pane(i, self.usage.clone(), window, cx);
         self._subs.extend(subs);
         self.panes.push(pane);
+        let ws = cx.weak_entity();
+        self.browsers.push(cx.new(|cx| Browser::new(i, ws, window, cx)));
         self.done_unread.push(false);
         self.turn_armed.push(false);
         self.sync_suggestions(cx);
@@ -284,23 +319,24 @@ impl Workspace {
             for pane in &this.panes {
                 pane.update(cx, |p, _| p.shutdown());
             }
+            bridge::close();
             async {}
         }));
 
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Rechercher", "Search")));
         subs.push(cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
             }
         }));
-        let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher une conversation, une action, un projet"));
-        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commenter cette ligne"));
+        let palette_query = cx.new(|cx| InputState::new(window, cx).placeholder(t("Rechercher une conversation, une action, un projet", "Search chats, actions, projects")));
+        let comment_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Commenter cette ligne", "Comment on this line")));
         subs.push(cx.subscribe_in(&comment_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.queue_diff_comment(window, cx);
             }
         }));
-        let verify_cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder("Détection automatique"));
+        let verify_cmd_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Détection automatique", "Auto-detect")));
         subs.push(cx.subscribe_in(&verify_cmd_input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.save_verify_override(cx);
@@ -319,7 +355,7 @@ impl Workspace {
         let arena_prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 8)
-                .placeholder("Décris la tâche. Chaque candidat la reçoit telle quelle.")
+                .placeholder(t("Décris la tâche. Chaque candidat la reçoit telle quelle.", "Describe the task. Each candidate gets it as written."))
         });
         subs.push(cx.subscribe_in(&arena_prompt, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -327,11 +363,18 @@ impl Workspace {
                 cx.notify();
             }
         }));
+        let ship_message =
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).placeholder(t("Message de commit", "Commit message")));
+        subs.push(cx.subscribe_in(&ship_message, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
         let master_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("Envoyer un message à Master")
+                .placeholder(t("Écris au Master", "Write to Master"))
         });
         subs.push(cx.subscribe_in(&master_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => this.master_send_input(window, cx),
@@ -361,29 +404,38 @@ impl Workspace {
         std::thread::spawn(|| {
             crate::voice::installed();
         });
+        let weak = cx.weak_entity();
+        crate::terminal::bind_keys(cx);
+        let files = cx.new(|cx| crate::files::Files::new(weak.clone(), window, cx));
+        let browsers = (0..panes.len()).map(|i| cx.new(|cx| Browser::new(i, weak.clone(), window, cx))).collect();
         let mut ws = Self {
             store: data::open_store(),
             projects: Vec::new(),
             selected: None,
             panes,
+            browsers,
             layout: Layout::one(),
             focused: 0,
             sidebar_visible: true,
             sidebar_width: theme::SIDEBAR_DEFAULT_W,
-            hovered_project: None,
+            project_filter: None,
+            listed: sidebar::PAGE,
             hovered_conversation: None,
             summary_open: HashSet::new(),
-            sidebar_menu_project: None,
             search,
             usage,
             usage_open: false,
             changes: ChangesState::default(),
+            side: SideState::default(),
+            files,
+            terminals: Default::default(),
             comment_input,
             verify_cmd_input,
             verify_status: if settings::verify_disabled() { VerifyStatus::Disabled } else { VerifyStatus::Idle },
             verify_command: String::new(),
             verify_output: String::new(),
             verify_drawer: false,
+            ship: crate::ship_panel::ShipPanel::new(ship_message),
             verify_generation: 0,
             verify_armed: false,
             sidebar_before_changes: None,
@@ -411,8 +463,6 @@ impl Workspace {
             arena_setup_open: false,
             arena_prompt,
             arena_slots: arena_ui::default_slots_for(None, 2),
-            arena_candidate_count: 2,
-            arena_secondary_cli: false,
             arena_setup_error: None,
             arena_run: None,
             arena_live: None,
@@ -420,6 +470,7 @@ impl Workspace {
             interrogate_cwd: None,
             interrogate_base: None,
             master_open: false,
+            delegated: Default::default(),
             master: MasterState::with_memory(crate::master_memory::Memory::open(crate::master_run::memory_path())),
             master_input,
             master_meter: cx.new(|_| crate::call_view::CallMeter::new()),
@@ -429,7 +480,9 @@ impl Workspace {
             },
         };
         ws.apply_focus(cx);
+        ws.serve_agents(window, cx);
         ws.load_projects(cx);
+        ws.open_on_latest(window, cx);
         let clicked = cx.observe_global_in::<notify::Clicked>(window, |ws, window, cx| ws.open_clicked(window, cx));
         ws._subs.push(clicked);
         // The click that started the app.
@@ -470,20 +523,42 @@ impl Workspace {
         self.reload_all(cx);
     }
 
+    /// Start where the user left off: the project of the latest conversation is selected, with
+    /// its agent.
+    fn open_on_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut latest: Option<(i64, usize, AgentKind)> = None;
+        for (i, e) in self.projects.iter().enumerate() {
+            let Some(c) = e.conversations.iter().filter(|c| c.parent.is_none()).max_by_key(|c| c.updated_at_ms) else { continue };
+            if latest.is_none_or(|(at, ..)| c.updated_at_ms > at) {
+                latest = Some((c.updated_at_ms, i, c.agent));
+            }
+        }
+        if let Some((_, i, _)) = latest {
+            self.select(i, cx);
+        }
+        let agent = latest.map_or(AgentKind::Claude, |(.., agent)| agent);
+        for pane in &self.panes {
+            pane.update(cx, |p, cx| p.set_draft_agent(agent, None, window, cx));
+        }
+    }
+
+    /// Give each project its own planet.
+    fn assign_planets(&self) {
+        let keys: Vec<String> = self.projects.iter().map(sidebar::project_key).collect();
+        crate::avatar::assign(&keys);
+    }
+
     fn push_project(&mut self, project: Project, cx: &mut Context<Self>) -> usize {
         if let Some(i) = self.projects.iter().position(|e| e.project.path == project.path) {
             return i;
         }
-        let path = project.path.clone();
         self.projects.push(ProjectEntry {
             project,
-            expanded: false,
-            show_all: false,
             loading: true,
             conversations: Vec::new(),
         });
         let i = self.projects.len() - 1;
-        let _ = path;
+        self.assign_planets();
         if self.selected.is_none() {
             self.select(i, cx);
         }
@@ -511,6 +586,9 @@ impl Workspace {
             return;
         }
         let Some(conv) = pane.read(cx).conversation_record() else { return };
+        if let Some(entries) = pane.read(cx).history_to_keep() {
+            data::save_history(&conv.id, &entries);
+        }
         if let Some(store) = self.store.as_mut() {
             data::store_upsert_conversation(store, conv);
         }
@@ -536,7 +614,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Ajouter le projet".into()),
+            prompt: Some(t("Ajouter le projet", "Add project").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -544,7 +622,6 @@ impl Workspace {
                     for p in paths {
                         let i = this.add_project_path(&p, cx);
                         this.select(i, cx);
-                        this.projects[i].expanded = true;
                     }
                     cx.notify();
                 })
@@ -567,16 +644,9 @@ impl Workspace {
             Some(s) if s > ix => Some(s - 1),
             other => other,
         };
-        self.hovered_project = match self.hovered_project {
-            Some(h) if h == ix => None,
-            Some(h) if h > ix => Some(h - 1),
-            other => other,
-        };
-        self.sidebar_menu_project = match self.sidebar_menu_project {
-            Some(h) if h == ix => None,
-            Some(h) if h > ix => Some(h - 1),
-            other => other,
-        };
+        if self.project_filter.as_ref().is_some_and(|path| self.projects.iter().all(|e| e.project.path != *path)) {
+            self.project_filter = None;
+        }
         self.sync_suggestions(cx);
         cx.notify();
     }
@@ -584,22 +654,17 @@ impl Workspace {
     pub fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.selected = Some(ix);
         self.sync_suggestions(cx);
+        self.reload_changes(cx);
         cx.notify();
     }
 
-    pub fn toggle_project(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(e) = self.projects.get_mut(ix) {
-            e.expanded = !e.expanded;
-        }
+    /// List only the conversations of project `ix`, or all of them again.
+    pub fn filter_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.projects.get(ix).map(|e| e.project.path.clone()) else { return };
+        self.project_filter = if self.project_filter.as_ref() == Some(&path) { None } else { Some(path) };
+        self.listed = sidebar::PAGE;
         self.wink_project(ix, cx);
         self.select(ix, cx);
-    }
-
-    pub fn toggle_show_all(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(e) = self.projects.get_mut(ix) {
-            e.show_all = !e.show_all;
-        }
-        cx.notify();
     }
 
     pub fn toggle_summary(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -609,23 +674,9 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn set_hovered_project(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
-        if self.hovered_project != ix {
-            self.hovered_project = ix;
-            cx.notify();
-        }
-    }
-
     pub fn set_hovered_conversation(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         if self.hovered_conversation != id {
             self.hovered_conversation = id;
-            cx.notify();
-        }
-    }
-
-    pub fn set_sidebar_menu_project(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
-        if self.sidebar_menu_project != ix {
-            self.sidebar_menu_project = ix;
             cx.notify();
         }
     }
@@ -681,7 +732,9 @@ impl Workspace {
                 let p = p.read(cx);
                 PaneUse {
                     wanted: wanted.is_some_and(|id| p.holds_conversation(id)),
-                    busy: p.has_live_work() || self.master.board.on_pane(i).is_some_and(|j| j.state.active()),
+                    busy: p.has_live_work()
+                        || self.has_running_tasks(i, cx)
+                        || self.master.board.on_pane(i).is_some_and(|j| j.state.active()),
                     empty: p.kind.is_none(),
                     visible: self.layout.contains(i),
                 }
@@ -692,7 +745,7 @@ impl Workspace {
             Slot::Start(ix) => (ix, true),
             Slot::Full => {
                 self.panes[self.focused].update(cx, |p, cx| {
-                    p.push_notice("Tous les agents travaillent déjà. Attends qu'un agent finisse ou arrête-le.".into(), cx)
+                    p.push_notice(t("Tous les agents travaillent déjà. Attends qu'un agent finisse ou arrête-le.", "All agents are busy. Wait for one to finish or stop it.").into(), cx)
                 });
                 return None;
             }
@@ -713,8 +766,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.projects.get_mut(project_ix) else { return };
-        entry.expanded = true;
+        let Some(entry) = self.projects.get(project_ix) else { return };
         let project = entry.project.clone();
         let pane_ix = pane.read(cx).index;
         self.master_release_pane(pane_ix, cx);
@@ -734,22 +786,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.projects.get_mut(project_ix) else { return };
-        entry.expanded = true;
+        let Some(entry) = self.projects.get(project_ix) else { return };
         let project = entry.project.clone();
+        pane.update(cx, |p, _| p.solo = false);
         match create_session_worktree(&project.path, "session") {
             Ok(wt) => {
                 self.master_release_pane(pane.read(cx).index, cx);
                 pane.update(cx, |p, cx| p.begin_with(kind, project, None, Some(wt), None, window, cx));
             }
             Err(e) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Impossible de créer la worktree : {e:#}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(tr!("Impossible de créer la worktree : {e:#}", "Could not create the worktree: {e:#}"), cx));
             }
         }
         cx.notify();
     }
 
-    /// Sidebar: new session in the focused pane.
+    /// A session started right away, without a first message.
+    #[cfg(test)]
     pub fn new_session(&mut self, project_ix: usize, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
         self.master_open = false;
         self.select(project_ix, cx);
@@ -757,18 +810,22 @@ impl Workspace {
         self.start_in_pane(pane, project_ix, kind, None, window, cx);
     }
 
-    /// Sidebar: new isolated worktree session in the focused pane.
-    pub fn new_isolated_session(
+    /// New conversation in the focused pane, for `kind` or the last agent used. No CLI starts
+    /// before the first message.
+    pub fn new_draft(
         &mut self,
         project_ix: usize,
-        kind: AgentKind,
+        kind: Option<AgentKind>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.master_open = false;
+        self.settings_open = false;
         self.select(project_ix, cx);
         let Some(pane) = self.pane_to_start_in(None, window, cx) else { return };
-        self.start_isolated_in_pane(pane, project_ix, kind, window, cx);
+        self.master_release_pane(pane.read(cx).index, cx);
+        pane.update(cx, |p, cx| p.begin_draft(kind, window, cx));
+        cx.notify();
     }
 
     fn apply_pane_worktree(&mut self, pane: Entity<ChatPane>, cx: &mut Context<Self>) {
@@ -777,18 +834,19 @@ impl Workspace {
             Ok(ApplyResult::Applied { branch, .. }) => {
                 pane.update(cx, |p, cx| {
                     p.refresh_worktree_stat();
-                    p.push_notice(format!("Worktree appliquée sur {branch}."), cx);
+                    p.push_notice(tr!("Worktree appliquée sur {branch}.", "Worktree applied to {branch}."), cx);
                 });
             }
             Ok(ApplyResult::Conflict { files, output }) => {
                 let list = if files.is_empty() { output } else { files.join(", ") };
-                pane.update(cx, |p, cx| p.push_notice(format!("Conflit à l'application : {list}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(tr!("Conflit à l'application : {list}", "Conflict while applying: {list}"), cx));
             }
             Ok(ApplyResult::Failed { message }) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Application échouée : {message}"), cx));
+                let message = crate::i18n::relocalize(&message);
+                pane.update(cx, |p, cx| p.push_notice(tr!("Application échouée : {message}", "Apply failed: {message}"), cx));
             }
             Err(e) => {
-                pane.update(cx, |p, cx| p.push_notice(format!("Application échouée : {e:#}"), cx));
+                pane.update(cx, |p, cx| p.push_notice(tr!("Application échouée : {e:#}", "Apply failed: {e:#}"), cx));
             }
         }
         self.reload_changes(cx);
@@ -799,7 +857,7 @@ impl Workspace {
         let Some(wt) = pane.read(cx).worktree.clone() else { return };
         pane.update(cx, |p, cx| p.close_session(cx));
         if let Err(e) = worktree::remove(&wt) {
-            pane.update(cx, |p, cx| p.push_notice(format!("Nettoyage de la worktree échoué : {e:#}"), cx));
+            pane.update(cx, |p, cx| p.push_notice(tr!("Nettoyage de la worktree échoué : {e:#}", "Worktree cleanup failed: {e:#}"), cx));
         }
         let _ = window;
         cx.notify();
@@ -807,16 +865,20 @@ impl Workspace {
 
     pub fn open_arena_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.arena_run.is_some() {
-            self.arena_setup_open = true;
-            self.arena_setup_error = None;
+            // It lives over the conversations: go and look at it.
+            if self.arena_columns(cx).is_none() {
+                let count = self.arena_run.as_ref().map_or(1, |run| run.candidate_count());
+                self.set_layout(Layout::row(0..count), cx);
+            }
+            self.master_open = false;
+            self.settings_open = false;
+            self.mission_control = false;
             self.refresh_arena_stats(cx);
             cx.notify();
             return;
         }
         let active = self.panes[self.focused].read(cx).kind;
-        self.arena_candidate_count = arena_ui::clamp_candidate_count(self.arena_candidate_count);
-        self.arena_secondary_cli = false;
-        self.arena_slots = arena_ui::default_slots_for(active, self.arena_candidate_count);
+        self.arena_slots = arena_ui::default_slots_for(active, self.arena_slots.len());
         self.arena_setup_error = None;
         self.arena_setup_open = true;
         self.arena_prompt.update(cx, |s, cx| s.focus(window, cx));
@@ -832,152 +894,103 @@ impl Workspace {
     }
 
     pub fn set_arena_candidate_count(&mut self, count: usize, cx: &mut Context<Self>) {
-        if self.arena_run.is_some() {
-            return;
-        }
         let count = arena_ui::clamp_candidate_count(count);
-        self.arena_candidate_count = count;
-        let active = self.panes[self.focused].read(cx).kind;
-        let defaults = arena_ui::default_slots_for(active, count);
-        if self.arena_slots.len() > count {
-            self.arena_slots.truncate(count);
-        }
-        while self.arena_slots.len() < count {
-            let ix = self.arena_slots.len();
-            self.arena_slots.push(defaults[ix].clone());
-        }
-        if !self.arena_secondary_cli {
-            self.lock_arena_slots_to_primary(cx);
-        }
+        // A new candidate starts like the first one.
+        let slot = self.arena_slots[0].clone();
+        self.arena_slots.resize(count, slot);
         cx.notify();
     }
 
-    pub fn toggle_arena_secondary_cli(&mut self, cx: &mut Context<Self>) {
-        if self.arena_run.is_some() {
-            return;
-        }
-        if !arena_ui::secondary_cli_available(&installed_clis()) {
-            self.arena_secondary_cli = false;
-            return;
-        }
-        self.arena_secondary_cli = !self.arena_secondary_cli;
-        if !self.arena_secondary_cli {
-            self.lock_arena_slots_to_primary(cx);
-        }
-        cx.notify();
-    }
-
-    fn lock_arena_slots_to_primary(&mut self, cx: &App) {
-        let active = self.panes[self.focused].read(cx).kind;
-        let primary = arena_ui::default_slots_for(active, 2)[0].kind;
-        for slot in &mut self.arena_slots {
-            if slot.kind != primary {
-                slot.kind = primary;
-                slot.model = None;
-            }
+    pub fn remove_arena_slot(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.arena_slots.len() && self.arena_slots.len() > arena_ui::clamp_candidate_count(0) {
+            self.arena_slots.remove(ix);
+            cx.notify();
         }
     }
 
-    pub fn cycle_arena_slot_kind(&mut self, ix: usize, backends: &[AgentKind], cx: &mut Context<Self>) {
-        if !self.arena_secondary_cli || backends.is_empty() || ix >= self.arena_slots.len() {
-            return;
+    pub fn set_arena_slot(&mut self, ix: usize, slot: ArenaSlot, cx: &mut Context<Self>) {
+        if let Some(old) = self.arena_slots.get_mut(ix) {
+            *old = slot;
+            cx.notify();
         }
-        let cur = self.arena_slots[ix].kind;
-        let next = backends.iter().position(|k| *k == cur).map(|i| backends[(i + 1) % backends.len()]).unwrap_or(backends[0]);
-        self.arena_slots[ix].kind = next;
-        self.arena_slots[ix].model = None;
-        cx.notify();
-    }
-
-    pub fn cycle_arena_slot_model(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix >= self.arena_slots.len() {
-            return;
-        }
-        let models = crate::chat_pane::default_models(self.arena_slots[ix].kind);
-        if models.is_empty() {
-            return;
-        }
-        let cur = self.arena_slots[ix].model.clone();
-        let next = match cur {
-            None => models.iter().find(|m| m.is_default).or(models.first()).map(|m| m.id.clone()),
-            Some(id) => {
-                let pos = models.iter().position(|m| m.id == id).unwrap_or(0);
-                if pos + 1 >= models.len() {
-                    None
-                } else {
-                    Some(models[pos + 1].id.clone())
-                }
-            }
-        };
-        self.arena_slots[ix].model = next;
-        cx.notify();
     }
 
     pub fn start_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.master_open = false;
         let prompt = self.arena_prompt.read(cx).value().to_string();
-        let has_project = self.selected.is_some();
-        let is_git = self
-            .selected
-            .and_then(|i| self.projects.get(i))
-            .map(|e| worktree::is_git_repo(&e.project.path))
-            .unwrap_or(false);
-        if let Some(reason) = arena_ui::launch_blocked_reason(&prompt, has_project, is_git, self.arena_candidate_count) {
-            self.arena_setup_error = Some(reason.to_string());
-            cx.notify();
-            return;
-        }
-        let Some(pi) = self.selected else { return };
-        let project = self.projects[pi].project.clone();
-        let store = match worktree::store_for_repo(&project.path, &worktree::default_store_root()) {
-            Ok(s) => s,
-            Err(e) => {
-                self.arena_setup_error = Some(format!("Arena a besoin d'un dépôt Git : {e:#}"));
-                cx.notify();
-                return;
+        match self.launch_arena(&prompt, self.arena_slots.clone(), Vec::new(), window, cx) {
+            Ok(()) => {
+                self.arena_setup_open = false;
+                self.arena_setup_error = None;
             }
-        };
-        let count = arena_ui::clamp_candidate_count(self.arena_candidate_count);
-        let mut slots = self.arena_slots.clone();
-        slots.truncate(count);
-        while slots.len() < count {
-            slots.push(slots.first().cloned().unwrap_or(ArenaSlot { kind: AgentKind::Claude, model: None }));
+            Err(reason) => self.arena_setup_error = Some(reason),
         }
-        if !self.arena_secondary_cli
-            && let Some(kind) = slots.first().map(|s| s.kind)
-        {
-            for slot in &mut slots {
-                slot.kind = kind;
+        cx.notify();
+    }
+
+    /// `@arena` in the message of pane `ix`: it runs on the project of that chat.
+    fn arena_from_pane(
+        &mut self,
+        ix: usize,
+        task: &str,
+        slots: Vec<ArenaSlot>,
+        images: Vec<ImageAttachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let path = self.panes[ix].read(cx).project.as_ref().map(|p| p.path.clone());
+        if let Some(path) = path {
+            let project = self.projects.iter().position(|e| e.project.path == path).ok_or(t("Ce projet n'est plus dans la barre latérale.", "This project is no longer in the sidebar."))?;
+            if self.selected != Some(project) {
+                self.select(project, cx);
             }
         }
-        let run = match ArenaRun::start(&project.path, &store, prompt.as_str(), slots.clone()) {
-            Ok(r) => r,
-            Err(e) => {
-                self.arena_setup_error = Some(format!("Impossible de lancer l'Arena : {e:#}"));
-                cx.notify();
-                return;
-            }
-        };
-        self.arena_setup_open = false;
-        self.arena_setup_error = None;
+        self.launch_arena(task, slots, images, window, cx)
+    }
+
+    fn launch_arena(
+        &mut self,
+        prompt: &str,
+        slots: Vec<ArenaSlot>,
+        images: Vec<ImageAttachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let project = self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.clone());
+        let is_git = project.as_ref().is_some_and(|p| worktree::is_git_repo(&p.path));
+        if let Some(reason) = arena_ui::launch_blocked_reason(prompt, project.is_some(), is_git) {
+            return Err(reason.to_string());
+        }
+        let Some(project) = project else { return Ok(()) };
+        if self.arena_run.is_some() {
+            return Err(t("Une Arena est déjà ouverte : garde un résultat ou ferme-la d'abord.", "An Arena is already open: keep a result or close it first.").into());
+        }
+        let count = slots.len();
+        // The candidates take the first panes: a chat at work there would be cut off.
+        if let Some(busy) = self.panes[..count].iter().find(|p| p.read(cx).is_busy()) {
+            return Err(tr!("« {} » travaille encore : attends la fin ou arrête-la, puis relance.", "“{}” is still working: wait for it or stop it, then start again.", busy.read(cx).title()));
+        }
+        let store = worktree::store_for_repo(&project.path, &worktree::default_store_root())
+            .map_err(|e| tr!("Arena a besoin d'un dépôt Git : {e:#}", "Arena needs a Git repository: {e:#}"))?;
+        let run = ArenaRun::start(&project.path, &store, prompt, slots.clone()).map_err(|e| tr!("Impossible de lancer l'Arena : {e:#}", "Could not launch Arena: {e:#}"))?;
         let layout = Layout::row(0..count);
         self.set_layout(layout, cx);
-        let brief = candidate_prompt(&prompt, count);
-        for i in 0..count {
+        let brief = candidate_prompt(prompt, count);
+        for (i, slot) in slots.into_iter().enumerate() {
             let pane = self.panes[i].clone();
             let wt = run.worktrees[i].clone();
-            let slot = slots[i].clone();
             self.master_release_pane(i, cx);
             pane.update(cx, |p, cx| {
-                p.begin_with(slot.kind, project.clone(), None, Some(wt), slot.model.clone(), window, cx);
-                p.autosend(brief.clone(), cx);
+                p.solo = true;
+                p.begin_with(slot.kind, project.clone(), None, Some(wt), slot.model, window, cx);
+                p.autosend_with_images(brief.clone(), images.clone(), cx);
             });
         }
-        let branches = run.worktrees.iter().map(|w| w.branch.clone()).collect();
         self.arena_run = Some(run);
-        self.arena_live = Some(ArenaLive::for_run(count, branches));
+        self.arena_live = Some(ArenaLive::for_run(count));
         self.refresh_arena_stats(cx);
         cx.notify();
+        Ok(())
     }
 
     pub fn toggle_arena_compare(&mut self, cx: &mut Context<Self>) {
@@ -995,23 +1008,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn inspect_arena_candidate(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.arena_setup_open = false;
-        if ix < self.panes.len() {
-            self.focused = ix;
-            self.apply_focus(cx);
-        }
-        if let Some(live) = self.arena_live.as_mut()
-            && !live.compare
-        {
-            self.toggle_arena_compare(cx);
-            return;
-        }
-        cx.notify();
-    }
-
     pub fn interrogate_arena_candidate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.arena_setup_open = false;
         let Some(pane) = self.panes.get(ix).cloned() else { return };
         self.focused = ix;
         self.apply_focus(cx);
@@ -1074,15 +1071,15 @@ impl Workspace {
                 }
                 self.reload_all(cx);
                 self.panes[0].update(cx, |p, cx| {
-                    p.push_notice(format!("Arena {} retenu et appliqué sur {branch}.", winner.label()), cx);
+                    p.push_notice(tr!("Arena {} retenu et appliqué sur {branch}.", "Arena {} picked and applied to {branch}.", winner.label()), cx);
                 });
             }
             Ok(ApplyResult::Conflict { files, output }) => {
                 if let Some(live) = self.arena_live.as_mut() {
                     live.notice = Some(if files.is_empty() {
-                        format!("Conflit : {output}")
+                        tr!("Conflit : {output}", "Conflict: {output}")
                     } else {
-                        format!("Conflit : {}", files.join(", "))
+                        tr!("Conflit : {}", "Conflict: {}", files.join(", "))
                     });
                 }
             }
@@ -1101,6 +1098,28 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Closing throws the work of every candidate away: it takes a second click.
+    pub fn ask_close_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.arena_live.as_mut() else { return };
+        if live.closing {
+            self.close_arena(window, cx);
+            return;
+        }
+        live.closing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            this.update(cx, |ws, cx| {
+                if let Some(live) = ws.arena_live.as_mut() {
+                    live.closing = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn close_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.arena_close_judge(cx);
         let count = self.arena_run.as_ref().map(|r| r.candidate_count()).unwrap_or(2);
@@ -1116,17 +1135,11 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn refresh_arena_stats(&mut self, cx: &App) {
+    pub(crate) fn refresh_arena_stats(&mut self, _: &App) {
         let Some(run) = self.arena_run.as_ref() else { return };
         let stats = run.diff_stats().unwrap_or_else(|_| vec![Default::default(); run.candidate_count()]);
-        let status: Vec<String> = (0..run.candidate_count())
-            .map(|i| pane_status_label(self.panes[i].read(cx).transcript.status))
-            .collect();
-        let branches: Vec<String> = run.worktrees.iter().map(|w| w.branch.clone()).collect();
         if let Some(live) = self.arena_live.as_mut() {
             live.stats = stats;
-            live.status = status;
-            live.branches = branches;
         }
     }
 
@@ -1163,6 +1176,7 @@ impl Workspace {
         let wt = self.panes[self.focused].read(cx).worktree.clone().filter(|w| w.path == cwd);
         let pane = self.panes[self.focused].clone();
         pane.update(cx, |p, cx| {
+            p.solo = false;
             p.begin_with(kind, project, None, wt, None, window, cx);
             p.prefill(prompt, window, cx);
         });
@@ -1208,6 +1222,15 @@ impl Workspace {
         if delete_id.is_empty() {
             return;
         }
+        // The work it asked of others goes with it.
+        let all = self.projects.iter().flat_map(|e| &e.conversations);
+        let children: Vec<String> = all.filter(|c| c.parent.as_ref() == Some(&delete_id)).map(|c| c.id.clone()).collect();
+        for pane in &self.panes {
+            if pane.read(cx).session_id().is_some_and(|id| children.contains(&id)) {
+                pane.update(cx, |p, cx| p.close_session(cx));
+            }
+        }
+        self.drop_conversations(&children);
         let pane_ids: Vec<Option<String>> = self.panes.iter().map(|p| p.read(cx).session_id()).collect();
         let conversations = self.projects.get(project_ix).map(|e| e.conversations.clone()).unwrap_or_default();
         let mut board = ConversationBoard {
@@ -1297,7 +1320,7 @@ impl Workspace {
     /// One state per visible project row; nothing runs once the sidebar shows no project.
     fn sync_avatars(&mut self, cx: &mut Context<Self>) {
         let ids: HashSet<String> = if self.sidebar_visible {
-            let mut ids: HashSet<String> = sidebar::visible_project_keys(self, cx).into_iter().collect();
+            let mut ids: HashSet<String> = self.projects.iter().map(sidebar::project_key).collect();
             ids.insert(master_panel::AVATAR_KEY.to_string());
             ids
         } else {
@@ -1428,7 +1451,7 @@ impl Workspace {
                     }
                     state => state,
                 },
-                request_id: p.pending_approval(),
+                request_id: p.pending_approval().filter(|_| p.pending_questions().is_none()),
             });
         }
         out
@@ -1510,6 +1533,12 @@ impl Workspace {
             let p = self.panes[ix].read(cx);
             (p.title(), p.last_snippet())
         };
+        // A task reports to the agent that asked for it, and an agent that waits for its tasks is not done.
+        if self.on_a_task(ix, cx) || self.has_running_tasks(ix, cx) {
+            self.done_unread[ix] = false;
+            cx.notify();
+            return;
+        }
         // The Master tells the end of its own work, once all of it is over.
         if self.master_tells_end(ix) {
             cx.notify();
@@ -1609,7 +1638,6 @@ impl Workspace {
             && let Some(pi) = self.projects.iter().position(|e| e.project.path == path)
         {
             self.selected = Some(pi);
-            self.projects[pi].expanded = true;
         }
         self.set_focus(ix, window, cx);
     }
@@ -1618,7 +1646,13 @@ impl Workspace {
     pub fn decide_approval(&mut self, ix: usize, allow: bool, cx: &mut Context<Self>) {
         let Some(pane) = self.panes.get(ix).cloned() else { return };
         let Some(request_id) = pane.read(cx).pending_approval() else { return };
-        let decision = if allow {
+        // A plan accepted from afar keeps asking before each change.
+        let plan = pane.read(cx).transcript.items.iter().rev().any(
+            |i| matches!(i, crate::session::Item::Approval { request_id: r, ask: crate::session::Ask::Plan(_), .. } if *r == request_id),
+        );
+        let decision = if allow && plan {
+            agentdeck_core::ApprovalDecision::AllowForSession
+        } else if allow {
             agentdeck_core::ApprovalDecision::Allow
         } else {
             agentdeck_core::ApprovalDecision::Deny { message: None }
@@ -1670,6 +1704,16 @@ impl Workspace {
         for kind in usage::KINDS {
             self.fetch_usage_kind(kind, true, cx);
         }
+        // Codex only tells its models to whom asks: they can be named before any chat with it.
+        if !crate::chat_pane::models_known(AgentKind::Codex) && agentdeck_core::cli::cli_installed(AgentKind::Codex) {
+            let _ = crate::session::runtime().spawn(async {
+                if let Ok(models) = agentdeck_codex::list_models().await
+                    && !models.is_empty()
+                {
+                    crate::chat_pane::learn_models(AgentKind::Codex, models);
+                }
+            });
+        }
     }
 
     /// Fetch one agent's limits. `counted` fetches belong to a `refresh_usage` round.
@@ -1679,6 +1723,7 @@ impl Workspace {
             match kind {
                 AgentKind::Claude => ClaudeBackend::default().fetch_usage().await,
                 AgentKind::Codex => CodexBackend::default().fetch_usage().await,
+                AgentKind::Cursor | AgentKind::Copilot => agentdeck_acp::AcpBackend(kind).fetch_usage().await,
             }
         });
         cx.spawn(async move |this, cx| {
@@ -1737,8 +1782,8 @@ impl Workspace {
         let target = origin.unwrap_or_else(|| self.panes[self.focused].downgrade());
         let name = theme::agent_name(kind);
         let start = match action {
-            AuthAction::Login => format!("Connexion à {name}… terminez dans le navigateur."),
-            AuthAction::Logout => format!("Déconnexion de {name}…"),
+            AuthAction::Login => tr!("Connexion à {name}… terminez dans le navigateur.", "Signing in to {name}… finish in the browser."),
+            AuthAction::Logout => tr!("Déconnexion de {name}…", "Signing out of {name}…"),
         };
         target.update(cx, |p, cx| p.push_notice(start, cx)).ok();
         let task = crate::session::runtime().spawn(crate::auth::run(kind, action));
@@ -1768,18 +1813,18 @@ impl Workspace {
                         pane.update(cx, |p, cx| p.restart_session(window, cx));
                     }
                 }
-                format!("Connecté à {name}. Quotas actualisés.")
+                tr!("Connecté à {name}. Quotas actualisés.", "Signed in to {name}. Limits refreshed.")
             }
             (AuthAction::Login, AuthOutcome::OpenedTerminal) => {
-                format!("Terminez la connexion à {name} dans Terminal, puis tapez /usage.")
+                tr!("Terminez la connexion à {name} dans Terminal, puis tapez /usage.", "Finish signing in to {name} in Terminal, then type /usage.")
             }
             (AuthAction::Logout, AuthOutcome::Done | AuthOutcome::OpenedTerminal) => {
                 self.usage.update(cx, |u, cx| u.reset(kind, cx));
                 self.fetch_usage_kind(kind, false, cx);
-                format!("Déconnecté de {name}.")
+                tr!("Déconnecté de {name}.", "Signed out of {name}.")
             }
-            (AuthAction::Login, AuthOutcome::Failed(e)) => format!("Connexion à {name} échouée : {e}"),
-            (AuthAction::Logout, AuthOutcome::Failed(e)) => format!("Déconnexion de {name} échouée : {e}"),
+            (AuthAction::Login, AuthOutcome::Failed(e)) => tr!("Connexion à {name} échouée : {e}", "Signing in to {name} failed: {e}"),
+            (AuthAction::Logout, AuthOutcome::Failed(e)) => tr!("Déconnexion de {name} échouée : {e}", "Signing out of {name} failed: {e}"),
         };
         target.update(cx, |p, cx| p.push_notice(notice, cx)).ok();
     }
@@ -1842,7 +1887,27 @@ impl Workspace {
         self.set_focus(new, window, cx);
     }
 
-    /// "End session" on a pane: its chat leaves the sidebar (same as the trash button)
+    /// Take pane `ix` out of the split. Its chat stays in the sidebar and its agent goes on.
+    pub fn hide_pane(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.layout.remove(ix) {
+            return;
+        }
+        // Nothing was said there: no agent is kept waiting for it.
+        self.panes[ix].update(cx, |p, cx| {
+            if p.is_fresh_chat() {
+                p.close_session(cx);
+            }
+        });
+        if self.focused == ix {
+            let next = self.layout.leaves()[0];
+            self.set_focus(next, window, cx);
+        } else {
+            self.apply_focus(cx);
+        }
+        cx.notify();
+    }
+
+    /// Deletion from a pane's menu: its chat leaves the sidebar (same as the trash button)
     /// and, when several panes are shown, its split closes too.
     pub fn close_pane(
         &mut self,
@@ -1851,21 +1916,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The pane leaves first: deleting the focused chat opens another one in its place.
+        self.hide_pane(ix, window, cx);
         if let Some(conv) = conv
             && let Some(pi) = self.project_index_for_conversation(&conv)
         {
             self.delete_conversation(pi, conv, window, cx);
         }
-        if !self.layout.remove(ix) {
-            return;
-        }
-        if self.focused == ix {
-            let next = self.layout.leaves()[0];
-            self.set_focus(next, window, cx);
-        } else {
-            self.apply_focus(cx);
-        }
-        cx.notify();
     }
 
     fn apply_focus(&mut self, cx: &mut Context<Self>) {
@@ -1888,24 +1945,15 @@ impl Workspace {
     }
 
     pub fn toggle_changes(&mut self, cx: &mut Context<Self>) {
-        if self.changes.visible {
-            self.changes.visible = false;
-            self.changes.overlay = false;
-            if let Some(was) = self.sidebar_before_changes.take() {
-                self.sidebar_visible = was;
-            }
+        if self.changes.visible && self.side.tab == Tab::Changes {
+            self.close_side(cx);
         } else {
-            self.changes.visible = true;
-            self.sidebar_before_changes = Some(self.sidebar_visible);
-            self.reload_changes(cx);
+            self.open_side(Tab::Changes, cx);
         }
-        cx.notify();
     }
 
     pub fn open_changes_on(&mut self, path: String, cx: &mut Context<Self>) {
-        if !self.changes.visible {
-            self.toggle_changes(cx);
-        }
+        self.open_side(Tab::Changes, cx);
         // Tool calls report absolute paths, the snapshot holds repo-relative ones.
         let path = self
             .changes
@@ -1933,10 +1981,7 @@ impl Workspace {
     pub fn select_change(&mut self, path: String, cx: &mut Context<Self>) {
         self.changes.revert_armed = None;
         self.changes.selected = Some(path.clone());
-        if self.changes.expanded.remove(&path) {
-            // Folded here, but the wide layout still shows the selected file.
-            self.load_diffs(vec![path], cx);
-        } else {
+        if !self.changes.expanded.remove(&path) {
             self.show_change(path, cx);
         }
         cx.notify();
@@ -2003,7 +2048,7 @@ impl Workspace {
         self.changes.revert_armed = None;
         let Some(cwd) = self.focused_session_cwd(cx) else { return };
         if let Err(err) = git::revert_file(&cwd, &path) {
-            self.panes[self.focused].update(cx, |p, cx| p.push_notice(format!("Annulation échouée : {err}"), cx));
+            self.panes[self.focused].update(cx, |p, cx| p.push_notice(tr!("Annulation échouée : {err}", "Revert failed: {err}"), cx));
         }
         self.changes.diffs.remove(&path);
         if self.changes.selected.as_deref() == Some(path.as_str()) {
@@ -2060,6 +2105,7 @@ impl Workspace {
     }
 
     pub fn toggle_verify_drawer(&mut self, cx: &mut Context<Self>) {
+        self.ship.open = false;
         if settings::verify_disabled() {
             self.verify_status = VerifyStatus::Disabled;
             self.verify_drawer = !self.verify_drawer;
@@ -2091,7 +2137,7 @@ impl Workspace {
         let override_cmd = settings::verify_override(&override_key);
         let Some(command) = verify::resolve_command(&cwd, override_cmd.as_deref()) else {
             self.verify_status = VerifyStatus::Unavailable;
-            self.verify_output = "Aucune commande de vérification pour ce projet.".into();
+            self.verify_output = t("Aucune commande de vérification pour ce projet.", "No verification command for this project.").into();
             cx.notify();
             return;
         };
@@ -2129,6 +2175,15 @@ impl Workspace {
 
     fn maybe_auto_verify(&mut self, cx: &mut Context<Self>) {
         let Some(cwd) = self.focused_session_cwd(cx) else { return };
+        // Someone still writes there: half-done code fails for nothing. The turn that brings the last
+        // report back checks.
+        let writing = |p: &Entity<ChatPane>| {
+            let p = p.read(cx);
+            p.session_cwd().as_ref() == Some(&cwd) && (p.is_busy() || p.members().iter().any(|m| m.phase.running()))
+        };
+        if self.panes.iter().any(writing) {
+            return;
+        }
         let dirty = git::dirty(&cwd);
         let running = matches!(self.verify_status, VerifyStatus::Running);
         if verify::should_auto_run(settings::verify_disabled(), running, dirty, self.verify_armed) {
@@ -2150,7 +2205,7 @@ impl Workspace {
         self.selected.and_then(|i| self.projects.get(i)).map(|e| e.project.path.clone())
     }
 
-    fn focused_session_cwd(&self, cx: &App) -> Option<std::path::PathBuf> {
+    pub(crate) fn focused_session_cwd(&self, cx: &App) -> Option<std::path::PathBuf> {
         self.panes.get(self.focused).and_then(|p| p.read(cx).session_cwd()).or_else(|| self.focused_cwd())
     }
 
@@ -2172,6 +2227,7 @@ impl Workspace {
             .ok();
         })
         .detach();
+        self.reload_side(cx);
         if let Some(pane) = self.panes.get(self.focused) {
             pane.update(cx, |p, cx| {
                 p.refresh_worktree_stat();
@@ -2250,7 +2306,7 @@ impl Workspace {
         }
         let sidebar = if self.sidebar_visible { self.sidebar_width } else { 0.0 };
         self.changes.overlay = window_w - sidebar - self.changes.width < chat_min;
-        let max_w = (window_w * 0.55).max(theme::CHANGES_MIN_W);
+        let max_w = (window_w * SIDE_MAX).max(theme::CHANGES_MIN_W);
         self.changes.width = self.changes.width.clamp(theme::CHANGES_MIN_W, max_w);
     }
 }
@@ -2262,19 +2318,6 @@ fn git_snapshot(cwd: std::path::PathBuf) -> crate::git::GitSnapshot {
 pub(crate) fn create_session_worktree(repo: &Path, label: &str) -> anyhow::Result<Worktree> {
     let store = worktree::store_for_repo(repo, &worktree::default_store_root())?;
     worktree::create(repo, &store, label)
-}
-
-fn pane_status_label(status: crate::session::Status) -> String {
-    match status {
-        crate::session::Status::Empty => "empty",
-        crate::session::Status::Starting => "starting",
-        crate::session::Status::Idle => "idle",
-        crate::session::Status::Working => "working",
-        crate::session::Status::WaitingApproval => "approval",
-        crate::session::Status::Error => "error",
-        crate::session::Status::Exited => "exited",
-    }
-    .into()
 }
 
 impl Workspace {
@@ -2372,6 +2415,37 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Every open view follows at once: what is rendered redraws, and the texts the inputs
+    /// hold are set again. What was already written stays as it was.
+    pub(crate) fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        settings::persist(Settings { language, ..settings::current() });
+        for (input, placeholder) in [
+            (&self.search, t("Rechercher", "Search")),
+            (&self.palette_query, t("Rechercher une conversation, une action, un projet", "Search chats, actions, projects")),
+            (&self.comment_input, t("Commenter cette ligne", "Comment on this line")),
+            (&self.verify_cmd_input, t("Détection automatique", "Auto-detect")),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        for (input, placeholder) in [
+            (&self.arena_prompt, t("Décris la tâche. Chaque candidat la reçoit telle quelle.", "Describe the task. Each candidate gets it as written.")),
+            (&self.master_input, t("Écris au Master", "Write to Master")),
+            (&self.ship.message, t("Message de commit", "Commit message")),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        for pane in self.panes.clone() {
+            pane.update(cx, |p, cx| p.follow_language(window, cx));
+        }
+        self.files.update(cx, |f, cx| f.follow_language(window, cx));
+        for browser in self.browsers.clone() {
+            browser.update(cx, |b, cx| b.follow_language(window, cx));
+        }
+        crate::set_menus(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
     pub fn set_color_theme(&mut self, color_theme: settings::ColorTheme, cx: &mut Context<Self>) {
         settings::persist(Settings { color_theme, ..settings::current() });
         theme::apply(cx);
@@ -2403,6 +2477,10 @@ impl Render for Workspace {
             self.clear_unread_if_focused(self.focused);
         }
         self.sync_avatars(cx);
+        self.place_browsers(window, cx);
+        self.place_files(window, cx);
+        self.place_teams(cx);
+        self.place_card(window, cx);
         div()
             .id("workspace")
             .track_focus(&self.focus_handle)
@@ -2419,15 +2497,19 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusPane4, w, cx| this.set_focus(3, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleChanges, _, cx| this.toggle_changes(cx)))
+            .on_action(cx.listener(|this, _: &ToggleBrowser, w, cx| this.toggle_side(Tab::Browser, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFiles, w, cx| this.toggle_side(Tab::Files, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| this.toggle_side(Tab::Terminal, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleShip, w, cx| this.toggle_ship(w, cx)))
             .on_action(cx.listener(|this, _: &TogglePalette, w, cx| this.toggle_palette(w, cx)))
             .on_action(cx.listener(|this, _: &NewClaude, w, cx| {
                 if let Some(pi) = this.selected {
-                    this.new_session(pi, agentdeck_core::AgentKind::Claude, w, cx);
+                    this.new_draft(pi, Some(agentdeck_core::AgentKind::Claude), w, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NewCodex, w, cx| {
                 if let Some(pi) = this.selected {
-                    this.new_session(pi, agentdeck_core::AgentKind::Codex, w, cx);
+                    this.new_draft(pi, Some(agentdeck_core::AgentKind::Codex), w, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenModelSwitcher, window, cx| {
@@ -2457,13 +2539,18 @@ impl Render for Workspace {
                     cx.stop_propagation();
                     return;
                 }
-                if arena_ui::escape_closes_modal(this.arena_setup_open) {
+                if this.arena_setup_open {
                     this.close_arena_setup(cx);
                     cx.stop_propagation();
                     return;
                 }
                 if this.interrogate_pick.is_some() {
                     this.close_interrogate_pick(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.ship.open {
+                    this.close_ship(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -2484,8 +2571,9 @@ impl Render for Workspace {
                     cx.stop_propagation();
                     return;
                 }
-                if this.changes.visible {
-                    this.toggle_changes(cx);
+                // A page and a terminal have their own uses for Escape, and typing elsewhere must not close them.
+                if this.changes.visible && !matches!(this.side.tab, Tab::Browser | Tab::Terminal) {
+                    this.close_side(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -2503,7 +2591,7 @@ impl Render for Workspace {
             .on_drag_move::<DragChanges>(cx.listener(move |this, ev: &DragMoveEvent<DragChanges>, window, cx| {
                 let x = f32::from(ev.event.position.x);
                 let w = f32::from(window.bounds().size.width);
-                this.changes.width = (w - x).clamp(theme::CHANGES_MIN_W, w * 0.55);
+                this.changes.width = (w - x).clamp(theme::CHANGES_MIN_W, w * SIDE_MAX);
                 cx.notify();
             }))
             .relative()
@@ -2523,9 +2611,9 @@ impl Render for Workspace {
             } else {
                 tiles::render(self, cx).into_any_element()
             })
-            .when(self.changes.visible && !self.changes.overlay, |d| d.child(changes::render(self, cx)))
-            .when(self.changes.visible && self.changes.overlay, |d| d.child(changes::render(self, cx)))
+            .when(self.changes.visible, |d| d.child(side::render(self, cx)))
             .when(self.verify_drawer, |d| d.child(verify_panel::render(self, cx)))
+            .when(self.ship.open, |d| d.child(crate::ship_panel::render(self, cx)))
             .when(self.usage_open && self.sidebar_visible, |d| d.child(usage::card(self, cx)))
             .when(self.palette_open, |d| d.child(palette::render(self, cx)))
             .children(arena_ui::setup_overlay(self, cx))

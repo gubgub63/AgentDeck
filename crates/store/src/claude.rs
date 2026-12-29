@@ -133,6 +133,8 @@ pub(crate) fn list_all(root: &Path) -> Vec<ConversationSummary> {
                     updated_at_ms: h.updated_at_ms,
                     source: fp,
                     summary: None,
+                    parent: None,
+                    branch: None,
                 });
             }
         }
@@ -145,6 +147,9 @@ fn tool_summary(input: &Value) -> String {
         if let Some(s) = input.get(key).and_then(Value::as_str) {
             return util::one_line(s, 160);
         }
+    }
+    if let Some(q) = input.pointer("/questions/0/question").and_then(Value::as_str) {
+        return util::one_line(q, 160);
     }
     String::new()
 }

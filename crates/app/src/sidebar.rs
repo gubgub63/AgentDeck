@@ -1,5 +1,7 @@
-//! Left sidebar: quiet action rows, projects with their conversations, usage footer.
+//! Left sidebar: the Master, search, the planets of the projects, the conversations of all of them
+//! from the latest, limits and shortcuts.
 
+use crate::i18n::t;
 use agentdeck_core::AgentKind;
 use agentdeck_store::{ChangeKind, ConversationSummary, FileChange};
 use gpui_kit::component::button::*;
@@ -18,109 +20,43 @@ use crate::theme;
 use crate::ui::{self, icon};
 use crate::workspace::{DragSidebar, ProjectEntry, Workspace};
 
-/// Conversations shown per project until "Show more" is clicked.
-const COLLAPSED_LIMIT: usize = 5;
-pub const PROJECT_ROW_H: f32 = 56.0;
-pub const CHAT_ROW_H: f32 = 30.0;
-/// Left indent of the chat rows and notes under their project.
-const CHAT_INDENT: f32 = 22.0;
-/// "Chargement…", "Aucune conversation" and "Show more" lines under a project.
-const NOTE_ROW_H: f32 = 28.0;
+/// Conversations listed at first, and how many more each click on "Afficher plus" adds.
+pub const PAGE: usize = 30;
+/// The Master keeps a taller row: it has a second line.
+const MASTER_ROW_H: f32 = 52.0;
+/// Planet of a project, the button around it, and the Master's.
+const PLANET: f32 = 26.0;
+const PLANET_BUTTON: f32 = 36.0;
+const MASTER_PLANET: f32 = 34.0;
 pub const SETTINGS_ROW_H: f32 = 30.0;
 pub const SETTINGS_MB: f32 = 8.0;
-/// Sidebar Search stays a single compact action row.
+/// The search stays a single compact action row.
 pub const SEARCH_ROW_H: f32 = 30.0;
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
-const ACTION_SLOT_W: f32 = 72.0;
-
-/// Icon + label row of the top actions (New chat, Search).
-fn action_row(name: &str) -> Div {
-    div()
-        .h_flex()
-        .items_center()
-        .gap_2p5()
-        .h(px(30.))
-        .px_2()
-        .rounded(px(theme::RADIUS_CONTROL))
-        .text_size(px(theme::TEXT_UI))
-        .text_color(theme::text_muted())
-        .child(icon(name).size_4().flex_none())
-}
-
-/// Conversations of a project matching the sidebar filter.
-fn matching_chats<'a>(entry: &'a ProjectEntry, query: &str) -> (bool, Vec<&'a ConversationSummary>) {
-    let name_match = query.is_empty() || entry.project.name.to_lowercase().contains(query);
-    let matching = entry
-        .conversations
-        .iter()
-        .filter(|c| query.is_empty() || name_match || c.title.to_lowercase().contains(query))
-        .collect();
-    (name_match, matching)
-}
-
-fn chat_limit(entry: &ProjectEntry, query: &str) -> usize {
-    if entry.show_all || !query.is_empty() { usize::MAX } else { COLLAPSED_LIMIT }
-}
-
 /// Avatar key of a project row (see [`avatar::project_avatar_key`]).
 pub fn project_key(entry: &ProjectEntry) -> String {
     avatar::project_avatar_key(&entry.project.path.to_string_lossy(), &entry.project.name)
 }
 
-/// Avatar keys of the project rows currently listed (sidebar filter applied).
-pub fn visible_project_keys(ws: &Workspace, cx: &App) -> Vec<String> {
-    let query = ws.query(cx);
-    ws.projects
-        .iter()
-        .filter(|e| {
-            let (name_match, matching) = matching_chats(e, &query);
-            query.is_empty() || name_match || !matching.is_empty()
-        })
-        .map(project_key)
-        .collect()
+/// Conversations to list, latest first: those of the chosen project if any, that match the search.
+/// The work agents gave to others is reached from the conversation that asked for it.
+fn listed<'a>(ws: &'a Workspace, query: &str) -> Vec<(usize, &'a ConversationSummary)> {
+    let mut all = Vec::new();
+    for (pi, entry) in ws.projects.iter().enumerate() {
+        if ws.project_filter.as_ref().is_some_and(|path| *path != entry.project.path) {
+            continue;
+        }
+        let named = entry.project.name.to_lowercase().contains(query);
+        let found = entry.conversations.iter().filter(|c| c.parent.is_none() && (named || c.title.to_lowercase().contains(query)));
+        all.extend(found.map(|c| (pi, c)));
+    }
+    all.sort_by_key(|(_, c)| std::cmp::Reverse(c.updated_at_ms));
+    all
 }
 
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let query = ws.query(cx);
-    let active_session: Option<String> = ws.panes.get(ws.focused).and_then(|p| p.read(cx).session_id());
-    // Conversations currently being worked on, shown or not (muted spinner instead of the mark).
-    let running: Vec<String> = ws
-        .panes
-        .iter()
-        .filter_map(|p| {
-            let p = p.read(cx);
-            (p.transcript.status == Status::Working).then(|| p.session_id()).flatten()
-        })
-        .collect();
-    let waiting: Vec<String> = ws
-        .panes
-        .iter()
-        .filter_map(|p| {
-            let p = p.read(cx);
-            (p.transcript.status == Status::WaitingApproval).then(|| p.session_id()).flatten()
-        })
-        .collect();
-    let pane_of: Vec<(String, usize)> = ws
-        .panes
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| ws.layout.contains(*i))
-        .filter_map(|(i, p)| p.read(cx).session_id().map(|id| (id, i + 1)))
-        .collect();
-
-    // Conversations whose pane ended in an error.
-    let errored: Vec<String> = ws
-        .panes
-        .iter()
-        .filter_map(|p| {
-            let p = p.read(cx);
-            (p.transcript.status == Status::Error).then(|| p.session_id()).flatten()
-        })
-        .collect();
-
-    // Conversations that finished while the user was looking elsewhere.
-    let unread: Vec<String> =
-        ws.panes.iter().enumerate().filter(|(i, _)| ws.is_unread(*i)).filter_map(|(_, p)| p.read(cx).session_id()).collect();
+    let chat_shown = !(ws.master_open || ws.mission_control || ws.settings_open);
 
     // Titlebar band: room for the traffic lights, collapse button on the right.
     let top = div()
@@ -133,7 +69,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .flex_none()
         .window_control_area(WindowControlArea::Drag)
         .child(
-            ui::icon_button("hide-sidebar", "panel-left", "Masquer la barre latérale  ⌘B")
+            ui::icon_button("hide-sidebar", "panel-left", t("Masquer la barre latérale  ⌘B", "Hide sidebar  ⌘B"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
         );
 
@@ -145,265 +81,81 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .flex_none()
         .child(master_row(ws, cx))
         .when(ws.master.in_call() && !ws.master_open, |d| d.child(crate::call_view::call_pill(ws, cx)))
-        .child(new_chat_row(ws, cx))
-        .child(
-            action_row("search")
-                .id("sidebar-search")
-                .h(px(SEARCH_ROW_H))
-                .flex_none()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        // The input insets its own text; pull it back onto the column of the other rows.
-                        .ml(px(-8.))
-                        .child(Input::new(&ws.search).appearance(false).bordered(false).small()),
-                ),
-        )
-        .child(mission_control_row(ws, cx))
-        .child(worktree_row(ws, cx))
-        .child(arena_row(cx));
-
-    let section = div()
-        .group("projects-header")
-        .h_flex()
-        .items_center()
-        .justify_between()
-        .h(px(28.))
-        .pl_4()
-        .pr_2()
-        .flex_none()
-        .child(div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Projets"))
         .child(
             div()
-                .h_flex()
-                .gap_0p5()
-                .opacity(0.55)
-                .group_hover("projects-header", |s| s.opacity(1.))
-                .child(
-                    ui::icon_button("refresh", "refresh-cw", "Actualiser les conversations")
-                        .size(px(22.))
-                        .on_click(cx.listener(|this, _, _, cx| this.reload_all(cx))),
-                )
-                .child(
-                    ui::icon_button("add-project", "folder-plus", "Ajouter un dossier de projet")
-                        .size(px(22.))
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx))),
-                ),
-        );
-
-    let mut list = div().v_flex().gap(px(2.)).px_2().pb_3();
-    if ws.projects.is_empty() {
-        list = list.child(
-            div()
-                .id("empty-add")
                 .h_flex()
                 .items_center()
-                .gap_2p5()
-                .h(px(30.))
-                .px_2()
-                .rounded(px(theme::RADIUS_CONTROL))
-                .cursor_pointer()
-                .text_color(theme::text_muted())
-                .hover(|d| d.bg(theme::bg_hover()))
-                .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx)))
-                .child(icon("folder-plus").size_4())
-                .child("Ajouter un dossier"),
-        );
-    }
-
-    let mut shown = 0;
-    for (pi, entry) in ws.projects.iter().enumerate() {
-        let (name_match, matching) = matching_chats(entry, &query);
-        if !query.is_empty() && !name_match && matching.is_empty() {
-            continue;
-        }
-        shown += 1;
-
-        let selected = ws.selected == Some(pi);
-        let show_actions = ws.hovered_project == Some(pi) || ws.sidebar_menu_project == Some(pi);
-        let open = if query.is_empty() { entry.expanded } else { true };
-        let count = entry.conversations.len();
-        let key = project_key(entry);
-        let hover_key = key.clone();
-        let move_key = key.clone();
-        let bounds_key = key.clone();
-        let bounds = ws.avatar_bounds.clone();
-
-        let row = div()
-            .id(("project", pi))
-            .relative()
-            .h_flex()
-            .items_center()
-            .h(px(PROJECT_ROW_H))
-            .py(px(9.))
-            .px(px(10.))
-            .gap(px(10.))
-            .rounded(px(theme::RADIUS_CARD))
-            .cursor_pointer()
-            .hover(|d| d.bg(theme::bg_hover()))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hovered_project(Some(pi), cx);
-                } else if this.hovered_project == Some(pi) {
-                    this.set_hovered_project(None, cx);
-                }
-                this.avatar_hover(&hover_key, *hovered, cx);
-            }))
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                this.avatar_look_at(&move_key, ev.position, cx)
-            }))
-            // Folding or unfolding also winks the project's avatar (see `toggle_project`).
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(pi, cx)))
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .size(px(avatar::AVATAR_SIZE))
-                    .child(avatar::render(
-                        avatar::avatar_for_key(&key),
-                        ws.avatar_pose(&key),
-                        ws.avatar_cue(&key, cx),
-                    ))
-                    .child(
-                        canvas(
-                            move |b, _, _| {
-                                bounds.borrow_mut().insert(bounds_key, b);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .when(show_actions, |d| d.pr(px(ACTION_SLOT_W)))
-                    .text_size(px(theme::TEXT_UI))
-                    .text_color(if selected || open { theme::text() } else { theme::text_muted() })
-                    .child(entry.project.name.clone()),
-            )
-            .when(count > 0 && !show_actions, |d| {
-                d.child(
+                .gap_1()
+                .child(
                     div()
-                        .flex_none()
-                        .font_family(theme::MONO)
-                        .text_size(px(theme::TEXT_TINY))
-                        .text_color(theme::text_faint())
-                        .child(format!("{count}")),
-                )
-            })
-            .when(show_actions, |d| {
-                d.child(
-                    // Overlay the trailing edge so idle rows keep the count flush right,
-                    // including empty projects that have no count at all.
-                    div()
-                        .absolute()
-                        .right(px(4.))
-                        .top_0()
-                        .bottom_0()
+                        .id("sidebar-search")
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(SEARCH_ROW_H))
                         .h_flex()
                         .items_center()
-                        .gap(px(2.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.select(pi, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(new_chat_menu(pi, cx))
-                        .child(project_menu(pi, cx)),
-                )
-            });
-
-        let mut block = div().v_flex().gap_px().child(row);
-
-        if open {
-            let limit = chat_limit(entry, &query);
-            if matching.is_empty() {
-                block = block.child(
-                    div()
-                        .pl(px(CHAT_INDENT))
-                        .h(px(NOTE_ROW_H))
-                        .h_flex()
-                        .items_center()
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_faint())
-                        .child(if entry.loading {
-                            "Chargement…"
-                        } else if entry.conversations.is_empty() {
-                            "Aucune conversation"
-                        } else {
-                            "Aucun résultat"
-                        }),
-                );
-            }
-            for (ci, conv) in matching.iter().take(limit).enumerate() {
-                let current = active_session.as_deref() == Some(conv.id.as_str());
-                let busy = running.contains(&conv.id);
-                let awaiting = waiting.contains(&conv.id);
-                let failed = errored.contains(&conv.id);
-                let pane_badge = pane_of.iter().find(|(id, _)| id == &conv.id).map(|(_, n)| *n);
-                let show_delete = ws.hovered_conversation.as_deref() == Some(conv.id.as_str());
-                let summary_open = ws.summary_open.contains(&conv.id);
-                block = block.child(conversation_row(
-                    pi,
-                    ci,
-                    conv,
-                    ChatRowState {
-                        current,
-                        busy,
-                        awaiting,
-                        failed,
-                        unread: unread.contains(&conv.id),
-                        pane_badge,
-                        show_pane_badge: ws.layout.count() > 1,
-                        show_delete,
-                        summary_open,
-                    },
-                    cx,
-                ));
-                if summary_open {
-                    block = block.child(summary_panel(conv));
-                }
-            }
-            if matching.len() > COLLAPSED_LIMIT && query.is_empty() {
-                let label = if entry.show_all {
-                    "Afficher moins".to_string()
-                } else {
-                    format!("Afficher {} de plus", matching.len() - COLLAPSED_LIMIT)
-                };
-                block = block.child(
-                    div()
-                        .id(("more", pi))
-                        .h(px(NOTE_ROW_H))
-                        .h_flex()
-                        .items_center()
-                        .pl(px(CHAT_INDENT))
+                        .pl_2()
                         .rounded(px(theme::RADIUS_CONTROL))
-                        .text_size(px(theme::TEXT_SMALL))
-                        .text_color(theme::text_faint())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_show_all(pi, cx)))
-                        .child(label),
-                );
-            }
-        }
-        list = list.child(block);
+                        .bg(theme::white(0.05))
+                        .overflow_hidden()
+                        .child(icon("search").size_3p5().flex_none().text_color(theme::text_faint()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&ws.search).appearance(false).bordered(false).small()),
+                        ),
+                )
+                .child(
+                    ui::icon_button("new-chat", "square-pen", t("Nouvelle conversation  ⌘N", "New chat  ⌘N"))
+                        .size(px(SEARCH_ROW_H))
+                        .on_click(cx.listener(|this, _, window, cx| match this.selected {
+                            Some(pi) => this.new_draft(pi, None, window, cx),
+                            None => this.pick_project(cx),
+                        })),
+                ),
+        );
+
+    let conversations = listed(ws, &query);
+    let total = conversations.len();
+    let mut list = div().v_flex().gap(px(2.)).px_2().pb_3();
+    if total == 0 {
+        let text = if ws.projects.is_empty() {
+            t("Ajoute un dossier pour commencer.", "Add a folder to start.")
+        } else if ws.projects.iter().any(|e| e.loading) {
+            t("Chargement…", "Loading…")
+        } else if query.is_empty() {
+            t("Aucune conversation", "No chats")
+        } else {
+            t("Rien ne correspond", "No match")
+        };
+        list = list.child(div().p_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(text));
     }
-    if shown == 0 && !ws.projects.is_empty() {
+    for (pi, conv) in conversations.into_iter().take(ws.listed) {
+        let summary_open = ws.summary_open.contains(&conv.id);
+        list = list.child(conversation_row(ws, pi, conv, row_state(ws, conv, chat_shown, cx), cx));
+        if summary_open {
+            list = list.child(summary_panel(conv));
+        }
+    }
+    if total > ws.listed {
         list = list.child(
             div()
-                .p_3()
+                .id("more")
+                .h(px(28.))
+                .px_2()
+                .h_flex()
+                .items_center()
+                .rounded(px(theme::RADIUS_CONTROL))
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(theme::text_faint())
-                .child("Aucun projet ni conversation ne correspond"),
+                .cursor_pointer()
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text_muted()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.listed += PAGE;
+                    cx.notify();
+                }))
+                .child(tr!("Afficher plus ({})", "Show more ({})", total - ws.listed)),
         );
     }
 
@@ -418,28 +170,12 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .border_color(theme::border())
         .child(top)
         .child(actions)
-        .children(attention_queue(ws, cx))
-        .child(section)
+        .child(planets(ws, cx))
+        .child(list_header(ws, cx))
         .child(div().id("sidebar-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
+        .children(attention_queue(ws, cx))
         .child(crate::usage::footer(ws, cx))
-        .child(
-            div()
-                .id("open-settings")
-                .h_flex()
-                .items_center()
-                .gap_2p5()
-                .h(px(SETTINGS_ROW_H))
-                .mx_2()
-                .mb(px(SETTINGS_MB))
-                .px_2()
-                .rounded(px(theme::RADIUS_CONTROL))
-                .cursor_pointer()
-                .text_color(theme::text_muted())
-                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
-                .child(icon("settings").size_4().flex_none())
-                .child("Réglages"),
-        )
+        .child(bottom_bar(ws, cx))
         .child(
             // Resize handle on the right edge.
             div()
@@ -455,30 +191,31 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         )
 }
 
-/// First-class Mission Control entry under Search: always visible, with live counts.
-fn mission_control_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// Last line: settings, Mission Control with its live counts, Arena.
+fn bottom_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let nav = ws.mission_nav(cx);
-    let active = ws.mission_control;
+    let lit = |on: bool, b: Stateful<Div>| b.when(on, |b| b.bg(theme::bg_selected()).text_color(theme::text()));
     div()
-        .id("sidebar-mission-control")
         .h_flex()
         .items_center()
-        .gap_2p5()
-        .h(px(30.))
-        .px_2()
-        .rounded(px(theme::RADIUS_CONTROL))
-        .cursor_pointer()
-        .when(active, |d| d.bg(theme::bg_selected()).text_color(theme::text()))
-        .when(!active, |d| d.text_color(theme::text_muted()))
-        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_control(cx)))
-        .child(icon("layout-dashboard").size_4().flex_none())
-        .child(div().flex_1().min_w_0().child("Mission Control"))
-        .when(nav.badge().is_some(), |d| {
-            d.when(nav.running > 0, |d| d.child(ui::badge(nav.running.to_string(), theme::blue())))
-                .when(nav.attention > 0, |d| d.child(ui::badge(nav.attention.to_string(), theme::amber())))
-        })
-        .child(ui::kbd("⌘⇧J"))
+        .gap_1()
+        .h(px(SETTINGS_ROW_H))
+        .mx_2()
+        .mb(px(SETTINGS_MB))
+        .child(
+            lit(ws.settings_open, ui::icon_button("open-settings", "settings", t("Réglages  ⌘,", "Settings  ⌘,")))
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+        )
+        .child(
+            lit(ws.mission_control, ui::icon_button("sidebar-mission-control", "layout-dashboard", "Mission Control  ⌘⇧J"))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_control(cx))),
+        )
+        .when(nav.running > 0, |d| d.child(ui::badge(nav.running.to_string(), theme::blue())))
+        .when(nav.attention > 0, |d| d.child(ui::badge(nav.attention.to_string(), theme::amber())))
+        .child(
+            ui::icon_button("sidebar-arena", "swords", t("Arena : comparer plusieurs agents", "Arena: compare several agents"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx))),
+        )
 }
 
 /// The Master, pinned above every action: same anatomy as a project row.
@@ -487,10 +224,10 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let m = &ws.master;
     let active = ws.master_open;
     let subtitle = match m.status {
-        MasterStatus::Listening => "À l'écoute…".to_string(),
-        MasterStatus::Thinking => "Prépare une consigne…".to_string(),
-        MasterStatus::Speaking => "Parle…".to_string(),
-        MasterStatus::Ready if m.pending_proposal().is_some() => "Attend ton « oui »".to_string(),
+        MasterStatus::Listening => t("À l'écoute…", "Listening…").to_string(),
+        MasterStatus::Thinking => t("Prépare une consigne…", "Preparing a brief…").to_string(),
+        MasterStatus::Speaking => t("Parle…", "Speaking…").to_string(),
+        MasterStatus::Ready if m.pending_proposal().is_some() => t("Attend ton « oui »", "Waiting for your “yes”").to_string(),
         MasterStatus::Ready => m
             .feed
             .iter()
@@ -501,7 +238,7 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| "Parle-lui ou écris-lui".into()),
+            .unwrap_or_else(|| t("Parle-lui ou écris-lui", "Talk or type to it").into()),
     };
     let live = matches!(m.status, MasterStatus::Listening | MasterStatus::Speaking) || m.in_call();
     let bounds = ws.avatar_bounds.clone();
@@ -510,12 +247,12 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .relative()
         .h_flex()
         .items_center()
-        .h(px(PROJECT_ROW_H))
-        .mb_1()
-        .py(px(9.))
-        .px(px(10.))
-        .gap(px(10.))
-        .rounded(px(theme::RADIUS_CARD))
+        .h(px(MASTER_ROW_H))
+        .mb_1p5()
+        .pl(px(5.))
+        .pr(px(8.))
+        .gap(px(7.))
+        .rounded(px(theme::RADIUS_CONTROL))
         .cursor_pointer()
         .when(active, |d| d.bg(theme::bg_selected()))
         .hover(|d| d.bg(theme::bg_hover()))
@@ -526,8 +263,8 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .relative()
                 .flex_none()
-                .size(px(avatar::AVATAR_SIZE))
-                .child(avatar::render(AVATAR_KIND, ws.avatar_pose(AVATAR_KEY), m.cue()))
+                .size(px(MASTER_PLANET))
+                .child(avatar::render_at(AVATAR_KIND, ws.avatar_pose(AVATAR_KEY), m.cue(), MASTER_PLANET))
                 .child(
                     canvas(
                         move |b, _, _| {
@@ -567,49 +304,18 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         })
 }
 
-/// Isolated worktree chat for the selected project, without leaving the sidebar.
-fn worktree_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let this = cx.entity().downgrade();
-    let selected = ws.selected;
-    let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
-        PopupMenuItem::new(format!("Conversation {} isolée", theme::agent_name(kind)))
-            .disabled(selected.is_none())
-            .on_click(move |_, window, cx| {
-                if let Some(pi) = selected {
-                    this.update(cx, |ws, cx| ws.new_isolated_session(pi, kind, window, cx)).ok();
-                }
-            })
-    };
-    Button::new("new-worktree")
-        .ghost()
-        .w_full()
-        .h(px(30.))
-        .px_0()
-        .child(action_row("git-branch").w_full().child("Worktree"))
-        .dropdown_menu(move |menu, _, _| {
-            menu.item(item(AgentKind::Claude, this.clone())).item(item(AgentKind::Codex, this.clone()))
-        })
-}
-
-/// Open the Single-CLI Arena sheet from the sidebar.
-fn arena_row(cx: &mut Context<Workspace>) -> impl IntoElement {
-    action_row("swords")
-        .id("sidebar-arena")
-        .w_full()
-        .cursor_pointer()
-        .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-        .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx)))
-        .child("Arena")
-}
-
-/// Compact queue of sessions that need the user. Hidden when nothing needs attention.
+/// Sessions waiting for a decision, under the list so that it never moves under the pointer.
+/// Finished chats only get the dot on their row.
 fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl IntoElement> {
     let sessions = ws.session_snapshots(cx);
-    let queue = crate::attention::queue(&sessions);
+    let queue: Vec<_> = crate::attention::queue(&sessions)
+        .into_iter()
+        .filter(|s| s.state != crate::attention::AttentionState::DoneUnread)
+        .collect();
     if queue.is_empty() {
         return None;
     }
-    let mut list = div().v_flex().gap_px().px_2().pb_2().flex_none();
+    let mut list = div().v_flex().gap_px().px_2().pt_1().pb_2().flex_none().border_t_1().border_color(theme::border());
     list = list.child(
         div()
             .h(px(22.))
@@ -618,21 +324,14 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
             .items_center()
             .text_size(px(theme::TEXT_TINY))
             .text_color(theme::text_faint())
-            .child("À traiter"),
+            .child(t("À traiter", "To handle")),
     );
     for item in queue {
         let pane = item.pane;
         let needs = item.state == crate::attention::AttentionState::NeedsApproval;
-        let color = match item.state {
-            crate::attention::AttentionState::NeedsApproval => theme::amber(),
-            crate::attention::AttentionState::Error => theme::red(),
-            _ => theme::green(),
-        };
-        let label = match item.state {
-            crate::attention::AttentionState::NeedsApproval => "À valider",
-            crate::attention::AttentionState::Error => "Erreur",
-            _ => "Terminé",
-        };
+        // Answered in the chat, not with a yes.
+        let asks = needs && item.pending_request().is_none();
+        let color = if needs { theme::amber() } else { theme::red() };
         list = list.child(
             div()
                 .id(("attn", pane))
@@ -653,24 +352,21 @@ fn attention_queue(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl I
                         .truncate()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text())
-                        .child(item.title.clone()),
+                        .child(crate::mention::plain(&item.title)),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(theme::TEXT_TINY))
-                        .text_color(color)
-                        .child(label),
-                )
-                .when(needs, |d| {
+                .when(!needs || asks, |d| {
+                    let word = if asks { "Question" } else { t("Erreur", "Error") };
+                    d.child(div().flex_none().text_size(px(theme::TEXT_TINY)).text_color(color).child(word))
+                })
+                .when(needs && !asks, |d| {
                     d.child(
                         div()
                             .h_flex()
                             .gap_1()
                             .flex_none()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(queue_btn(("attn-allow", pane), "Autoriser", true, pane, cx))
-                            .child(queue_btn(("attn-deny", pane), "Refuser", false, pane, cx)),
+                            .child(queue_btn(("attn-allow", pane), t("Autoriser", "Allow"), true, pane, cx))
+                            .child(queue_btn(("attn-deny", pane), t("Refuser", "Deny"), false, pane, cx)),
                     )
                 }),
         );
@@ -687,6 +383,7 @@ fn queue_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .debug_selector(move || if allow { "attn-allow".into() } else { "attn-deny".into() })
         .h(px(20.))
         .px_1p5()
         .rounded(px(6.))
@@ -703,152 +400,246 @@ fn queue_btn(
         .child(label)
 }
 
-struct ChatRowState {
-    current: bool,
-    busy: bool,
-    awaiting: bool,
-    failed: bool,
-    /// Finished while the user was elsewhere; opening the chat clears it.
-    unread: bool,
-    pane_badge: Option<usize>,
-    show_pane_badge: bool,
-    show_delete: bool,
-    summary_open: bool,
+/// The projects, each as its planet. A click keeps only its conversations; another gives all back.
+fn planets(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    // What a planet has to say: a chat that waits, failed, or finished unseen.
+    let sessions = ws.session_snapshots(cx);
+    let buttons: Vec<_> = ws
+        .projects
+        .iter()
+        .enumerate()
+        .map(|(pi, entry)| {
+            use crate::attention::AttentionState as S;
+            let key = project_key(entry);
+            let state = sessions.iter().filter(|s| s.project_key == key).map(|s| s.state).max_by_key(|s| s.rank());
+            let mark = match state {
+                Some(S::NeedsApproval) => Some(theme::amber()),
+                Some(S::Error) => Some(theme::red()),
+                Some(S::DoneUnread) => Some(theme::green()),
+                _ => None,
+            };
+            let on = ws.project_filter.as_ref() == Some(&entry.project.path);
+            let name = SharedString::from(entry.project.name.clone());
+            let (hover_key, move_key, bounds_key) = (key.clone(), key.clone(), key.clone());
+            let bounds = ws.avatar_bounds.clone();
+            div()
+                .id(("project", pi))
+                .debug_selector(move || format!("project-{pi}"))
+                .relative()
+                .flex_none()
+                .size(px(PLANET_BUTTON))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .h_flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(on, |d| d.bg(theme::bg_selected()))
+                .when(!on, |d| d.hover(|d| d.bg(theme::bg_hover())))
+                .when(ws.project_filter.is_some() && !on, |d| d.opacity(0.5))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx))
+                .on_hover(cx.listener(move |this, hovered, _, cx| this.avatar_hover(&hover_key, *hovered, cx)))
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| this.avatar_look_at(&move_key, ev.position, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.filter_project(pi, cx)))
+                .child(
+                    div()
+                        .relative()
+                        .size(px(PLANET))
+                        .child(avatar::render_at(avatar::avatar_for_key(&key), ws.avatar_pose(&key), ws.avatar_cue(&key, cx), PLANET))
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    bounds.borrow_mut().insert(bounds_key, b);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+                .children(mark.map(|color| ui::dot(color, 7.).absolute().top(px(3.)).right(px(3.))))
+        })
+        .collect();
+    div()
+        .id("planets")
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.))
+        .px_2()
+        // Three rows, then it scrolls: the conversations keep the room.
+        .max_h(px(3.0 * (PLANET_BUTTON + 2.0)))
+        .overflow_y_scroll()
+        .children(buttons)
+        .child(
+            ui::icon_button("add-project", "folder-plus", t("Ajouter un dossier de projet", "Add a project folder"))
+                .size(px(PLANET_BUTTON))
+                .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx))),
+        )
 }
 
-/// Compact conversation line under its project: title, then one discreet status and
-/// the relative time on the right.
-fn conversation_row(
-    pi: usize,
-    ci: usize,
-    conv: &ConversationSummary,
-    state: ChatRowState,
-    cx: &mut Context<Workspace>,
-) -> impl IntoElement {
-    let c = conv.clone();
-    let hover_id = conv.id.clone();
-    let leave_id = conv.id.clone();
-    let current = state.current;
-    let show_delete = state.show_delete;
-    let summary_open = state.summary_open;
-    let toggle_id = conv.id.clone();
+/// Over the list: which project it is about, and what can be done with it.
+fn list_header(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let chosen = ws.project_filter.as_ref().and_then(|path| ws.projects.iter().position(|e| e.project.path == *path));
+    let label = chosen.map_or(t("Conversations", "Chats").to_string(), |pi| ws.projects[pi].project.name.clone());
     div()
-        .id(("conv", pi * 10_000 + ci))
-        .relative()
+        .flex_none()
+        .h(px(34.))
+        .pl_4()
+        .pr_2()
         .h_flex()
         .items_center()
-        .gap_2()
-        .h(px(CHAT_ROW_H))
-        .pl(px(CHAT_INDENT))
-        .pr_2()
-        .rounded(px(theme::RADIUS_CONTROL))
-        .cursor_pointer()
-        .when(current, |d| d.bg(theme::bg_selected()))
-        .hover(|d| d.bg(if current { theme::bg_selected() } else { theme::bg_hover() }))
-        .tooltip(ui::tip(theme::agent_name(conv.agent)))
-        .on_hover(cx.listener(move |this, hovered, _, cx| {
-            if *hovered {
-                this.set_hovered_conversation(Some(hover_id.clone()), cx);
-            } else if this.hovered_conversation.as_deref() == Some(leave_id.as_str()) {
-                this.set_hovered_conversation(None, cx);
-            }
-        }))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_conversation(pi, c.clone(), window, cx)
-        }))
-        .when(show_delete || summary_open, |d| {
-            d.child(
-                div()
-                    .id(("conv-summary-toggle", pi * 10_000 + ci))
-                    .absolute()
-                    .left(px(4.))
-                    .top_0()
-                    .bottom_0()
-                    .w(px(18.))
-                    .h_flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .text_color(theme::text_faint())
-                    .hover(|d| d.text_color(theme::text()))
-                    .tooltip(ui::tip("Fichiers modifiés"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_summary(&toggle_id, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(icon(if summary_open { "chevron-down" } else { "chevron-right" }).size_3()),
-            )
-        })
+        .gap_0p5()
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .when(show_delete, |d| d.pr(px(28.)))
-                .text_size(px(theme::TEXT_UI))
-                .text_color(if current { theme::text() } else { theme::text_muted() })
-                .child(conv.title.clone()),
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(if chosen.is_some() { theme::text() } else { theme::text_faint() })
+                .child(label),
         )
-        .child(
+        .children(chosen.map(|pi| {
             div()
                 .h_flex()
-                .items_center()
-                .gap_1p5()
-                .flex_none()
-                .when(show_delete, |d| d.pr(px(26.)))
-                .child(if state.awaiting {
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(theme::amber())
-                        .text_color(theme::amber())
-                        .text_size(px(theme::TEXT_TINY))
-                        .child("Valider")
-                        .into_any_element()
-                } else if state.busy {
-                    div()
-                        .size(px(10.))
-                        .child(Spinner::new().xsmall().color(theme::text_muted()))
-                        .into_any_element()
-                } else if state.failed {
-                    icon("circle-alert").size(px(12.)).text_color(theme::red()).into_any_element()
-                } else if state.unread {
-                    div().size(px(6.)).rounded_full().bg(theme::blue()).into_any_element()
-                } else {
-                    div().into_any_element()
-                })
-                .when(state.show_pane_badge, |d| {
-                    d.children(state.pane_badge.map(|n| {
-                        div()
-                            .font_family(theme::MONO)
-                            .text_size(px(theme::TEXT_TINY))
-                            .text_color(theme::text_faint())
-                            .child(n.to_string())
-                    }))
-                })
+                .child(project_menu(pi, cx))
+                .child(ui::icon_button("all-projects", "x", t("Voir tous les projets", "Show all projects")).on_click(cx.listener(move |this, _, _, cx| this.filter_project(pi, cx))))
+        }))
+}
+
+struct ChatRowState {
+    current: bool,
+    status: Status,
+    /// Finished while the user was elsewhere; opening the chat clears it.
+    unread: bool,
+    /// Its place in the split, when there is one.
+    pane_badge: Option<usize>,
+    /// Agents at work for it.
+    helpers: Vec<AgentKind>,
+}
+
+fn row_state(ws: &Workspace, conv: &ConversationSummary, chat_shown: bool, cx: &App) -> ChatRowState {
+    let pane = ws.panes.iter().position(|p| p.read(cx).session_id().as_ref() == Some(&conv.id));
+    ChatRowState {
+        current: chat_shown && pane == Some(ws.focused),
+        status: pane.map_or(Status::Empty, |i| ws.panes[i].read(cx).transcript.status),
+        unread: pane.is_some_and(|i| ws.is_unread(i)),
+        pane_badge: pane.filter(|i| ws.layout.count() > 1 && ws.layout.contains(*i)).map(|i| i + 1),
+        helpers: pane.map(|i| ws.helpers(i, cx)).unwrap_or_default(),
+    }
+}
+
+/// One conversation: its project and how it stands, its title, its branch and the mark of its agent.
+fn conversation_row(
+    ws: &Workspace,
+    pi: usize,
+    conv: &ConversationSummary,
+    state: ChatRowState,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let current = state.current;
+    let hovered = ws.hovered_conversation.as_deref() == Some(conv.id.as_str());
+    let summary_open = ws.summary_open.contains(&conv.id);
+    let project = &ws.projects[pi].project;
+    let id = SharedString::from(conv.id.clone());
+    let (hover_id, toggle_id, open) = (conv.id.clone(), conv.id.clone(), conv.clone());
+    let tag = |color: Hsla| div().flex_none().h_flex().items_center().gap_1().text_size(px(theme::TEXT_TINY)).text_color(color);
+    let status = match state.status {
+        Status::WaitingApproval => tag(theme::amber()).child(ui::dot(theme::amber(), 6.)).child(t("À valider", "To approve")),
+        Status::Error => tag(theme::red()).child(icon("circle-alert").size_3()).child(t("Erreur", "Error")),
+        Status::Working => tag(theme::blue()).child(div().size(px(10.)).child(Spinner::new().xsmall().color(theme::blue()))).child(t("En cours", "Working")),
+        _ if !state.helpers.is_empty() => tag(theme::blue()).child(ui::dot(theme::blue(), 6.)).child(t("Sous-agents", "Subagents")),
+        _ if state.unread => tag(theme::green()).child(icon("check").size_3()).child(t("Terminé", "Done")),
+        _ => tag(theme::text_faint()).child(relative_time(conv.updated_at_ms)),
+    };
+    let marks = if state.helpers.is_empty() {
+        div().flex_none().child(ui::agent_logo(conv.agent, 14.))
+    } else {
+        let mut kinds = vec![conv.agent];
+        kinds.extend(state.helpers);
+        ui::agent_stack(&kinds, 3, 18.)
+    };
+    let actions = div()
+        .h_flex()
+        .flex_none()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            ui::icon_button(SharedString::from(format!("files-{id}")), if summary_open { "chevron-down" } else { "chevron-right" }, t("Fichiers modifiés", "Changed files"))
+                .size(px(20.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_summary(&toggle_id, cx);
+                    cx.stop_propagation();
+                })),
+        )
+        .child(conversation_trash(pi, conv.clone(), cx));
+    let line = || div().w_full().h_flex().items_center().gap_1p5();
+    // Without a branch the mark goes at the end of the title.
+    let (end_of_title, last) = match &conv.branch {
+        None => (Some(marks), None),
+        Some(branch) => (
+            None,
+            Some(
+                line()
+                    .h(px(18.))
+                    .text_size(px(theme::TEXT_TINY))
+                    .text_color(theme::text_faint())
+                    .child(icon("git-branch").size_3().flex_none())
+                    .child(div().flex_1().min_w_0().truncate().child(crate::data::short_branch(branch)))
+                    .child(marks),
+            ),
+        ),
+    };
+    div()
+        .id(SharedString::from(format!("conv-{id}")))
+        .debug_selector(move || format!("conv-{id}"))
+        .v_flex()
+        .gap_px()
+        .px_2()
+        .py_1p5()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .cursor_pointer()
+        .when(current, |d| d.bg(theme::bg_selected()))
+        .when(!current, |d| d.hover(|d| d.bg(theme::bg_hover())))
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            if *hovered {
+                this.set_hovered_conversation(Some(hover_id.clone()), cx);
+            } else if this.hovered_conversation.as_ref() == Some(&hover_id) {
+                this.set_hovered_conversation(None, cx);
+            }
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| this.open_conversation(pi, open.clone(), window, cx)))
+        .child(
+            line()
+                .h(px(20.))
+                .child(crate::chat_pane::planet(project, 14.))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_TINY))
-                        .text_color(theme::text_faint())
-                        .child(relative_time(conv.updated_at_ms)),
-                ),
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child(project.name.clone()),
+                )
+                .children(state.pane_badge.map(|n| {
+                    div().font_family(theme::MONO).text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(n.to_string())
+                }))
+                .map(|d| if hovered { d.child(actions) } else { d.child(status) }),
         )
-        .when(show_delete, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .right(px(4.))
-                    .top_0()
-                    .bottom_0()
-                    .h_flex()
-                    .items_center()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(conversation_trash(pi, ci, conv.clone(), cx)),
-            )
-        })
+        .child(
+            line()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::TEXT_UI))
+                        .text_color(if current || state.unread { theme::text() } else { theme::text().opacity(0.85) })
+                        .child(crate::mention::plain(&conv.title)),
+                )
+                .children(end_of_title),
+        )
+        .children(last)
 }
 
 /// Unfolded under a conversation: one-line recap, then a mini table of the files the
@@ -862,8 +653,8 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
             .into_any_element()
     };
     let body = match &conv.summary {
-        None => note("Résumé indisponible"),
-        Some(s) if s.files.is_empty() => note("Aucun fichier modifié"),
+        None => note(t("Résumé indisponible", "Summary unavailable")),
+        Some(s) if s.files.is_empty() => note(t("Aucun fichier modifié", "No changed files")),
         Some(s) => {
             let (adds, dels) = summary::totals(&s.files);
             let (shown, hidden) = summary::visible_rows(&s.files, summary::MAX_ROWS);
@@ -890,7 +681,7 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
                                     .px_1p5()
                                     .text_size(px(theme::TEXT_TINY))
                                     .text_color(theme::text_faint())
-                                    .child(format!("+{hidden} autres")),
+                                    .child(tr!("+{hidden} autres", "+{hidden} more")),
                             )
                         }),
                 )
@@ -899,12 +690,12 @@ fn summary_panel(conv: &ConversationSummary) -> impl IntoElement {
                         .font_family(theme::MONO)
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child(format!("{} fichier{}  +{adds} -{dels}", s.files.len(), if s.files.len() > 1 { "s" } else { "" })),
+                        .child(tr!("{} fichier{}  +{adds} -{dels}", "{} file{}  +{adds} -{dels}", s.files.len(), if s.files.len() > 1 { "s" } else { "" })),
                 )
                 .into_any_element()
         }
     };
-    div().pl(px(CHAT_INDENT)).pr_2().pb_1p5().child(body)
+    div().px_2().pb_1p5().child(body)
 }
 
 fn file_row(f: &FileChange) -> impl IntoElement {
@@ -934,75 +725,18 @@ fn file_row(f: &FileChange) -> impl IntoElement {
 }
 
 /// Per-conversation trash button, matching the project trash icon ergonomics.
-fn conversation_trash(pi: usize, ci: usize, conv: ConversationSummary, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn conversation_trash(pi: usize, conv: ConversationSummary, cx: &mut Context<Workspace>) -> impl IntoElement {
     let this = cx.entity().downgrade();
-    Button::new(("conv-delete", pi * 10_000 + ci))
+    Button::new(SharedString::from(format!("conv-delete-{}", conv.id)))
         .ghost()
+        .xsmall()
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("trash"))
-        .tooltip("Supprimer la conversation")
+        .tooltip(t("Supprimer la conversation", "Delete chat"))
         .on_click(move |_, window, cx| {
             this.update(cx, |ws, cx| ws.delete_conversation(pi, conv.clone(), window, cx)).ok();
             cx.stop_propagation();
-        })
-}
-
-/// "Nouvelle conversation" row with an agent choice, targeting the focused pane and the selected project.
-fn new_chat_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let this = cx.entity().downgrade();
-    let selected = ws.selected;
-    let item = move |kind: AgentKind, this: WeakEntity<Workspace>| {
-        PopupMenuItem::new(format!("Conversation {}", theme::agent_name(kind)))
-            .disabled(selected.is_none())
-            .on_click(move |_, window, cx| {
-                if let Some(pi) = selected {
-                    this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
-                }
-            })
-    };
-    Button::new("new-chat")
-        .ghost()
-        .w_full()
-        .h(px(30.))
-        .px_0()
-        .child(action_row("square-pen").w_full().text_color(theme::text()).child("Nouvelle conversation"))
-        .dropdown_menu(move |menu, _, _| {
-            menu.item(item(AgentKind::Claude, this.clone())).item(item(AgentKind::Codex, this.clone()))
-        })
-}
-
-/// Per-project "+" : new conversation, Claude or Codex.
-fn new_chat_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let this = cx.entity().downgrade();
-    Button::new(("project-new", pi))
-        .ghost()
-        .rounded(px(theme::RADIUS_CONTROL))
-        .text_color(theme::text_muted())
-        .icon(icon("plus"))
-        .tooltip("Nouvelle conversation")
-        .dropdown_menu({
-            let this = this.clone();
-            move |menu, _, _| {
-                let mk = |kind: AgentKind| {
-                    let this = this.clone();
-                    PopupMenuItem::new(format!("Conversation {}", theme::agent_name(kind))).on_click(
-                        move |_, window, cx| {
-                            this.update(cx, |ws, cx| ws.new_session(pi, kind, window, cx)).ok();
-                        },
-                    )
-                };
-                menu.item(mk(AgentKind::Claude)).item(mk(AgentKind::Codex))
-            }
-        })
-        .on_open_change({
-            let this = this.clone();
-            move |open, _, cx| {
-                this.update(cx, |ws, cx| {
-                    ws.set_sidebar_menu_project((*open).then_some(pi), cx);
-                })
-                .ok();
-            }
         })
 }
 
@@ -1014,23 +748,14 @@ fn project_menu(pi: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
         .rounded(px(theme::RADIUS_CONTROL))
         .text_color(theme::text_muted())
         .icon(icon("trash"))
-        .tooltip("Retirer le projet")
+        .tooltip(t("Retirer le projet", "Remove project"))
         .dropdown_menu({
             let this = this.clone();
             move |menu, _, _| {
                 let this = this.clone();
-                menu.item(PopupMenuItem::new("Retirer de la liste").on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new(t("Retirer de la liste", "Remove from list")).on_click(move |_, _, cx| {
                     this.update(cx, |ws, cx| ws.remove_project(pi, cx)).ok();
                 }))
-            }
-        })
-        .on_open_change({
-            let this = this.clone();
-            move |open, _, cx| {
-                this.update(cx, |ws, cx| {
-                    ws.set_sidebar_menu_project((*open).then_some(pi), cx);
-                })
-                .ok();
             }
         })
 }
@@ -1042,11 +767,7 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn sidebar_row_metrics_and_usage_card_clearance() {
-        assert_eq!(PROJECT_ROW_H, 56.0);
-        assert_eq!(CHAT_ROW_H, 30.0);
-        assert_eq!(SEARCH_ROW_H, 30.0);
-        assert!(CHAT_ROW_H < PROJECT_ROW_H);
-        assert_eq!(avatar::AVATAR_SIZE, 38.0);
+        assert!(PLANET < PLANET_BUTTON && MASTER_PLANET < MASTER_ROW_H);
         assert!(usage::USAGE_CARD_BOTTOM > usage::footer_height() + SETTINGS_ROW_H + SETTINGS_MB);
     }
 }

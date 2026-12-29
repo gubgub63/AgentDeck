@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use agentdeck_core::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, CompletionItem, ContextUsage,
-    DEFAULT_CONTEXT_WINDOW,
+    ASK_TOOL, AgentEvent, ApprovalDecision, ApprovalRequest, CompletionItem, ContextUsage,
+    DEFAULT_CONTEXT_WINDOW, PLAN_TOOL, TaskItem, TaskState, questions,
 };
 
 use crate::{completions, usage};
@@ -42,6 +42,10 @@ pub struct Mapper {
     task_ids: HashMap<String, String>,
     /// Subagent ids that outlive the parent `tool_result` until `task_notification`.
     backgrounded: HashSet<String>,
+    /// The agent's task list, by task id.
+    tasks: Vec<(String, TaskItem)>,
+    /// `TaskCreate` calls whose result will give the task id: tool_use id → subject.
+    creating: HashMap<String, String>,
 }
 
 impl Mapper {
@@ -55,7 +59,68 @@ impl Mapper {
             last_prompt_tokens: None,
             task_ids: HashMap::new(),
             backgrounded: HashSet::new(),
+            tasks: vec![],
+            creating: HashMap::new(),
         }
+    }
+
+    fn tasks_event(&self) -> AgentEvent {
+        AgentEvent::Tasks { items: self.tasks.iter().map(|(_, t)| t.clone()).collect() }
+    }
+
+    /// Calls that only keep the agent's task list. `None` for any other tool.
+    fn task_tool(&mut self, id: &str, name: &str, input: &Value) -> Option<Vec<AgentEvent>> {
+        let text = |k: &str| input[k].as_str().unwrap_or_default().to_string();
+        match name {
+            "TodoWrite" => {
+                let todos = input["todos"].as_array().cloned().unwrap_or_default();
+                self.tasks = todos
+                    .iter()
+                    .map(|t| {
+                        let item = TaskItem {
+                            text: t["content"].as_str().unwrap_or_default().to_string(),
+                            state: TaskState::parse(t["status"].as_str().unwrap_or_default()),
+                        };
+                        (String::new(), item)
+                    })
+                    .collect();
+            }
+            "TaskCreate" => {
+                self.creating.insert(id.to_string(), text("subject"));
+                return Some(vec![]);
+            }
+            "TaskUpdate" => {
+                let task = text("taskId");
+                if input["status"] == "deleted" {
+                    self.tasks.retain(|(t, _)| *t != task);
+                } else if let Some((_, item)) = self.tasks.iter_mut().find(|(t, _)| *t == task) {
+                    if let Some(status) = input["status"].as_str() {
+                        item.state = TaskState::parse(status);
+                    }
+                    if let Some(subject) = input["subject"].as_str() {
+                        item.text = subject.to_string();
+                    }
+                }
+            }
+            "TaskList" | "TaskGet" => return Some(vec![]),
+            _ => return None,
+        }
+        Some(vec![self.tasks_event()])
+    }
+
+    /// The result of a `TaskCreate` names the new task: "Task #3 created successfully: ...".
+    fn task_created(&mut self, tool_use: &str, output: &str, is_error: bool) -> Option<AgentEvent> {
+        let subject = self.creating.remove(tool_use)?;
+        let id: String = output.split_once('#')?.1.chars().take_while(|c| c.is_alphanumeric()).collect();
+        if is_error || id.is_empty() {
+            return None;
+        }
+        // A new list starts once the previous one is done.
+        if self.tasks.iter().all(|(_, t)| t.state == TaskState::Done) {
+            self.tasks.clear();
+        }
+        self.tasks.push((id, TaskItem { text: subject, state: TaskState::Pending }));
+        Some(self.tasks_event())
     }
 
     pub fn map_line(&mut self, line: &str) -> Vec<AgentEvent> {
@@ -139,6 +204,12 @@ impl Mapper {
                         let id = b["id"].as_str().unwrap_or_default().to_string();
                         let name = b["name"].as_str().unwrap_or_default().to_string();
                         let input = b["input"].clone();
+                        if parent.is_none()
+                            && let Some(events) = self.task_tool(&id, &name, &input)
+                        {
+                            out.extend(events);
+                            continue;
+                        }
                         if parent.is_none() {
                             out.push(AgentEvent::ToolCall {
                                 id: id.clone(),
@@ -171,6 +242,9 @@ impl Mapper {
                     for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
                         let id = b["tool_use_id"].as_str().unwrap_or_default().to_string();
                         let is_error = b["is_error"].as_bool().unwrap_or(false);
+                        if let Some(event) = self.task_created(&id, &flatten_content(&b["content"]), is_error) {
+                            out.push(event);
+                        }
                         out.push(AgentEvent::ToolResult {
                             id: id.clone(),
                             output: flatten_content(&b["content"]),
@@ -192,7 +266,7 @@ impl Mapper {
                     let input = req["input"].clone();
                     let description = req["description"]
                         .as_str()
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && !matches!(tool.as_str(), ASK_TOOL | PLAN_TOOL))
                         .map(String::from)
                         .unwrap_or_else(|| summarize_input(&tool, &input));
                     let suggestions = req
@@ -472,6 +546,14 @@ fn subagent_meta(input: &Value) -> (String, String) {
 }
 
 fn summarize_input(tool: &str, input: &Value) -> String {
+    match tool {
+        ASK_TOOL => return questions(input).into_iter().next().map(|q| q.text).unwrap_or_default(),
+        PLAN_TOOL => return "Plan à valider".into(),
+        _ => {}
+    }
+    if let Some(summary) = agentdeck_core::browser_summary(tool, input).or_else(|| agentdeck_core::agents_summary(tool, input)) {
+        return summary;
+    }
     for key in [
         "command",
         "file_path",
@@ -563,6 +645,13 @@ pub fn approval_line(
                 r["updatedPermissions"] = s;
             }
             r
+        }
+        ApprovalDecision::Answer { answers } => {
+            let mut input = pending.map(|p| p.input.clone()).unwrap_or_else(|| json!({}));
+            let answers: serde_json::Map<String, Value> =
+                answers.iter().map(|(q, a)| (q.clone(), json!(a.join(", ")))).collect();
+            input["answers"] = Value::Object(answers);
+            json!({"behavior": "allow", "updatedInput": input})
         }
         ApprovalDecision::Deny { message } => json!({
             "behavior": "deny",
@@ -878,6 +967,36 @@ mod tests {
             "../../../docs/fixtures/claude-text-turn.jsonl"
         ));
         assert!(evs.iter().any(|e| matches!(e, AgentEvent::Usage(_))));
+    }
+
+    #[test]
+    fn answers_go_back_under_their_question() {
+        let p = Pending { input: json!({"questions": [{"question": "Où ?"}]}), suggestions: None };
+        let answer = ApprovalDecision::Answer { answers: vec![("Où ?".into(), vec!["Ici".into(), "Là".into()])] };
+        let v: Value = serde_json::from_str(&approval_line("r1", &answer, Some(&p))).unwrap();
+        let r = &v["response"]["response"];
+        assert_eq!(r["behavior"], "allow");
+        assert_eq!(r["updatedInput"]["answers"]["Où ?"], "Ici, Là");
+        assert_eq!(r["updatedInput"]["questions"][0]["question"], "Où ?");
+        for level in [crate::PermissionLevel::AllowAll, crate::PermissionLevel::AcceptEdits] {
+            assert!([ASK_TOOL, PLAN_TOOL].iter().all(|tool| !crate::should_auto_approve(level, tool, &Value::Null)));
+        }
+    }
+
+    #[test]
+    fn task_tools_keep_one_list() {
+        let mut m = Mapper::new(PendingMap::default());
+        let mut call = |line: Value| m.map_line(&line.to_string());
+        let used = |id: &str, name: &str, input: Value| json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}});
+        let done = |id: &str, text: &str| json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":text}]}});
+        let list = |evs: Vec<AgentEvent>| evs.into_iter().find_map(|e| if let AgentEvent::Tasks { items } = e { Some(items) } else { None });
+        assert!(call(used("a", "TaskCreate", json!({"subject": "Lire"}))).is_empty());
+        let items = list(call(done("a", "Task #1 created successfully: Lire"))).unwrap();
+        assert_eq!(items, [TaskItem { text: "Lire".into(), state: TaskState::Pending }]);
+        let items = list(call(used("b", "TaskUpdate", json!({"taskId": "1", "status": "in_progress"})))).unwrap();
+        assert_eq!(items[0].state, TaskState::Active);
+        let items = list(call(used("c", "TodoWrite", json!({"todos": [{"content": "x", "status": "completed"}, {"content": "y", "status": "pending"}]})))).unwrap();
+        assert_eq!(items.iter().map(|t| t.state).collect::<Vec<_>>(), [TaskState::Done, TaskState::Pending]);
     }
 
     #[test]

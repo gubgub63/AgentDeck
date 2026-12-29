@@ -10,13 +10,14 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use agentdeck_core::{
-    AgentBackend, AgentEvent, AgentKind, ApprovalDecision, Command, PermissionLevel, SessionConfig,
-    SessionHandle,
+    ASK_TOOL, AgentBackend, AgentEvent, AgentKind, ApprovalDecision, Command, PLAN_TOOL, PermissionLevel, SessionConfig,
+    SessionHandle, ToolServer, agents_tool, browser_call_is_free,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as Proc;
 use tokio::sync::mpsc;
 
+pub use parse::base64_encode;
 use parse::{Mapper, PendingMap};
 
 #[derive(Debug, Default)]
@@ -65,7 +66,15 @@ fn permission_mode(p: PermissionLevel) -> &'static str {
 
 /// Whether a `can_use_tool` request for `tool` is already covered by the current mode,
 /// so it can be answered without asking the user.
-pub fn should_auto_approve(level: PermissionLevel, tool: &str) -> bool {
+/// A question or a plan is for the user to answer, whatever the mode.
+pub fn should_auto_approve(level: PermissionLevel, tool: &str, input: &serde_json::Value) -> bool {
+    if matches!(tool, ASK_TOOL | PLAN_TOOL) {
+        return false;
+    }
+    // An agent it calls gets no more rights than this one has.
+    if browser_call_is_free(tool, input) || agents_tool(tool).is_some() {
+        return true;
+    }
     match level {
         PermissionLevel::AllowAll => true,
         PermissionLevel::AcceptEdits => {
@@ -73,6 +82,19 @@ pub fn should_auto_approve(level: PermissionLevel, tool: &str) -> bool {
         }
         PermissionLevel::Ask | PermissionLevel::Plan => false,
     }
+}
+
+/// The servers as `--mcp-config` takes them. The user's own servers stay on.
+fn mcp_config(servers: &[ToolServer]) -> String {
+    let servers: serde_json::Map<String, serde_json::Value> = servers
+        .iter()
+        .map(|s| {
+            let env: serde_json::Map<String, serde_json::Value> =
+                s.env.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
+            (s.name.clone(), serde_json::json!({"type": "stdio", "command": s.command, "args": s.args, "env": env}))
+        })
+        .collect();
+    serde_json::json!({ "mcpServers": servers }).to_string()
 }
 
 /// Command-line arguments for `claude` (exposed for tests).
@@ -97,6 +119,9 @@ fn build_args(config: &SessionConfig) -> Vec<String> {
     }
     if let Some(e) = &config.effort {
         a.extend(["--effort".into(), e.clone()]);
+    }
+    if !config.tool_servers.is_empty() {
+        a.extend(["--mcp-config".into(), mcp_config(&config.tool_servers)]);
     }
     if let Some(r) = &config.resume {
         a.extend(["--resume".into(), r.clone()]);
@@ -255,7 +280,7 @@ impl AgentBackend for ClaudeBackend {
                     Ok(Some(l)) => {
                         for ev in mapper.map_line(&l) {
                             if let AgentEvent::ApprovalRequested(req) = &ev
-                                && should_auto_approve(*current_perm.lock().unwrap(), &req.tool)
+                                && should_auto_approve(*current_perm.lock().unwrap(), &req.tool, &req.input)
                                 && let Some(tx) = cmd_auto.upgrade()
                                 && tx
                                     .send(Command::Approve {
@@ -392,16 +417,43 @@ mod tests {
     fn dynamic_permission_auto_approves_edits_and_allow_all() {
         use PermissionLevel::*;
         for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
-            assert!(!should_auto_approve(Ask, tool));
-            assert!(!should_auto_approve(Plan, tool));
+            assert!(!should_auto_approve(Ask, tool, &serde_json::Value::Null));
+            assert!(!should_auto_approve(Plan, tool, &serde_json::Value::Null));
         }
         for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
-            assert!(should_auto_approve(AcceptEdits, tool));
+            assert!(should_auto_approve(AcceptEdits, tool, &serde_json::Value::Null));
         }
-        assert!(!should_auto_approve(AcceptEdits, "Bash"));
-        assert!(should_auto_approve(AllowAll, "Bash"));
-        assert!(should_auto_approve(AllowAll, "Edit"));
+        assert!(!should_auto_approve(AcceptEdits, "Bash", &serde_json::Value::Null));
+        assert!(should_auto_approve(AllowAll, "Bash", &serde_json::Value::Null));
+        assert!(should_auto_approve(AllowAll, "Edit", &serde_json::Value::Null));
         assert_eq!(permission_mode(AllowAll), "bypassPermissions");
+    }
+
+    #[test]
+    fn the_browser_only_asks_for_what_acts_on_a_page() {
+        let allowed = |tool: &str, input| should_auto_approve(PermissionLevel::Ask, tool, &input);
+        let none = serde_json::Value::Null;
+        assert!(allowed("mcp__agentdeck_browser__read", none.clone()));
+        assert!(allowed("mcp__agentdeck_browser__open", serde_json::json!({"url": "http://localhost:3000/a"})));
+        assert!(!allowed("mcp__agentdeck_browser__open", serde_json::json!({"url": "https://example.com"})));
+        assert!(!allowed("mcp__agentdeck_browser__open", serde_json::json!({"url": "http://localhost@example.com"})));
+        assert!(!allowed("mcp__agentdeck_browser__click", none.clone()));
+        assert!(!allowed("mcp__agentdeck_browser__evaluate", none.clone()));
+        assert!(!allowed("mcp__other__read", none));
+
+        let mut c = SessionConfig::new("/tmp");
+        assert!(!build_args(&c).join(" ").contains("--mcp-config"));
+        c.tool_servers.push(ToolServer {
+            name: "agentdeck_browser".into(),
+            command: "/a b/agentdeck".into(),
+            args: vec!["browser-mcp".into()],
+            env: vec![("K".into(), "v".into())],
+        });
+        let args = build_args(&c);
+        let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert_eq!(v["mcpServers"]["agentdeck_browser"]["command"], "/a b/agentdeck");
+        assert_eq!(v["mcpServers"]["agentdeck_browser"]["env"]["K"], "v");
     }
 
     #[test]

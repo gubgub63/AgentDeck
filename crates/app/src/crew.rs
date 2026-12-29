@@ -1,6 +1,7 @@
 //! The Master's crew as data: who is there, what each agent is doing right now, and what it did
 //! so far. Pure derivation from panes and jobs; `crew_view` draws it.
 
+use crate::i18n::t;
 use std::collections::HashSet;
 
 use agentdeck_core::AgentKind;
@@ -11,8 +12,8 @@ use crate::attention::AttentionState;
 use crate::avatar::{self, AvatarKind};
 use crate::master;
 use crate::master_jobs::{Job, JobId, JobState};
-use crate::messages::tool_icon;
-use crate::session::{Item, SubagentStatus};
+use crate::messages::{tool_icon, tool_target, tool_verb};
+use crate::session::{one_line, ApprovalState, Item, SubagentStatus, ToolState};
 use crate::theme;
 use crate::working::phase_color;
 use crate::workspace::Workspace;
@@ -21,6 +22,8 @@ use crate::workspace::Workspace;
 pub const STAGE_MAX: usize = 8;
 /// Steps kept in the ribbon of an agent.
 pub const RIBBON: usize = 48;
+/// Steps listed in the progress of an agent.
+pub const STEPS: usize = 40;
 
 /// Identity of a member, stable while it is on screen.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -84,20 +87,20 @@ impl Mood {
     /// One or two words, for the stage.
     pub fn short(self) -> &'static str {
         match self {
-            Mood::Queued => "En file",
-            Mood::Starting => "Démarre",
-            Mood::Live(Phase::Thinking) => "Réfléchit",
-            Mood::Live(Phase::Reading) => "Lit",
-            Mood::Live(Phase::Coding) => "Code",
-            Mood::Live(Phase::Writing) => "Écrit",
-            Mood::Live(_) => "Exécute",
-            Mood::Checking => "Vérifie",
-            Mood::Waiting => "À valider",
-            Mood::Review => "À fusionner",
-            Mood::Done => "Terminé",
-            Mood::Failed => "Échec",
-            Mood::Stopped => "Arrêté",
-            Mood::Idle => "Disponible",
+            Mood::Queued => t("En file", "Queued"),
+            Mood::Starting => t("Démarre", "Starting"),
+            Mood::Live(Phase::Thinking) => t("Réfléchit", "Thinking"),
+            Mood::Live(Phase::Reading) => t("Lit", "Reading"),
+            Mood::Live(Phase::Coding) => t("Code", "Coding"),
+            Mood::Live(Phase::Writing) => t("Écrit", "Writing"),
+            Mood::Live(_) => t("Exécute", "Running"),
+            Mood::Checking => t("Vérifie", "Verifying"),
+            Mood::Waiting => t("À valider", "To approve"),
+            Mood::Review => t("À fusionner", "To merge"),
+            Mood::Done => t("Terminé", "Done"),
+            Mood::Failed => t("Échec", "Failed"),
+            Mood::Stopped => t("Arrêté", "Stopped"),
+            Mood::Idle => t("Disponible", "Available"),
         }
     }
 
@@ -184,11 +187,52 @@ pub fn work(items: &[Item]) -> Work {
     out
 }
 
+/// One thing an agent did or is doing, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub icon: &'static str,
+    pub text: String,
+    pub delta: Option<(u32, u32)>,
+    pub running: bool,
+    pub failed: bool,
+}
+
+/// The latest steps of an agent, newest first.
+pub fn steps(items: &[Item]) -> Vec<Step> {
+    let step = |icon, text: &str| Step { icon, text: one_line(text, 160), delta: None, running: false, failed: false };
+    items
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            Item::Tool { name, summary, state, delta, .. } => {
+                let (icon, running) = (tool_icon(name), *state == ToolState::Running);
+                let verb = tool_verb(icon, running).unwrap_or(name);
+                let text = format!("{verb} {}", tool_target(icon, summary));
+                Some(Step { delta: *delta, running, failed: *state == ToolState::Failed, ..step(icon, &text) })
+            }
+            Item::Assistant(text) if !text.trim().is_empty() => Some(step("message-square", text)),
+            Item::Approval { tool, description, state: ApprovalState::Pending, .. } => {
+                Some(Step { running: true, ..step("shield-alert", &tr!("Demande {tool} : {description}", "Wants {tool}: {description}")) })
+            }
+            Item::Error(text) => Some(Step { failed: true, ..step("circle-alert", text) }),
+            _ => None,
+        })
+        .take(STEPS)
+        .collect()
+}
+
 /// Steps of a delegated job and how many are behind it: `(labels, done)`.
 pub fn track(job: &Job) -> (&'static [&'static str], usize) {
     const ISOLATED: &[&str] = &["Lancé", "Travail", "Vérifié", "Fusionné"];
     const DIRECT: &[&str] = &["Lancé", "Travail", "Livré"];
-    let steps = if job.brief.isolated { ISOLATED } else { DIRECT };
+    const ISOLATED_EN: &[&str] = &["Launched", "Work", "Verified", "Merged"];
+    const DIRECT_EN: &[&str] = &["Launched", "Work", "Delivered"];
+    let steps = match (job.brief.isolated, crate::i18n::is_en()) {
+        (true, false) => ISOLATED,
+        (false, false) => DIRECT,
+        (true, true) => ISOLATED_EN,
+        (false, true) => DIRECT_EN,
+    };
     let done = match &job.state {
         JobState::Queued => 0,
         JobState::Starting | JobState::Running => 1,
@@ -245,8 +289,8 @@ fn cat_of_project(path: &std::path::Path, name: &str) -> AvatarKind {
 fn member_of_job(job: &Job) -> Member {
     let state = AttentionState::Idle;
     let label = match &job.state {
-        JobState::Queued => "Attend son tour".into(),
-        JobState::Starting => "Prépare son dossier…".into(),
+        JobState::Queued => t("Attend son tour", "Waiting its turn").into(),
+        JobState::Starting => t("Prépare son dossier…", "Preparing its folder…").into(),
         other => master::capitalize(&other.label()),
     };
     Member {
@@ -383,6 +427,23 @@ mod tests {
         let w = work(&items);
         assert_eq!(w.ribbon.len(), RIBBON);
         assert!(w.ribbon.iter().all(|p| *p == Phase::Running));
+    }
+
+    #[test]
+    fn steps_are_told_newest_first() {
+        let mut items = vec![
+            Item::User("Corrige la connexion".into()),
+            tool("Read", "src/a.rs", None),
+            tool("Edit", "src/a.rs", Some((10, 2))),
+            Item::Assistant("Fini.\nTout passe.".into()),
+            Item::Tool { id: "t".into(), name: "Bash".into(), summary: "cargo test".into(), state: ToolState::Running, output: None, delta: None },
+        ];
+        let told = steps(&items);
+        assert_eq!(told.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["Exécute cargo test", "Fini. Tout passe.", "Modifié a.rs", "Lu a.rs"]);
+        assert!(told[0].running && !told[1].running);
+        assert_eq!(told[2].delta, Some((10, 2)));
+        items.extend((0..STEPS).map(|_| tool("Bash", "ls", None)));
+        assert_eq!(steps(&items).len(), STEPS);
     }
 
     #[test]

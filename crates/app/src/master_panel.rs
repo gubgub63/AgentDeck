@@ -3,11 +3,11 @@
 //! Local first: routing, briefings, voice in and voice out never reach a model.
 //! Only open requests make one `claude -p` call, on the model the user picked.
 
+use crate::i18n::t;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use agentdeck_core::PermissionLevel;
-use gpui_kit::component::input::Textarea;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,8 +19,8 @@ use crate::attention::AttentionState;
 use crate::avatar::{self, AvatarCue, AvatarKind};
 use crate::call::{CallInput, CallPhase, CallSession, Speaker, Turn};
 use crate::call_audio::CallAudio;
-use crate::crew::{self, Who};
-use crate::crew_view::{self, gold, ink, on_gold, tinted};
+use crate::crew::{self, Mood, Who};
+use crate::crew_view::{self, ink, mix, tone};
 use crate::master_call::{Ask, CallVoice};
 use crate::master::{self, AgentLine, CallHandle, CallOutcome, MasterAction, Route};
 use crate::master_jobs::{Board, Job, JobId, JobState};
@@ -50,10 +50,10 @@ pub enum MasterStatus {
 impl MasterStatus {
     pub fn label(self) -> &'static str {
         match self {
-            MasterStatus::Ready => "Prêt",
-            MasterStatus::Listening => "À l'écoute",
-            MasterStatus::Thinking => "Réfléchit",
-            MasterStatus::Speaking => "Parle",
+            MasterStatus::Ready => t("Prêt", "Ready"),
+            MasterStatus::Listening => t("À l'écoute", "Listening"),
+            MasterStatus::Thinking => t("Réfléchit", "Thinking"),
+            MasterStatus::Speaking => t("Parle", "Speaking"),
         }
     }
 }
@@ -125,8 +125,6 @@ pub struct MasterState {
     pub transcript_open: bool,
     pub blocked: Option<String>,
     pub popover_open: bool,
-    /// The settings were opened from the message field: they show above it, not under the header.
-    popover_low: bool,
     /// Panes the Master launched or messaged: it follows and announces them.
     pub followed: HashSet<usize>,
     /// The agent last launched, written to or heard from: who "dis-lui" is about.
@@ -161,9 +159,8 @@ pub struct MasterState {
     /// Formatted text of the replies and agent messages, by feed index (items are only ever added).
     texts: HashMap<usize, Entity<TextViewState>>,
     pub(crate) drawer_scroll: ScrollHandle,
-    /// Agent whose card is unfolded in the crew panel.
+    /// Agent whose progress the crew panel shows; its card during a call.
     pub(crate) crew_open: Option<Who>,
-    pub(crate) crew_scroll: ScrollHandle,
     /// The user put the crew panel away.
     crew_hidden: bool,
     /// Items from here on arrived while the page was open: they slide in.
@@ -368,7 +365,7 @@ impl Workspace {
                 {
                     *state = ProposalState::Cancelled;
                 }
-                self.master_say_local("D'accord, j'annule.".into(), speak, window, cx);
+                self.master_say_local(t("D'accord, j'annule.", "Okay, cancelled.").into(), speak, window, cx);
             }
             Route::Approve(target) | Route::Deny(target) => {
                 let allow = matches!(route, Route::Approve(_));
@@ -376,7 +373,7 @@ impl Workspace {
                 self.master_say_local(reply, speak, window, cx);
             }
             Route::HangUp if self.master.in_call() => self.hangup_master_call(window, cx),
-            Route::HangUp => self.master_say_local("Aucun appel en cours.".into(), speak, window, cx),
+            Route::HangUp => self.master_say_local(t("Aucun appel en cours.", "No call in progress.").into(), speak, window, cx),
             Route::Status => {
                 let waiting = self.master.board.waiting();
                 let mut reply = master::status_briefing(&agents, &waiting);
@@ -384,13 +381,13 @@ impl Workspace {
                     && waiting.is_empty()
                     && let Some(last) = self.master.memory.done.last()
                 {
-                    reply.push_str(&format!(" Dernier travail : {}", last.text));
+                    reply.push_str(&tr!(" Dernier travail : {}", " Last task: {}", last.text));
                 }
                 self.master_say_local(reply, speak, window, cx);
             }
             Route::Stop(pane) => {
                 let reply = match self.master_stop_pane(pane, cx) {
-                    Ok(()) => format!("J'ai arrêté l'agent {}.", pane + 1),
+                    Ok(()) => tr!("J'ai arrêté l'agent {}.", "I stopped agent {}.", pane + 1),
                     Err(e) => e,
                 };
                 self.master_pump(window, cx);
@@ -398,15 +395,15 @@ impl Workspace {
             }
             Route::StopAll => {
                 let reply = match self.master_stop_all(window, cx) {
-                    0 => "Rien n'est en cours.".into(),
-                    1 => "C'est arrêté.".into(),
-                    n => format!("J'ai arrêté les {n} tâches."),
+                    0 => t("Rien n'est en cours.", "Nothing is running.").into(),
+                    1 => t("C'est arrêté.", "Stopped.").into(),
+                    n => tr!("J'ai arrêté les {n} tâches.", "I stopped {n} tasks."),
                 };
                 self.master_say_local(reply, speak, window, cx);
             }
             Route::Merge(pane) => {
                 let reply = match self.master_merge_pane(pane, window, cx) {
-                    Ok(_) => "Je vérifie, puis je fusionne.".into(),
+                    Ok(_) => t("Je vérifie, puis je fusionne.", "I'll verify, then merge.").into(),
                     Err(e) => e,
                 };
                 self.master_say_local(reply, speak, window, cx);
@@ -415,10 +412,10 @@ impl Workspace {
                 let reply = match self.master_send_to_pane(pane, text, false, cx) {
                     Ok(waits) => {
                         let line = agents.iter().find(|a| a.pane == pane);
-                        let who = line.map(master::spoken_name).unwrap_or_else(|| format!("l'agent {}", pane + 1));
+                        let who = line.map(master::spoken_name).unwrap_or_else(|| tr!("l'agent {}", "agent {}", pane + 1));
                         match waits {
-                            false => format!("Transmis à {who}."),
-                            true => format!("{} est occupé, je lui transmets dès qu'il a fini.", master::capitalize(&who)),
+                            false => tr!("Transmis à {who}.", "Sent to {who}."),
+                            true => tr!("{} est occupé, je lui transmets dès qu'il a fini.", "{} is busy, I'll pass it on as soon as it's done.", master::capitalize(&who)),
                         }
                     }
                     Err(e) => e,
@@ -436,17 +433,20 @@ impl Workspace {
     fn master_decide(&mut self, target: Option<usize>, allow: bool, spoken: bool, agents: &[AgentLine], cx: &mut Context<Self>) -> String {
         let Some(pane) = master::approval_target(target, agents) else {
             return if agents.iter().filter(|a| a.state == AttentionState::NeedsApproval).count() > 1 {
-                "Plusieurs agents attendent. Dis lequel, par exemple « autorise l'agent 2 ».".into()
+                t("Plusieurs agents attendent. Dis lequel, par exemple « autorise l'agent 2 ».", "Several agents are waiting. Say which one, for example “approve agent 2”.").into()
             } else {
-                "Aucune demande en attente.".into()
+                t("Aucune demande en attente.", "No pending request.").into()
             };
         };
+        if allow && self.panes[pane].read(cx).pending_questions().is_some() {
+            return tr!("L'agent {} te pose une question. Réponds dans sa conversation.", "Agent {} is asking you a question. Answer in its chat.", pane + 1);
+        }
         let tool = agents.iter().find(|a| a.pane == pane).and_then(|a| a.approval_tool.clone()).unwrap_or_default();
         if allow && spoken && !master::voice_approvable(&tool) {
-            return format!("{tool} se valide au clic, sur la carte de l'agent {}.", pane + 1);
+            return tr!("{tool} se valide au clic, sur la carte de l'agent {}.", "{tool} has to be approved by clicking, on agent {}'s card.", pane + 1);
         }
         self.decide_approval(pane, allow, cx);
-        if allow { format!("C'est autorisé pour l'agent {}.", pane + 1) } else { format!("Refusé pour l'agent {}.", pane + 1) }
+        if allow { tr!("C'est autorisé pour l'agent {}.", "Allowed for agent {}.", pane + 1) } else { tr!("Refusé pour l'agent {}.", "Denied for agent {}.", pane + 1) }
     }
 
     /// Answer without a model. The Master talks during a call only; elsewhere it writes.
@@ -464,8 +464,7 @@ impl Workspace {
         let s = settings::current();
         let spent = settings::master_tokens_today(&today);
         if s.master_daily_cap > 0 && spent >= s.master_daily_cap {
-            let msg = format!(
-                "Plafond du jour atteint ({} tokens). J'exécute encore les ordres directs : « dis à l'agent 2… », « autorise », « fais le point ».",
+            let msg = tr!("Plafond du jour atteint ({} tokens). J'exécute encore les ordres directs : « dis à l'agent 2… », « autorise », « fais le point ».", "Daily cap reached ({} tokens). I still run direct orders: “tell agent 2 to…”, “approve”, “status”.",
                 master::tokens_label(s.master_daily_cap)
             );
             self.master_say_local(msg, speak, window, cx);
@@ -580,7 +579,7 @@ impl Workspace {
         let out = match result {
             Ok(out) => out,
             Err(e) => {
-                self.master_push(FeedItem::Error(e), cx);
+                self.master_push(FeedItem::Error(crate::i18n::relocalize(&e)), cx);
                 self.master_resume_listening(window, cx);
                 return;
             }
@@ -653,7 +652,7 @@ impl Workspace {
         *state = ProposalState::Done;
         let actions = actions.clone();
         let (_, problems) = self.master_execute(actions, window, cx);
-        let reply = if problems.is_empty() { "C'est parti.".into() } else { problems.join(" ") };
+        let reply = if problems.is_empty() { t("C'est parti.", "On it.").into() } else { problems.join(" ") };
         self.master_say_local(reply, speak, window, cx);
     }
 
@@ -758,7 +757,7 @@ impl Workspace {
                 .detach();
             }
             Err(e) => {
-                self.master_push(FeedItem::Error(format!("Voix indisponible : {e}")), cx);
+                self.master_push(FeedItem::Error(tr!("Voix indisponible : {e}", "Voice unavailable: {e}")), cx);
                 self.master_resume_listening(window, cx);
             }
         }
@@ -806,7 +805,7 @@ impl Workspace {
     pub fn master_preview_voice(&mut self, name: String, cx: &mut Context<Self>) {
         self.master_stop_speaking(cx);
         let speed = settings::current().master_speed;
-        if let Ok(u) = voice::Utterance::start("Bonjour, je suis ton Master. Je lance et je suis tes agents.", Some(&name), speed) {
+        if let Ok(u) = voice::Utterance::start(t("Bonjour, je suis ton Master. Je lance et je suis tes agents.", "Hi, I'm your Master. I launch and track your agents."), Some(&name), speed) {
             self.master.preview = Some(u);
         }
     }
@@ -855,21 +854,12 @@ impl Workspace {
 
 // ---- rendering --------------------------------------------------------------------------
 
-fn status_color(status: MasterStatus) -> Hsla {
-    match status {
-        MasterStatus::Ready => gold(),
-        MasterStatus::Listening => theme::red(),
-        MasterStatus::Thinking => theme::violet(),
-        MasterStatus::Speaking => theme::cyan(),
-    }
-}
-
 /// "Eddy · 1,25x" for the header chip.
 pub fn voice_chip_label() -> String {
     let s = settings::current();
     let name = voice::resolve(s.master_voice.as_deref(), voice::installed())
         .map(|v| v.short_name())
-        .unwrap_or_else(|| "Voix système".into());
+        .unwrap_or_else(|| t("Voix système", "System voice").into());
     format!("{name} · {}", voice::speed_label(s.master_speed))
 }
 
@@ -880,27 +870,11 @@ fn duration_label(ms: u64) -> String {
 
 /// Model, voice and cap, over the page.
 fn settings_popover(cx: &mut Context<Workspace>) -> Stateful<Div> {
-    popover_card(cx).absolute().top(px(theme::TOPBAR_H - 2.)).right(px(12.))
-}
-
-/// The same settings, right above the message field and lined up with it.
-fn settings_above_composer(cx: &mut Context<Workspace>) -> impl IntoElement {
-    div().absolute().inset_0().v_flex().items_center().px_4().child(
-        div()
-            .w_full()
-            .max_w(px(theme::CONTENT_MAX_W))
-            .flex_1()
-            .min_h_0()
-            .v_flex()
-            .justify_end()
-            .items_start()
-            .child(popover_card(cx)),
-    )
-}
-
-fn popover_card(cx: &mut Context<Workspace>) -> Stateful<Div> {
     div()
         .id("master-popover")
+        .absolute()
+        .top(px(theme::TOPBAR_H - 2.))
+        .right(px(12.))
         .w(px(360.))
         .max_h(px(560.))
         .overflow_y_scroll()
@@ -945,7 +919,45 @@ fn signature() -> Div {
         .gap_1p5()
         .pb_1p5()
         .child(avatar::render_at(AVATAR_KIND, avatar::AvatarPose::default(), AvatarCue::None, 22.))
-        .child(div().text_size(px(theme::TEXT_SMALL)).font_weight(FontWeight::MEDIUM).text_color(ink(gold())).child("Master"))
+        .child(div().text_size(px(theme::TEXT_SMALL)).font_weight(FontWeight::MEDIUM).text_color(theme::text_muted()).child("Master"))
+}
+
+/// What the Master is doing right now, above the message field.
+fn activity_row(status: MasterStatus) -> Option<impl IntoElement> {
+    let phase = match status {
+        MasterStatus::Thinking => Phase::Thinking,
+        MasterStatus::Speaking => Phase::Writing,
+        MasterStatus::Ready | MasterStatus::Listening => return None,
+    };
+    let face = move |t: f32| avatar::render_at(AVATAR_KIND, crate::working::face_pose(phase, t), AvatarCue::None, 22.);
+    Some(
+        div().w_full().flex_none().h_flex().justify_center().child(
+            div()
+                .w_full()
+                .max_w(px(theme::CONTENT_MAX_W))
+                .px_6()
+                .pb_2()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(div().flex_none().size(px(22.)).with_animation(
+                    "master-face",
+                    Animation::new(crate::working::cycle(phase)).repeat().with_max_fps(30.),
+                    move |el, t| el.child(face(t)),
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SMALL))
+                        .text_color(theme::text_muted())
+                        .child(format!("{}…", status.label()))
+                        .with_animation(
+                            "master-doing",
+                            Animation::new(Duration::from_millis(1_600)).repeat().with_max_fps(30.).with_easing(pulsating_between(0.55, 1.0)),
+                            |el, a| el.opacity(a),
+                        ),
+                ),
+        ),
+    )
 }
 
 /// Distance from the end under which a new item still scrolls into view.
@@ -973,34 +985,12 @@ fn gap_above(prev: Option<&FeedItem>, item: &FeedItem) -> f32 {
 
 /// Back to the latest items, over the bottom of the feed.
 fn latest_button(unseen: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
-    div().absolute().bottom(px(10.)).left_0().right_0().h_flex().justify_center().child(
-        div()
-            .id("master-latest")
-            .debug_selector(|| "master-latest".into())
-            .occlude()
-            .h(px(30.))
-            .pl_2p5()
-            .pr_3()
-            .rounded_full()
-            .h_flex()
-            .items_center()
-            .gap_1p5()
-            .cursor_pointer()
-            .bg(theme::bg_raised())
-            .border_1()
-            .border_color(theme::border_strong())
-            .shadow_md()
-            .text_size(px(theme::TEXT_SMALL))
-            .text_color(if unseen { theme::text() } else { theme::text_muted() })
-            .hover(|d| d.text_color(theme::text()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.master.away = false;
-                this.master.unseen = false;
-                cx.notify();
-            }))
-            .child(icon("arrow-down").size_3p5())
-            .child(if unseen { "Nouveaux messages" } else { "Derniers messages" }),
-    )
+    let label = if unseen { t("Nouveaux messages", "New messages") } else { t("Derniers messages", "Latest messages") };
+    ui::to_latest("master-latest", label, unseen).on_click(cx.listener(|this, _, _, cx| {
+        this.master.away = false;
+        this.master.unseen = false;
+        cx.notify();
+    }))
 }
 
 pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> AnyElement {
@@ -1053,39 +1043,16 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
         .window_control_area(WindowControlArea::Drag)
         .when(!ws.sidebar_visible, |d| {
             d.pl(px(78.)).child(
-                ui::icon_button("master-show-sidebar", "panel-left", "Afficher la barre latérale  ⌘B")
+                ui::icon_button("master-show-sidebar", "panel-left", t("Afficher la barre latérale  ⌘B", "Show sidebar  ⌘B"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
         })
-        .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Master"))
-                // At rest there is nothing to say: the pill only shows an activity.
-                .when(m.status != MasterStatus::Ready, |d| {
-                    d.child(
-                        div()
-                            .h(px(20.))
-                            .px_2()
-                            .rounded_full()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .bg(status_color(m.status).opacity(0.14))
-                            .text_size(px(theme::TEXT_SMALL))
-                            .text_color(ink(status_color(m.status)))
-                            .child(ui::dot(status_color(m.status), 6.))
-                            .child(m.status.label()),
-                    )
-                }),
-        )
+        .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Master"))
         .child(div().flex_1())
         .child(
             div()
                 .id("master-tokens")
-                .tooltip(ui::tip("Tokens du Master aujourd'hui. Les ordres directs, les résumés et la voix n'en consomment pas."))
+                .tooltip(ui::tip(t("Tokens du Master aujourd'hui. Les ordres directs, les résumés et la voix n'en consomment pas.", "Master tokens today. Direct orders, summaries and voice use none.")))
                 .h_flex()
                 .items_center()
                 .gap_1()
@@ -1103,11 +1070,10 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
             ui::pill_button("master-voice-chip", m.popover_open)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.master.popover_open = !this.master.popover_open;
-                    this.master.popover_low = false;
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .tooltip(ui::tip("Réglages du Master"))
+                .tooltip(ui::tip(t("Réglages du Master", "Master settings")))
                 .child(icon("audio-lines").size_3p5())
                 .child(voice_chip_label())
                 .child(div().text_color(theme::text_faint()).child("·"))
@@ -1115,11 +1081,11 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
                 .child(icon("chevron-down").size_3()),
         )
         .when(!members.is_empty() && wide, |d| {
-            let label = if m.crew_hidden { "Afficher l'équipe" } else { "Masquer l'équipe" };
+            let label = if m.crew_hidden { t("Afficher les agents", "Show agents") } else { t("Masquer les agents", "Hide agents") };
             d.child(
                 ui::icon_button("master-crew", "users", label)
                     .debug_selector(|| "master-crew".into())
-                    .when(!m.crew_hidden, |d| d.text_color(ink(gold())))
+                    .when(!m.crew_hidden, |d| d.text_color(theme::text()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.master.crew_hidden = !this.master.crew_hidden;
                         this.crew_stage.update(cx, |s, _| s.reset());
@@ -1128,7 +1094,7 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
             )
         })
         .child(
-            ui::icon_button("master-close", "x", "Fermer le Master  ⌘⇧M")
+            ui::icon_button("master-close", "x", t("Fermer le Master  ⌘⇧M", "Close Master  ⌘⇧M"))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx))),
         );
 
@@ -1175,14 +1141,6 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
             .into_any_element()
     };
 
-    let activity = crate::activity::master_live_activity(
-        m.status == MasterStatus::Thinking,
-        m.status == MasterStatus::Speaking,
-        None,
-    );
-
-    // The Master's colour falls from the top of the page and follows what it does.
-    let wash = status_color(m.status);
     let thread = div()
         .flex_1()
         .min_w_0()
@@ -1208,61 +1166,36 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
                 .min_h_0()
                 .flex()
                 .child(feed)
-                .when(m.away && !m.feed.is_empty() && (m.unseen || below(&m.scroll) > FAR_FROM_END), |d| d.child(latest_button(m.unseen, cx)))
-                .when(m.popover_open && m.popover_low, |d| d.child(settings_above_composer(cx))),
+                .when(m.away && !m.feed.is_empty() && (m.unseen || below(&m.scroll) > FAR_FROM_END), |d| d.child(latest_button(m.unseen, cx))),
         )
-        .when_some(activity, |d, activity| {
-            d.child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .h_flex()
-                    .justify_center()
-                    .child(crate::working::activity_row(AVATAR_KIND, activity)),
-            )
-        })
+        .children(activity_row(m.status))
         .child(composer(ws, window, cx));
 
     page(cx)
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(260.))
-                .bg(linear_gradient(180., linear_color_stop(wash.opacity(0.13), 0.), linear_color_stop(wash.opacity(0.), 1.)))
-                .with_animation(
-                    ElementId::Name(format!("master-wash-{:?}", m.status).into()),
-                    Animation::new(Duration::from_millis(600)).with_easing(ease_in_out),
-                    |el, a| el.opacity(0.25 + 0.75 * a),
-                ),
-        )
         .child(header)
         .child(div().relative().flex_1().min_h_0().flex().child(thread).when(show_panel, |d| {
             let width = (page_w * 0.36).clamp(CREW_MIN_W, CREW_MAX_W);
-            // The cards keep at least half of the height.
-            let stage_h = (page_h * 0.42).clamp(310., 390.);
+            // The list keeps at least half of the height.
+            let stage_h = (page_h * 0.36).clamp(300., 340.);
             d.child(crew_view::panel(ws, &members, width, stage_h, cx))
         }))
-        .when(m.popover_open && !m.popover_low, |d| d.child(settings_popover(cx)))
+        .when(m.popover_open, |d| d.child(settings_popover(cx)))
         .into_any_element()
 }
 
 /// `stage`: height of the stage, when it is not in the panel beside.
 fn empty_state(ws: &Workspace, stage: Option<f32>, cx: &mut Context<Workspace>) -> impl IntoElement {
     let examples = [
-        ("wrench", theme::blue(), "Corrige le bug de connexion et ajoute un mode sombre"),
-        ("activity", theme::cyan(), "Fais le point sur les agents"),
-        ("shuffle", theme::claude_orange(), "Arrête l'agent 1 et fais plutôt les tests"),
+        ("wrench", t("Corrige le bug de connexion et ajoute un mode sombre", "Fix the sign-in bug and add a dark mode")),
+        ("activity", t("Fais le point sur les agents", "Give me a status update")),
+        ("shuffle", t("Arrête l'agent 1 et fais plutôt les tests", "Stop agent 1 and write the tests instead")),
     ];
-    let examples = examples.into_iter().enumerate().map(|(i, (glyph, color, text))| {
+    let examples = examples.into_iter().enumerate().map(|(i, (glyph, text))| {
         div()
             .id(("master-example", i))
             .w_full()
-            .min_h(px(44.))
-            .pl_2()
-            .pr_3()
+            .min_h(px(40.))
+            .px_3()
             .py_1p5()
             .rounded(px(theme::RADIUS_CARD))
             .h_flex()
@@ -1273,14 +1206,13 @@ fn empty_state(ws: &Workspace, stage: Option<f32>, cx: &mut Context<Workspace>) 
             .cursor_pointer()
             .text_size(px(theme::TEXT_UI))
             .text_color(theme::text_muted())
-            .hover(move |d| d.bg(color.opacity(0.1)).border_color(color.opacity(0.4)).text_color(theme::text()))
+            .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.master_input.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
                 this.master_input.update(cx, |s, cx| s.focus(window, cx));
             }))
-            .child(crew_view::tile(glyph, color))
+            .child(icon(glyph).size_4().flex_none().text_color(theme::text_faint()))
             .child(div().flex_1().min_w_0().child(text))
-            .child(icon("arrow-up-right").size_3p5().flex_none().text_color(theme::text_faint()))
     });
     let top = match stage {
         Some(height) => div().flex_none().w_full().max_w(px(560.)).h(px(height)).child(ws.crew_stage.clone()).into_any_element(),
@@ -1295,7 +1227,7 @@ fn empty_state(ws: &Workspace, stage: Option<f32>, cx: &mut Context<Workspace>) 
         .justify_center()
         .px_6()
         .child(top)
-        .child(div().pt_4().text_size(px(20.)).font_weight(FontWeight::MEDIUM).child("Que veux-tu confier au Master ?"))
+        .child(div().pt_4().text_size(px(20.)).font_weight(FontWeight::MEDIUM).child(t("Que veux-tu confier au Master ?", "What should Master take on?")))
         .child(
             div()
                 .pt_2()
@@ -1304,7 +1236,7 @@ fn empty_state(ws: &Workspace, stage: Option<f32>, cx: &mut Context<Workspace>) 
                 .text_size(px(theme::TEXT_CHAT))
                 .line_height(relative(1.5))
                 .text_color(theme::text_muted())
-                .child("Il délègue à tes agents sur tous tes projets, dans le dossier et sur la branche en cours, puis te prévient quand c'est fini."),
+                .child(t("Il délègue à tes agents sur tous tes projets, dans le dossier et sur la branche en cours, puis te prévient quand c'est fini.", "It delegates to your agents across all your projects, in the current folder and branch, then tells you when it's done.")),
         )
         .child(div().pt_6().w_full().max_w(px(440.)).v_flex().gap_1p5().children(examples))
 }
@@ -1365,7 +1297,7 @@ fn agent_message(ws: &Workspace, ix: usize, pane: Option<usize>, title: &str, te
         .and_then(|p| ws.panes.get(p))
         .and_then(|p| p.read(cx).project.as_ref().map(|p| avatar::project_avatar_key(&p.path.to_string_lossy(), &p.name)))
         .unwrap_or_else(|| title.to_string());
-    tinted(card(), theme::green())
+    card()
         .gap_1p5()
         .px_4()
         .py_3()
@@ -1380,7 +1312,7 @@ fn agent_message(ws: &Workspace, ix: usize, pane: Option<usize>, title: &str, te
                 .child(avatar::render_at(avatar::avatar_for_key(&cat), crate::working::face_pose(Phase::Done, 0.), AvatarCue::None, 26.))
                 .when_some(pane, |d, pane| {
                     d.cursor_pointer()
-                        .tooltip(ui::tip("Ouvrir l'agent"))
+                        .tooltip(ui::tip(t("Ouvrir l'agent", "Open agent")))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.master_open = false;
                             this.jump_to_pane(pane, window, cx);
@@ -1396,7 +1328,7 @@ fn agent_message(ws: &Workspace, ix: usize, pane: Option<usize>, title: &str, te
         .when_some(pane, |d, pane| {
             d.child(
                 div().h_flex().ml(px(-10.)).child(
-                    ghost_button(("master-answer", ix), "Répondre")
+                    ghost_button(("master-answer", ix), t("Répondre", "Reply"))
                         .debug_selector(|| format!("master-answer-{}", pane + 1))
                         .on_click(cx.listener(move |this, _, window, cx| this.master_answer(pane, window, cx))),
                 ),
@@ -1417,7 +1349,7 @@ fn formatted(ws: &Workspace, ix: usize, text: &str) -> AnyElement {
 
 fn copy_button(id: (&'static str, usize), text: &str) -> Stateful<Div> {
     let text = text.to_string();
-    ui::icon_button(id, "copy", "Copier")
+    ui::icon_button(id, "copy", t("Copier", "Copy"))
         .size(px(26.))
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
 }
@@ -1426,7 +1358,8 @@ fn copy_button(id: (&'static str, usize), text: &str) -> Stateful<Div> {
 fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mut Context<Workspace>) -> AnyElement {
     match item {
         FeedItem::User { text, spoken } => {
-            let style = settings::user_bubble();
+            // The colour picked for the messages, faded into the page.
+            let colour = theme::user_bubble_style(settings::user_bubble(), theme::is_dark());
             div()
                 .group("master-request")
                 .w_full()
@@ -1445,8 +1378,11 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mu
                                 .group_hover("master-request", |d| d.visible()),
                         )
                         .child(
-                            crate::messages::user_bubble(div(), style, theme::is_dark())
+                            div()
                                 .min_w_0()
+                                .when_some(colour, |d, c| {
+                                    d.px(px(14.)).py(px(10.)).rounded(px(theme::RADIUS_USER_BUBBLE)).bg(mix(theme::bg_surface(), c.fill, 0.2))
+                                })
                                 .text_size(px(theme::TEXT_CHAT))
                                 .line_height(relative(theme::LINE_CHAT))
                                 .child(text.clone()),
@@ -1461,7 +1397,7 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mu
                             .text_size(px(theme::TEXT_TINY))
                             .text_color(theme::text_muted())
                             .child(icon("mic").size_3())
-                            .child("Dicté"),
+                            .child(t("Dicté", "Dictated")),
                     )
                 })
                 .into_any_element()
@@ -1474,9 +1410,9 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mu
                 model.map(|m| format!("{m} · {tokens}")).unwrap_or(tokens)
             });
             let voice_label = if playing {
-                "Lecture…".to_string()
+                t("Lecture…", "Playing…").to_string()
             } else {
-                spoken_ms.map(duration_label).unwrap_or_else(|| "Écouter".into())
+                spoken_ms.map(duration_label).unwrap_or_else(|| t("Écouter", "Listen").into())
             };
             div()
                 .group("master-reply")
@@ -1506,7 +1442,7 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mu
                                 .text_size(px(theme::TEXT_SMALL))
                                 .text_color(if playing { theme::primary() } else { theme::text_muted() })
                                 .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
-                                .tooltip(ui::tip("Lire ou arrêter la réponse"))
+                                .tooltip(ui::tip(t("Lire ou arrêter la réponse", "Play or stop the reply")))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.master.speaking.is_some_and(|(i, _)| i == ix) {
                                         this.master_stop_speaking(cx);
@@ -1534,7 +1470,7 @@ fn render_item(ws: &Workspace, ix: usize, item: &FeedItem, latest: bool, cx: &mu
         },
         FeedItem::Call { recap, transcript, open } => call_card(ix, recap, transcript, *open, cx).into_any_element(),
         FeedItem::From { pane, title, text } => agent_message(ws, ix, *pane, title, text, cx).into_any_element(),
-        FeedItem::Event { pane, text } => marker(ix, "send", "Message envoyé", *pane, text, cx).into_any_element(),
+        FeedItem::Event { pane, text } => marker(ix, "send", t("Message envoyé", "Message sent"), *pane, text, cx).into_any_element(),
         FeedItem::Proposal { actions, state } => proposal_card(ix, actions, state, cx).into_any_element(),
         FeedItem::Approval { pane, title, tool, description, request_id } => {
             let live = ws.panes.get(*pane).and_then(|p| p.read(cx).pending_approval()).as_deref() == Some(request_id.as_str());
@@ -1607,10 +1543,10 @@ fn action_label(action: &MasterAction) -> (String, Option<String>) {
             let place = project.map(|p| format!(" · {p}")).unwrap_or_default();
             (format!("{title}{place}"), Some(prompt.clone()))
         }
-        MasterAction::Send { pane, prompt, .. } => (format!("Message pour l'agent {}", pane + 1), Some(prompt.clone())),
-        MasterAction::Stop { pane } => (format!("Arrêter l'agent {}", pane + 1), None),
-        MasterAction::HangUp => ("Raccrocher".into(), None),
-        MasterAction::Merge { pane } => (format!("Fusionner l'agent {}", pane + 1), None),
+        MasterAction::Send { pane, prompt, .. } => (tr!("Message pour l'agent {}", "Message for agent {}", pane + 1), Some(prompt.clone())),
+        MasterAction::Stop { pane } => (tr!("Arrêter l'agent {}", "Stop agent {}", pane + 1), None),
+        MasterAction::HangUp => (t("Raccrocher", "Hang up").into(), None),
+        MasterAction::Merge { pane } => (tr!("Fusionner l'agent {}", "Merge agent {}", pane + 1), None),
     }
 }
 
@@ -1621,17 +1557,17 @@ pub(crate) fn proposal_buttons(ix: usize, hint: &'static str, cx: &mut Context<W
         .items_center()
         .gap_2()
         .child(
-            primary_button(("master-run", ix), "Oui, vas-y")
+            primary_button(("master-run", ix), t("Oui, vas-y", "Yes, go ahead"))
                 .on_click(cx.listener(move |this, _, window, cx| this.run_proposal(ix, false, window, cx))),
         )
-        .child(ghost_button(("master-cancel", ix), "Annuler").on_click(cx.listener(move |this, _, _, cx| this.cancel_proposal(ix, cx))))
+        .child(ghost_button(("master-cancel", ix), t("Annuler", "Cancel")).on_click(cx.listener(move |this, _, _, cx| this.cancel_proposal(ix, cx))))
         .child(div().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(hint))
 }
 
 fn proposal_card(ix: usize, actions: &[MasterAction], state: &ProposalState, cx: &mut Context<Workspace>) -> impl IntoElement {
     let note = |text: &'static str| div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(text);
-    let tone = if *state == ProposalState::Pending { theme::amber() } else { theme::text_faint() };
-    let mut body = tinted(card(), tone).when(*state != ProposalState::Pending, |d| d.opacity(0.72)).child(
+    let pending = *state == ProposalState::Pending;
+    let mut body = card().when(pending, |d| d.border_color(theme::amber().opacity(0.35))).when(!pending, |d| d.opacity(0.72)).child(
         div()
             .h_flex()
             .items_center()
@@ -1639,7 +1575,7 @@ fn proposal_card(ix: usize, actions: &[MasterAction], state: &ProposalState, cx:
             .text_size(px(theme::TEXT_SMALL))
             .text_color(theme::text_muted())
             .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
-            .child("Action sensible, à confirmer"),
+            .child(t("Action sensible, à confirmer", "Sensitive action, please confirm")),
     );
     for action in actions {
         let (label, prompt) = action_label(action);
@@ -1654,22 +1590,23 @@ fn proposal_card(ix: usize, actions: &[MasterAction], state: &ProposalState, cx:
         );
     }
     body.child(match state {
-        ProposalState::Pending => proposal_buttons(ix, "ou écris « oui »", cx),
-        ProposalState::Done => note("Lancé"),
-        ProposalState::Cancelled => note("Annulé"),
+        ProposalState::Pending => proposal_buttons(ix, t("ou écris « oui »", "or type “yes”"), cx),
+        ProposalState::Done => note(t("Lancé", "Launched")),
+        ProposalState::Cancelled => note(t("Annulé", "Cancelled")),
     })
 }
 
-/// Colour of a job's state.
-pub(crate) fn job_color(state: &JobState) -> Hsla {
-    match state {
-        JobState::Queued | JobState::Stopped => theme::text_faint(),
-        JobState::Starting => theme::violet(),
-        JobState::Running => theme::blue(),
-        JobState::Checking { .. } | JobState::ToMerge { .. } => theme::amber(),
-        JobState::Merged { .. } | JobState::Done => theme::green(),
-        JobState::Failed { .. } => theme::red(),
-    }
+/// Colour of a job's state, the one of its agent beside.
+fn job_color(state: &JobState) -> Hsla {
+    tone(match state {
+        JobState::Queued => Mood::Queued,
+        JobState::Stopped => Mood::Stopped,
+        JobState::Starting => Mood::Starting,
+        JobState::Running | JobState::Checking { .. } => Mood::Checking,
+        JobState::ToMerge { .. } => Mood::Review,
+        JobState::Merged { .. } | JobState::Done => Mood::Done,
+        JobState::Failed { .. } => Mood::Failed,
+    })
 }
 
 /// State of a job as a small sign. Each state has its own shape, not only its own colour.
@@ -1725,7 +1662,7 @@ fn job_action(id: (&'static str, usize), glyph: impl IntoElement, label: &'stati
 /// Where a job runs, and the model and reasoning the user asked for: "app · main · Opus 5.6 · Élevé".
 pub(crate) fn job_place(job: &Job) -> String {
     let b = &job.brief;
-    let on = job.on.clone().or_else(|| b.branch.clone()).or_else(|| b.isolated.then(|| "copie isolée".into()));
+    let on = job.on.clone().or_else(|| b.branch.clone()).or_else(|| b.isolated.then(|| t("copie isolée", "isolated copy").into()));
     let mut parts = vec![b.project_name.clone()];
     parts.extend(on);
     parts.extend(b.model.as_deref().map(master::agent_model_label));
@@ -1736,8 +1673,8 @@ pub(crate) fn job_place(job: &Job) -> String {
 /// Checking again after red tests, or merging what waits.
 pub(crate) fn merge_label(job: &Job) -> Option<&'static str> {
     match &job.state {
-        JobState::ToMerge { .. } => Some("Fusionner"),
-        JobState::Failed { .. } if job.worktree.is_some() => Some("Revérifier"),
+        JobState::ToMerge { .. } => Some(t("Fusionner", "Merge")),
+        JobState::Failed { .. } if job.worktree.is_some() => Some(t("Revérifier", "Verify again")),
         _ => None,
     }
 }
@@ -1747,7 +1684,7 @@ pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
     let (id, key, pane) = (job.id, job.id as usize, job.pane);
     let merge = merge_label(job);
     let state_color = match &job.state {
-        JobState::ToMerge { .. } | JobState::Failed { .. } => job_color(&job.state),
+        JobState::ToMerge { .. } | JobState::Failed { .. } => ink(job_color(&job.state)),
         _ => theme::text_muted(),
     };
     let title = div()
@@ -1805,12 +1742,12 @@ pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
                     let square = ui::stop_glyph(9., theme::text_muted()).group_hover("job-action", |d| d.bg(theme::red()))
                         .debug_selector(|| format!("job-stop-{id}"));
                     d.child(
-                        job_action(("job-stop", key), square, "Arrêter")
+                        job_action(("job-stop", key), square, t("Arrêter", "Stop"))
                             .on_click(cx.listener(move |this, _, window, cx| this.master_stop_job(id, window, cx))),
                     )
                 })
                 .when_some(pane.filter(|_| job.state != JobState::Starting), |d, pane| {
-                    d.child(job_action(("job-open", key), icon("arrow-up-right").size_3p5(), "Ouvrir").on_click(cx.listener(
+                    d.child(job_action(("job-open", key), icon("arrow-up-right").size_3p5(), t("Ouvrir", "Open")).on_click(cx.listener(
                         move |this, _, window, cx| {
                             this.master_open = false;
                             this.jump_to_pane(pane, window, cx);
@@ -1827,7 +1764,7 @@ pub(crate) fn job_row(job: &Job, cx: &mut Context<Workspace>) -> Div {
 }
 
 fn job_card(job: &Job, cx: &mut Context<Workspace>) -> impl IntoElement {
-    tinted(card(), job_color(&job.state)).gap_2().py_2p5().pl_3().pr_2().child(job_row(job, cx))
+    card().gap_2().py_2p5().pl_3().pr_2().child(job_row(job, cx))
 }
 
 /// "Appel vocal" with its recap; a click unfolds what was said.
@@ -1860,8 +1797,8 @@ fn call_card(ix: usize, recap: &str, transcript: &[Turn], open: bool, cx: &mut C
                         .h_flex()
                         .items_center()
                         .justify_center()
-                        .bg(gold().opacity(0.14))
-                        .child(icon("phone").size_3p5().text_color(ink(gold()))),
+                        .bg(theme::white(0.06))
+                        .child(icon("phone").size_3p5().text_color(theme::text_muted())),
                 )
                 .child(
                     div()
@@ -1869,7 +1806,7 @@ fn call_card(ix: usize, recap: &str, transcript: &[Turn], open: bool, cx: &mut C
                         .min_w_0()
                         .v_flex()
                         .gap_0p5()
-                        .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child("Appel vocal"))
+                        .child(div().text_size(px(theme::TEXT_UI)).font_weight(FontWeight::MEDIUM).child(t("Appel vocal", "Voice call")))
                         .child(div().truncate().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(recap.to_string())),
                 )
                 .when(!empty, |d| {
@@ -1880,7 +1817,8 @@ fn call_card(ix: usize, recap: &str, transcript: &[Turn], open: bool, cx: &mut C
 }
 
 fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &str, live: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
-    tinted(card(), if live { theme::amber() } else { theme::text_faint() })
+    card()
+        .when(live, |d| d.border_color(theme::amber().opacity(0.35)))
         .when(!live, |d| d.opacity(0.72))
         .child(
             div()
@@ -1891,7 +1829,7 @@ fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &
                 .child(
                     div()
                         .text_size(px(theme::TEXT_UI))
-                        .child(format!("Agent {} · {} demande {tool}", pane + 1, crate::session::one_line(title, 40))),
+                        .child(format!("Agent {} · {} {}", pane + 1, crate::session::one_line(title, 40), crate::ask::request_label(tool))),
                 ),
         )
         .when(!description.is_empty(), |d| {
@@ -1906,17 +1844,22 @@ fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &
                     .child(crate::session::one_line(description, 220)),
             )
         })
-        .child(if live {
+        .child(if live && tool == agentdeck_core::ASK_TOOL {
+            div()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .child(t("Réponds dans sa conversation.", "Answer in its chat."))
+        } else if live {
             div()
                 .h_flex()
                 .items_center()
                 .gap_2()
                 .child(
-                    primary_button(("master-allow", ix), "Autoriser")
+                    primary_button(("master-allow", ix), t("Autoriser", "Allow"))
                         .on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, true, cx))),
                 )
                 .child(
-                    ghost_button(("master-deny", ix), "Refuser")
+                    ghost_button(("master-deny", ix), t("Refuser", "Deny"))
                         .on_click(cx.listener(move |this, _, _, cx| this.decide_approval(pane, false, cx))),
                 )
                 .child(div().flex_1())
@@ -1924,50 +1867,52 @@ fn approval_card(ix: usize, pane: usize, title: &str, tool: &str, description: &
                     div()
                         .text_size(px(theme::TEXT_TINY))
                         .text_color(theme::text_faint())
-                        .child(format!("ou écris « autorise l'agent {} »", pane + 1)),
+                        .child(tr!("ou écris « autorise l'agent {} »", "or type “approve agent {}”", pane + 1)),
                 )
         } else {
-            div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child("Traitée")
+            div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_faint()).child(t("Traitée", "Handled"))
         })
 }
 
+/// Height of the message field with one line, and of its buttons.
+const FIELD_LINE: f32 = 32.;
+
+/// Message field: the text, then the two ways to reach the Master, by voice or in writing. The
+/// buttons stay on the last line when the text grows.
 fn composer(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let m = &ws.master;
     let has_text = !ws.master_input.read(cx).value().trim().is_empty();
-    // Opens the Master settings (model, voice, sounds, cap).
-    let plus = ui::icon_button("master-plus", "settings", "Réglages du Master").on_mouse_down(
-        MouseButton::Left,
-        cx.listener(|this, _, _, cx| {
-            this.master.popover_open = !this.master.popover_open;
-            this.master.popover_low = true;
-            cx.stop_propagation();
-            cx.notify();
-        }),
-    );
+    let round = |button: Stateful<Div>| button.size(px(FIELD_LINE)).rounded_full();
 
-    let call = ui::icon_button(
-        "master-voice-mode",
-        "phone",
-        "Démarrer un appel vocal",
-    )
-    .on_click(cx.listener(|this, _, window, cx| this.master_call_toggle(window, cx)));
+    let call = round(ui::icon_button("master-voice-mode", "phone", t("Démarrer un appel vocal", "Start a voice call")))
+        .debug_selector(|| "master-voice-mode".into())
+        .on_click(cx.listener(|this, _, window, cx| this.master_call_toggle(window, cx)));
 
-    let send = if has_text {
-        ui::composer_action("master-send", "arrow-up", "Envoyer  ↵", gold())
-            .text_color(on_gold())
+    let send = round(if has_text {
+        ui::composer_action("master-send", "arrow-up", t("Envoyer  ↵", "Send  ↵"), theme::primary())
             .on_click(cx.listener(|this, _, window, cx| this.master_send_input(window, cx)))
     } else {
-        ui::icon_button("master-send", "arrow-up", "Écris un message pour l'envoyer")
+        ui::icon_button("master-send", "arrow-up", t("Écris un message pour l'envoyer", "Type a message to send"))
             .cursor_default()
             .bg(theme::white(0.05))
             .text_color(theme::text_faint())
-    };
+    })
+    .debug_selector(|| "master-send".into());
 
-    // Same card as the chat composer. A click anywhere on it goes to the text.
+    // A click anywhere on the field goes to the text.
     let focused = ws.master_input.read(cx).focus_handle(cx).is_focused(window);
-    let card = ui::composer_card(focused)
-        .when(focused, |d| d.border_color(gold().opacity(0.55)))
+    let field = div()
         .id("master-composer")
+        .debug_selector(|| "master-composer".into())
+        .w_full()
+        .p(px(7.))
+        .rounded(px(FIELD_LINE / 2. + 7.))
+        .bg(theme::composer_fill())
+        .border_1()
+        .border_color(if focused { theme::border_strong() } else { theme::border() })
+        .h_flex()
+        .items_end()
+        .gap_1()
         .cursor_text()
         .on_click(cx.listener(|this, _, window, cx| {
             if !this.master.in_call() {
@@ -1976,23 +1921,28 @@ fn composer(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> imp
         }))
         .child(
             div()
-                .w_full()
-                .min_h(px(32.))
-                .child(Textarea::new(&ws.master_input).appearance(false).bordered(false)),
+                .flex_1()
+                .min_w_0()
+                .min_h(px(FIELD_LINE))
+                .h_flex()
+                .items_center()
+                .child(gpui_kit::component::input::Textarea::new(&ws.master_input).appearance(false).bordered(false)),
         )
-        .child(div().w_full().h_flex().items_center().gap_1().child(plus).child(call).child(div().flex_1()).child(send));
+        .child(call)
+        .child(send);
 
-    let stack = div()
-        .w_full()
-        .v_flex()
-        .gap(px(6.))
-        .child(card)
-        .when_some(m.blocked.clone(), |d, message| {
-            d.child(div().px_2().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(message))
-        });
-
-    div().w_full().flex_none().h_flex().justify_center().px_4().pb_3().pt_1().child(
-        div().w_full().max_w(px(theme::CONTENT_MAX_W)).child(stack),
+    // As wide as the text of the thread above.
+    div().w_full().flex_none().h_flex().justify_center().pb_4().pt_1().child(
+        div()
+            .w_full()
+            .max_w(px(theme::CONTENT_MAX_W))
+            .px_6()
+            .v_flex()
+            .gap(px(6.))
+            .child(field)
+            .when_some(m.blocked.as_deref().map(crate::i18n::relocalize), |d, message| {
+                d.child(div().px_3().text_size(px(theme::TEXT_SMALL)).text_color(ink(theme::red())).child(message))
+            }),
     )
 }
 
@@ -2045,7 +1995,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
     );
 
     let interrupt_ids: [&'static str; 3] = ["int-0", "int-1", "int-2"];
-    let interrupt_labels: [&'static str; 3] = ["Auto", "Casque", "Désactivé"];
+    let interrupt_labels: [&'static str; 3] = [t("Auto", "Auto"), t("Casque", "Headphones"), t("Désactivé", "Off")];
     let interrupts = ui::segmented_text(
         Interrupt::ALL
             .iter()
@@ -2061,7 +2011,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
     );
 
     let cap_ids: [&'static str; 4] = ["cap-0", "cap-1", "cap-2", "cap-3"];
-    let cap_labels: [&'static str; 4] = ["20k", "50k", "100k", "Illimité"];
+    let cap_labels: [&'static str; 4] = ["20k", "50k", "100k", t("Illimité", "Unlimited")];
     let caps = ui::segmented_text(
         master::CAPS
             .iter()
@@ -2079,7 +2029,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
     let mut list = div().id("master-voices").v_flex().gap_px().max_h(px(220.)).overflow_y_scroll();
     if voices.is_empty() {
         list = list.child(
-            div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child("Aucune voix française ou anglaise installée."),
+            div().text_size(px(theme::TEXT_SMALL)).text_color(theme::text_muted()).child(t("Aucune voix française ou anglaise installée.", "No French or English voice installed.")),
         );
     }
     for (i, v) in voices.iter().enumerate() {
@@ -2099,7 +2049,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .cursor_pointer()
                 .when(active, |d| d.bg(theme::bg_selected()))
                 .when(!active, |d| d.hover(|d| d.bg(theme::bg_hover())))
-                .tooltip(ui::tip("Choisir et écouter"))
+                .tooltip(ui::tip(t("Choisir et écouter", "Select and listen")))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_master_voice(name.clone(), cx)))
                 .child(
                     div()
@@ -2128,11 +2078,10 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .v_flex()
                 .gap_2()
                 .child(section(
-                    "Modèle du Master",
-                    Some(format!(
-                        "{} · {}. Utilisé seulement pour les demandes ouvertes.",
+                    t("Modèle du Master", "Master model"),
+                    Some(tr!("{} · {}. Utilisé seulement pour les demandes ouvertes.", "{} · {}. Only used for open requests.",
                         settings::resolve_master_model(&s.master_model, &s.default_claude_model).label,
-                        settings::resolve_master_model(&s.master_model, &s.default_claude_model).note
+                        settings::resolve_master_model(&s.master_model, &s.default_claude_model).about()
                     )),
                 ))
                 .child(div().flex().child(models)),
@@ -2141,7 +2090,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .v_flex()
                 .gap_2()
-                .child(section("Voix", Some("Voix macOS, lues en local : aucun token, rien à installer dans l'app.".into())))
+                .child(section(t("Voix", "Voice"), Some(t("Voix macOS, lues en local : aucun token, rien à installer dans l'app.", "macOS voices, played locally: no tokens, nothing to install in the app.").into())))
                 .child(list)
                 .child(
                     div()
@@ -2155,10 +2104,10 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                         .hover(|d| d.text_color(theme::text()))
                         .on_click(|_, _, _| voice::open_voice_downloads())
                         .child(icon("download").size_3p5())
-                        .child("Télécharger des voix Premium (plus naturelles)…"),
+                        .child(t("Télécharger des voix Premium (plus naturelles)…", "Download Premium voices (more natural)…")),
                 ),
         )
-        .child(div().v_flex().gap_2().child(section("Vitesse de lecture", None)).child(div().flex().child(speeds)))
+        .child(div().v_flex().gap_2().child(section(t("Vitesse de lecture", "Playback speed"), None)).child(div().flex().child(speeds)))
         .child(
             div()
                 .id("master-announce")
@@ -2169,8 +2118,8 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| this.set_master_announce(!announce, cx)))
                 .child(section(
-                    "Annonces vocales",
-                    Some("En appel, dire quand un agent finit ou demande une validation. Hors appel, le Master écrit seulement.".into()),
+                    t("Annonces vocales", "Voice announcements"),
+                    Some(t("En appel, dire quand un agent finit ou demande une validation. Hors appel, le Master écrit seulement.", "In a call, say when an agent finishes or needs approval. Outside calls, Master only writes.").into()),
                 ))
                 .child(ui::switch(announce)),
         )
@@ -2183,13 +2132,13 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .gap_3()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| this.set_master_call_sounds(!call_sounds, cx)))
-                .child(section("Sons d'appel", Some("Un petit son au début et à la fin d'un appel avec le Master.".into())))
+                .child(section(t("Sons d'appel", "Call sounds"), Some(t("Un petit son au début et à la fin d'un appel avec le Master.", "A short sound when a call with Master starts and ends.").into())))
                 .child(
                     div()
                         .flex_none()
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(if call_sounds { theme::green() } else { theme::text_muted() })
-                        .child(if call_sounds { "Activés" } else { "Désactivés" }),
+                        .child(if call_sounds { t("Activés", "On") } else { t("Désactivés", "Off") }),
                 ),
         )
         .child(
@@ -2197,8 +2146,8 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
                 .v_flex()
                 .gap_2()
                 .child(section(
-                    "Interrompre le Master",
-                    Some("Lui couper la parole en appel. Auto : quand l'annulation d'écho est active. Casque : toujours.".into()),
+                    t("Interrompre le Master", "Interrupt Master"),
+                    Some(t("Lui couper la parole en appel. Auto : quand l'annulation d'écho est active. Casque : toujours.", "Talk over it during a call. Auto: when echo cancellation is on. Headphones: always.").into()),
                 ))
                 .child(interrupts),
         )
@@ -2206,7 +2155,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .v_flex()
                 .gap_2()
-                .child(section("Plafond quotidien", Some("Au-delà, le Master n'exécute plus que les ordres directs (0 token).".into())))
+                .child(section(t("Plafond quotidien", "Daily cap"), Some(t("Au-delà, le Master n'exécute plus que les ordres directs (0 token).", "Past it, Master only runs direct orders (0 tokens).").into())))
                 .child(div().flex().child(caps)),
         )
 }

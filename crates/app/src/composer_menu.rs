@@ -1,3 +1,4 @@
+use crate::i18n::is_en;
 use agentdeck_core::PermissionLevel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -18,39 +19,64 @@ pub(crate) struct PermissionChoice {
 const CHOICES: [PermissionChoice; 4] = [
     PermissionChoice {
         level: PermissionLevel::Ask,
-        icon: "shield",
+        icon: "hand",
         label: "Demander",
-        hint: "Valider chaque modification et commande",
+        hint: "Tu valides chaque action",
     },
     PermissionChoice {
         level: PermissionLevel::AcceptEdits,
-        icon: "file-pen",
+        icon: "pencil",
         label: "Édition auto",
-        hint: "Modifier les fichiers sans demander",
+        hint: "Les commandes restent à valider",
     },
     PermissionChoice {
         level: PermissionLevel::Plan,
-        icon: "map",
+        icon: "list-checks",
         label: "Plan",
-        hint: "Planifier sans rien modifier",
+        hint: "Propose un plan, ne modifie rien",
     },
     PermissionChoice {
         level: PermissionLevel::AllowAll,
         icon: "zap",
         label: "Tout autoriser",
-        hint: "Modifications et commandes sans demander",
+        hint: "Fichiers et commandes, sans demander",
+    },
+];
+
+const CHOICES_EN: [PermissionChoice; 4] = [
+    PermissionChoice {
+        level: PermissionLevel::Ask,
+        icon: "hand",
+        label: "Ask",
+        hint: "You approve every action",
+    },
+    PermissionChoice {
+        level: PermissionLevel::AcceptEdits,
+        icon: "pencil",
+        label: "Auto edit",
+        hint: "Commands still need approval",
+    },
+    PermissionChoice {
+        level: PermissionLevel::Plan,
+        icon: "list-checks",
+        label: "Plan",
+        hint: "Suggests a plan, changes nothing",
+    },
+    PermissionChoice {
+        level: PermissionLevel::AllowAll,
+        icon: "zap",
+        label: "Allow all",
+        hint: "Files and commands, without asking",
     },
 ];
 
 pub(crate) fn permission_choices() -> &'static [PermissionChoice] {
-    &CHOICES
+    if is_en() { &CHOICES_EN } else { &CHOICES }
 }
 
 pub(crate) fn permission_choice(level: PermissionLevel) -> &'static PermissionChoice {
-    CHOICES
-        .iter()
-        .find(|choice| choice.level == level)
-        .unwrap_or(&CHOICES[0])
+    let choices = permission_choices();
+    choices.iter().find(|choice| choice.level == level).unwrap_or(&choices[0])
 }
 
 pub(crate) fn toggle_overlay(current: ComposerOverlay, target: ComposerOverlay) -> ComposerOverlay {

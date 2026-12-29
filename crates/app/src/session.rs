@@ -3,11 +3,16 @@
 //! [`Transcript`] is pure data: it folds [`AgentEvent`]s into a list of [`Item`]s the
 //! UI renders. Nothing here touches GPUI, so it is easy to reason about and test.
 
+use crate::i18n::t;
 use std::sync::OnceLock;
 
+use agentdeck_acp::AcpBackend;
 use agentdeck_claude::ClaudeBackend;
 use agentdeck_codex::CodexBackend;
-use agentdeck_core::{AgentBackend, AgentEvent, AgentKind, ContextUsage, SessionConfig, SessionHandle};
+use agentdeck_core::{
+    ASK_TOOL, AgentBackend, AgentEvent, AgentKind, ApprovalRequest, ContextUsage, PLAN_TOOL, Question, SessionConfig,
+    SessionHandle, TaskItem, TaskState,
+};
 use agentdeck_store::TranscriptEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,6 +36,7 @@ pub fn start_backend(kind: AgentKind, config: SessionConfig) -> anyhow::Result<S
     match kind {
         AgentKind::Claude => ClaudeBackend::default().start(config),
         AgentKind::Codex => CodexBackend::default().start(config),
+        AgentKind::Cursor | AgentKind::Copilot => AcpBackend(kind).start(config),
     }
 }
 
@@ -96,11 +102,50 @@ pub enum Item {
         /// Lines added / removed by an edit, when the call carried enough to tell.
         delta: Option<(u32, u32)>,
     },
-    Approval { request_id: String, tool: String, description: String, state: ApprovalState },
+    /// `description` is what would run; `why` is what the agent says of it.
+    Approval { request_id: String, tool: String, description: String, why: Option<String>, state: ApprovalState, ask: Ask },
     Error(String),
     /// Centered notice after a model / effort switch.
     SystemNotice(String),
     Bash(BashRun),
+}
+
+/// What an approval asks of the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    /// To let a tool run.
+    Tool,
+    /// To choose. `answers` follows `questions` once they are sent.
+    Questions { questions: Vec<Question>, answers: Vec<Vec<String>> },
+    /// To accept this plan (Markdown).
+    Plan(String),
+}
+
+impl Ask {
+    fn of(req: &ApprovalRequest) -> Self {
+        match req.tool.as_str() {
+            ASK_TOOL => match agentdeck_core::questions(&req.input) {
+                questions if questions.is_empty() => Ask::Tool,
+                questions => Ask::Questions { questions, answers: vec![] },
+            },
+            PLAN_TOOL => Ask::Plan(req.input["plan"].as_str().unwrap_or_default().trim().to_string()),
+            _ => Ask::Tool,
+        }
+    }
+}
+
+/// What a request would really do, then the agent's words for it: a yes is given to the first.
+fn what_runs(req: &ApprovalRequest) -> (String, Option<String>) {
+    let words = req.description.trim();
+    let words = words.strip_prefix(&format!("{}: ", req.tool)).unwrap_or(words).to_string();
+    if matches!(req.tool.as_str(), ASK_TOOL | PLAN_TOOL) {
+        return (words, None);
+    }
+    let real = ["command", "file_path", "notebook_path", "url"].iter().find_map(|k| req.input[*k].as_str()).map(str::trim);
+    match real.filter(|s| !s.is_empty()) {
+        Some(real) => (real.to_string(), (!words.is_empty() && words != real).then_some(words)),
+        None => (words, None),
+    }
 }
 
 pub fn is_cli_item(item: &Item) -> bool {
@@ -166,6 +211,8 @@ pub struct Transcript {
     pub subagents: Vec<Subagent>,
     /// True between `TurnStarted` and `TurnCompleted`.
     pub(crate) turn_open: bool,
+    /// The agent's own task list, if it keeps one.
+    pub tasks: Vec<TaskItem>,
 }
 
 /// Lifecycle of one Claude Code subagent inside a session.
@@ -201,6 +248,7 @@ impl Default for Transcript {
             context: None,
             subagents: Vec::new(),
             turn_open: false,
+            tasks: Vec::new(),
         }
     }
 }
@@ -249,6 +297,9 @@ impl Transcript {
     }
 
     pub fn push_user(&mut self, text: String) {
+        if self.tasks.iter().all(|t| t.state == TaskState::Done) {
+            self.tasks.clear();
+        }
         self.items.push(Item::User(text));
         self.status = Status::Working;
     }
@@ -258,6 +309,7 @@ impl Transcript {
         if ix < self.items.len() {
             self.items.truncate(ix);
         }
+        self.tasks.clear();
         self.streaming.clear();
         self.turn_open = false;
         if !matches!(self.status, Status::Empty | Status::Starting | Status::Exited) {
@@ -335,9 +387,14 @@ impl Transcript {
                     self.items.push(Item::Assistant(text));
                 }
             }
+            AgentEvent::Tasks { items } => self.tasks = items,
             AgentEvent::ToolCall { id, name, input } => {
                 self.flush_streaming();
                 self.resume_after_warning();
+                // The request that follows shows the questions or the plan.
+                if matches!(name.as_str(), ASK_TOOL | PLAN_TOOL) {
+                    return;
+                }
                 let summary = summarize_input(&name, &input);
                 let delta = edit_delta(&name, &input);
                 self.items.push(Item::Tool { id, name, summary, state: ToolState::Running, output: None, delta });
@@ -391,11 +448,15 @@ impl Transcript {
             }
             AgentEvent::ApprovalRequested(req) => {
                 self.flush_streaming();
+                let ask = Ask::of(&req);
+                let (description, why) = what_runs(&req);
                 self.items.push(Item::Approval {
                     request_id: req.request_id,
                     tool: req.tool,
-                    description: req.description,
+                    description,
+                    why,
                     state: ApprovalState::Pending,
+                    ask,
                 });
                 self.status = Status::WaitingApproval;
             }
@@ -554,6 +615,9 @@ impl Transcript {
 
 /// One-line, human readable description of a tool input.
 pub fn summarize_input(name: &str, input: &Value) -> String {
+    if let Some(summary) = agentdeck_core::browser_summary(name, input).or_else(|| agentdeck_core::agents_summary(name, input)) {
+        return one_line(&summary, 140);
+    }
     let pick = |keys: &[&str]| {
         keys.iter().find_map(|k| input.get(*k).and_then(Value::as_str)).map(str::to_owned)
     };
@@ -608,19 +672,28 @@ fn is_generic_error(message: &str) -> bool {
     matches!(message.trim(), "error_during_execution" | "turn failed") || message.starts_with("agent exited with code ")
 }
 
+fn without_transport(message: &str) -> &str {
+    let m = message.trim();
+    m.strip_prefix("claude stderr:").or_else(|| m.strip_prefix("codex stderr:")).unwrap_or(m).trim()
+}
+
+/// Whether `readable_error` says `message` in its own words.
+pub fn is_reworded(message: &str) -> bool {
+    readable_error(message) != without_transport(message)
+}
+
 /// Error text for the user: no transport prefix, and plain words for the known codes.
 pub fn readable_error(message: &str) -> String {
-    let m = message.trim();
-    let m = m.strip_prefix("claude stderr:").or_else(|| m.strip_prefix("codex stderr:")).unwrap_or(m).trim();
+    let m = without_transport(message);
     if m.starts_with("No conversation found with session ID") {
-        return "Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.".into();
+        return t("Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.", "This chat was not found on this Mac. Start a new chat to continue.").into();
     }
     if let Some(code) = m.strip_prefix("agent exited with code ") {
-        return format!("L'agent s'est arrêté (code {code}). Renvoie ton message pour le relancer.");
+        return tr!("L'agent s'est arrêté (code {code}). Renvoie ton message pour le relancer.", "The agent stopped (code {code}). Send your message again to restart it.");
     }
     match m {
-        "error_during_execution" | "turn failed" => "L'agent a rencontré une erreur. Renvoie ton message pour réessayer.".into(),
-        "error_max_turns" => "L'agent a atteint son nombre maximal d'étapes. Envoie un message pour qu'il continue.".into(),
+        "error_during_execution" | "turn failed" => t("L'agent a rencontré une erreur. Renvoie ton message pour réessayer.", "The agent ran into an error. Send your message again to retry.").into(),
+        "error_max_turns" => t("L'agent a atteint son nombre maximal d'étapes. Envoie un message pour qu'il continue.", "The agent reached its maximum number of steps. Send a message so it keeps going.").into(),
         _ => m.to_string(),
     }
 }
@@ -919,5 +992,19 @@ mod tests {
         assert_eq!(t.status, Status::Error);
         t.apply(AgentEvent::AssistantMessage { text: "still here".into() });
         assert_eq!(t.status, Status::Working);
+    }
+
+    #[test]
+    fn a_request_shows_what_would_run() {
+        let ask = |tool: &str, description: &str, input: Value| {
+            what_runs(&ApprovalRequest { request_id: "r".into(), tool: tool.into(), description: description.into(), input })
+        };
+        let json = serde_json::json!({"command": "rm -rf x"});
+        assert_eq!(ask("Bash", "List files", json.clone()), ("rm -rf x".into(), Some("List files".into())));
+        assert_eq!(ask("Bash", "Bash: rm -rf x", json.clone()), ("rm -rf x".into(), None));
+        assert_eq!(ask("Bash", "rm -rf x", json), ("rm -rf x".into(), None));
+        let short = serde_json::json!({"command": "ls"});
+        assert_eq!(ask("Bash", "Count false positives", short), ("ls".into(), Some("Count false positives".into())));
+        assert_eq!(ask("fileChange", "file changes", serde_json::json!({})), ("file changes".into(), None));
     }
 }

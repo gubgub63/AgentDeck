@@ -3,6 +3,7 @@
 //! Pure data: maps transcript status, the in-flight tool, streaming text and
 //! subagents onto one [`Phase`] plus a short label. Nothing here touches GPUI.
 
+use crate::i18n::t;
 use crate::messages::tool_icon;
 use crate::session::{self, ApprovalState, Item, Status, Subagent, SubagentStatus, ToolState, Transcript};
 
@@ -60,13 +61,16 @@ pub fn activity(status: Status, items: &[Item], streaming: &str, subagents: &[Su
     match status {
         Status::WaitingApproval => Some(Activity {
             phase: Phase::Waiting,
-            label: "Attend ta validation".into(),
+            label: match pending_approval_tool(items).as_deref() {
+                Some(crate::ask::QUESTION) => t("Attend ta réponse", "Waiting for your answer").into(),
+                _ => t("Attend ta validation", "Waiting for your approval").into(),
+            },
             detail: pending_approval_tool(items),
         }),
         Status::Error => Some(error_activity(items)),
         Status::Exited if matches!(last_turn_item(items), Some(Item::Error(_))) => Some(error_activity(items)),
         Status::Idle | Status::Starting if matches!(last_turn_item(items), Some(Item::Assistant(_))) => {
-            Some(Activity { phase: Phase::Done, label: "Terminé".into(), detail: None })
+            Some(Activity { phase: Phase::Done, label: t("Terminé", "Done").into(), detail: None })
         }
         _ => None,
     }
@@ -82,7 +86,7 @@ fn error_activity(items: &[Item]) -> Activity {
         Item::Error(msg) => Some(session::one_line(&session::readable_error(msg), DETAIL_MAX)),
         _ => None,
     });
-    Activity { phase: Phase::Error, label: "Arrêté sur une erreur".into(), detail }
+    Activity { phase: Phase::Error, label: t("Arrêté sur une erreur", "Stopped on an error").into(), detail }
 }
 
 /// Last item of the conversation that belongs to the agent turn (local `!` runs
@@ -94,7 +98,7 @@ fn last_turn_item(items: &[Item]) -> Option<&Item> {
 fn pending_approval_tool(items: &[Item]) -> Option<String> {
     items.iter().rev().find_map(|i| match i {
         Item::Approval { tool, state: ApprovalState::Pending, .. } if !tool.trim().is_empty() => {
-            Some(tool.trim().to_string())
+            Some(crate::ask::request_name(tool.trim()).to_string())
         }
         _ => None,
     })
@@ -142,30 +146,12 @@ pub fn live_activity_label(
         return Some(tool_activity_label(name, summary));
     }
     if running_sub {
-        return Some("Sous-agent en cours…".into());
+        return Some(t("Sous-agent en cours…", "Subagent working…").into());
     }
     if !streaming.trim().is_empty() {
-        return Some("Écrit…".into());
+        return Some(t("Écrit…", "Writing…").into());
     }
-    Some("Réfléchit…".into())
-}
-
-/// Master live row: idle / listening -> `None`; thinking, writing or a tool -> an activity.
-pub fn master_live_activity(thinking: bool, writing: bool, tool: Option<&str>) -> Option<Activity> {
-    if let Some(name) = tool.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(Activity {
-            phase: tool_phase(name),
-            label: tool_activity_label(name, ""),
-            detail: None,
-        });
-    }
-    if writing {
-        return Some(Activity { phase: Phase::Writing, label: "Écrit…".into(), detail: None });
-    }
-    if thinking {
-        return Some(Activity { phase: Phase::Thinking, label: "Réfléchit…".into(), detail: None });
-    }
-    None
+    Some(t("Réfléchit…", "Thinking…").into())
 }
 
 fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
@@ -177,17 +163,25 @@ fn running_tool(items: &[Item]) -> Option<(&str, &str)> {
 
 fn tool_activity_label(name: &str, summary: &str) -> String {
     if is_agent_tool(name) {
-        return "Sous-agent en cours…".into();
+        return t("Sous-agent en cours…", "Subagent working…").into();
+    }
+    if agentdeck_core::browser_tool(name).is_some() {
+        return t("Utilise le navigateur…", "Using the browser…").into();
+    }
+    match agentdeck_core::agents_tool(name) {
+        Some("wait_for_tasks") => return t("Attend ses sous-agents…", "Waiting for its subagents…").into(),
+        Some(_) => return t("Confie du travail…", "Handing out work…").into(),
+        None => {}
     }
     match tool_icon(name) {
-        "file-text" => with_target("Lit", summary),
-        "file-pen" => with_target("Modifie", summary),
-        "terminal" => "Exécute une commande…".into(),
-        "search" => "Recherche…".into(),
+        "file-text" => with_target(t("Lit", "Reading"), summary),
+        "file-pen" => with_target(t("Modifie", "Editing"), summary),
+        "terminal" => t("Exécute une commande…", "Running a command…").into(),
+        "search" => t("Recherche…", "Searching…").into(),
         _ => {
             let title = name.trim();
             if title.is_empty() {
-                "Travaille…".into()
+                t("Travaille…", "Working…").into()
             } else {
                 format!("{title}…")
             }
@@ -365,29 +359,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn master_idle_has_no_activity_label() {
-        assert_eq!(master_live_activity(false, false, None), None);
-        assert_eq!(master_live_activity(false, false, Some("")), None);
-        assert_eq!(master_live_activity(false, false, Some("   ")), None);
-    }
-
-    #[test]
-    fn master_thinking_writing_and_tools_have_labels() {
-        assert_eq!(master_live_activity(true, false, None).unwrap().label, "Réfléchit…");
-        assert_eq!(master_live_activity(false, true, None).unwrap().label, "Écrit…");
-        assert_eq!(master_live_activity(true, true, None).unwrap().label, "Écrit…");
-        let reading = master_live_activity(true, false, Some("Read")).unwrap().label;
-        assert!(!reading.is_empty());
-        assert_eq!(reading, "Lit…");
-        let working = master_live_activity(false, false, Some("Bash")).unwrap().label;
-        assert!(!working.is_empty());
-        assert_eq!(master_live_activity(true, false, None).unwrap().phase, Phase::Thinking);
-        assert_eq!(master_live_activity(false, true, None).unwrap().phase, Phase::Writing);
-        assert_eq!(master_live_activity(true, false, Some("Read")).unwrap().phase, Phase::Reading);
-        assert_eq!(master_live_activity(false, false, Some("Bash")).unwrap().phase, Phase::Running);
-    }
-
     fn phase(status: Status, items: &[Item], streaming: &str, subs: &[Subagent]) -> Option<Phase> {
         activity(status, items, streaming, subs).map(|a| a.phase)
     }
@@ -428,8 +399,10 @@ mod tests {
     fn resting_phases_waiting_done_error() {
         let approval = Item::Approval {
             request_id: "r1".into(),
+            ask: crate::session::Ask::Tool,
             tool: "Bash".into(),
             description: "rm -rf target".into(),
+            why: None,
             state: ApprovalState::Pending,
         };
         let a = activity(Status::WaitingApproval, &[Item::User("go".into()), approval], "", &[]).unwrap();

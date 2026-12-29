@@ -138,6 +138,8 @@ mod tests {
             updated_at_ms: ts,
             source: PathBuf::new(),
             summary: None,
+            parent: None,
+            branch: None,
         }
     }
 

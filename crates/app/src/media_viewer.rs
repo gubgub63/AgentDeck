@@ -3,6 +3,7 @@
 //! Images are drawn by GPUI. Videos are played by macOS's own player view (picture, sound,
 //! controls), placed inside our window; so are the few image formats GPUI cannot decode.
 
+use crate::i18n::t;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::StyledExt as _;
@@ -112,7 +113,7 @@ fn unreadable() -> AnyElement {
         .items_center()
         .justify_center()
         .text_color(theme::text_muted())
-        .child("Ce fichier est introuvable ou son format ne peut pas être lu.")
+        .child(t("Ce fichier est introuvable ou son format ne peut pas être lu.", "This file was not found or its format cannot be read."))
         .into_any_element()
 }
 
@@ -159,7 +160,7 @@ impl Render for MediaViewer {
                             .gap_2()
                             .child(div().flex_1().min_w_0().truncate().text_color(theme::text_muted()).child(name))
                             .child(
-                                ui::icon_button("media-close", "x", "Fermer")
+                                ui::icon_button("media-close", "x", t("Fermer", "Close"))
                                     .debug_selector(|| "media-close".into())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         cx.stop_propagation();

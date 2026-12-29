@@ -46,13 +46,30 @@ impl AgentBackend for CodexBackend {
     }
 }
 
-/// Spawn `codex app-server` briefly: initialize, read `account/rateLimits/read`, kill. No quota spent.
+/// Models the user's account can use. No quota spent.
+pub async fn list_models() -> anyhow::Result<Vec<agentdeck_core::ModelInfo>> {
+    let ask = with_app_server(CodexBackend::default().resolve_bin(), async |stdin, lines| {
+        handshake(stdin, lines, "model/list", "model/list").await
+    });
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(15), ask).await.map_err(|_| anyhow::anyhow!("codex model/list timed out"))??;
+    Ok(extras::models_from_list(&answer))
+}
+
+/// Read `account/rateLimits/read`. No quota spent.
 async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapshot> {
+    // Stamp before spawn so a slow poll cannot overwrite a fresher push event.
+    let fetched_at_ms = extras::now_ms();
+    with_app_server(bin, async |stdin, lines| fetch_usage_handshake(stdin, lines, fetched_at_ms).await).await
+}
+
+/// Spawn `codex app-server` briefly: talk to it, then kill it.
+async fn with_app_server<T>(
+    bin: PathBuf,
+    talk: impl AsyncFnOnce(tokio::process::ChildStdin, tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    // Stamp before spawn so a slow poll cannot overwrite a fresher push event.
-    let fetched_at_ms = extras::now_ms();
     let cwd = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -67,7 +84,7 @@ async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapsh
         .map_err(|e| anyhow::anyhow!("cannot spawn {}: {e}", bin.display()))?;
     let stdin = child.stdin.take().expect("piped stdin");
     let lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-    let result = fetch_usage_handshake(stdin, lines, fetched_at_ms).await;
+    let result = talk(stdin, lines).await;
     let _ = child.kill().await;
     result
 }
@@ -144,12 +161,29 @@ pub async fn login_via_app_server(bin: PathBuf) -> anyhow::Result<()> {
     result
 }
 
-/// JSON-RPC usage handshake: wait for `initialize` before `initialized` + `account/rateLimits/read`.
 pub(crate) async fn fetch_usage_handshake<W, R>(
-    mut stdin: W,
-    mut lines: tokio::io::Lines<R>,
+    stdin: W,
+    lines: tokio::io::Lines<R>,
     fetched_at_ms: i64,
 ) -> anyhow::Result<agentdeck_core::UsageSnapshot>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let answer = handshake(stdin, lines, "account/rateLimits/read", "rateLimits/read").await?;
+    answer
+        .get("rateLimits")
+        .and_then(|rl| extras::usage_from_rate_limits(rl, fetched_at_ms))
+        .ok_or_else(|| anyhow::anyhow!("rateLimits/read: no usable limits"))
+}
+
+/// One question over JSON-RPC: wait for `initialize` before `initialized` + `method`. Errors call it `name`.
+async fn handshake<W, R>(
+    mut stdin: W,
+    mut lines: tokio::io::Lines<R>,
+    method: &str,
+    name: &str,
+) -> anyhow::Result<serde_json::Value>
 where
     W: tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncBufRead + Unpin,
@@ -176,23 +210,17 @@ where
     }
 
     let mut out = format!("{}\n", rpc::notification("initialized", None));
-    out.push_str(&reqs.request((), "account/rateLimits/read", serde_json::json!({})));
+    out.push_str(&reqs.request((), method, serde_json::json!({})));
     out.push('\n');
     stdin.write_all(out.as_bytes()).await?;
     stdin.flush().await?;
 
     loop {
         let Some(l) = lines.next_line().await? else {
-            anyhow::bail!("codex exited before answering rateLimits/read");
+            anyhow::bail!("codex exited before answering {name}");
         };
         if let Some(rpc::Incoming::Response { id: 2, result }) = rpc::parse_line(&l) {
-            return match result {
-                Err(e) => Err(anyhow::anyhow!("rateLimits/read failed: {}", e.message)),
-                Ok(v) => v
-                    .get("rateLimits")
-                    .and_then(|rl| extras::usage_from_rate_limits(rl, fetched_at_ms))
-                    .ok_or_else(|| anyhow::anyhow!("rateLimits/read: no usable limits")),
-            };
+            return result.map_err(|e| anyhow::anyhow!("{name} failed: {}", e.message));
         }
     }
 }

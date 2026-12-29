@@ -1,10 +1,11 @@
-//! Reasoning-effort slider of the session composer: one stop per level of the model, a fill in
+//! Reasoning-effort slider of the composer's model menu: one stop per level of the model, a fill in
 //! the agent's colour, and a braid of light that starts at the medium level and
 //! gets denser up to the highest one.
 //!
 //! The braid only moves while the pointer is on the slider, right after a change, or while the
 //! agent works, so an idle window never repaints.
 
+use crate::i18n::t;
 use std::cell::Cell;
 use std::f32::consts::TAU;
 use std::rc::Rc;
@@ -127,11 +128,6 @@ impl EffortSlider {
         if !enabled {
             self.drag = None;
         }
-    }
-
-    /// How far the picked level is along the stops: 0 for the CLI's default, 1 for the maximum.
-    pub fn intensity(&self) -> f32 {
-        self.drag.or_else(|| level_position(&self.levels, &self.current)).unwrap_or(0.0)
     }
 
     fn pointer_position(&self, at: Point<Pixels>) -> Option<f32> {
@@ -345,9 +341,9 @@ impl Render for EffortSlider {
             .bg(theme::white(0.06))
             .map(|d| if self.enabled { d.cursor_pointer() } else { d.opacity(0.5) })
             .tooltip(ui::tip(if self.enabled {
-                "Effort de réflexion"
+                t("Effort de réflexion", "Reasoning effort")
             } else {
-                "Choisis un modèle pour régler l'effort"
+                t("Choisis un modèle pour régler l'effort", "Pick a model to set the effort")
             }))
             .on_hover(cx.listener(|this, hovered, _, cx| {
                 this.hovered = *hovered;

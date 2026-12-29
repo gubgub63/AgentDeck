@@ -2,6 +2,7 @@
 //!
 //! Pure logic first (testable), then the popup element used by the chat pane.
 
+use crate::i18n::t;
 use std::path::Path;
 
 use agentdeck_core::{CompletionItem, CompletionKind};
@@ -65,12 +66,12 @@ fn kind_rank(k: CompletionKind) -> u8 {
 
 pub fn kind_label(k: CompletionKind) -> &'static str {
     match k {
-        CompletionKind::Command => "Commande",
+        CompletionKind::Command => t("Commande", "Command"),
         CompletionKind::Skill => "Skill",
         CompletionKind::Agent => "Agent",
         CompletionKind::McpPrompt => "MCP prompt",
         CompletionKind::McpServer => "MCP",
-        CompletionKind::File => "Fichier",
+        CompletionKind::File => t("Fichier", "File"),
     }
 }
 
@@ -213,6 +214,7 @@ pub fn popup(
         .v_flex()
         .w_full()
         .map(crate::ui::floating)
+        .occlude()
         .overflow_hidden()
         .p_1();
 
@@ -228,7 +230,7 @@ pub fn popup(
     };
 
     match state {
-        Popup::Items { items, .. } if items.is_empty() => shell.child(note("Aucun résultat")),
+        Popup::Items { items, .. } if items.is_empty() => shell.child(note(t("Aucun résultat", "No results"))),
         Popup::Items { items, selected } => {
             let mut list = div().id(("completion-list", pane)).v_flex().gap_px().max_h(px(ROW_H * MAX_ROWS as f32)).overflow_y_scroll().track_scroll(scroll);
             for (i, item) in items.iter().enumerate() {
@@ -236,6 +238,7 @@ pub fn popup(
                 let pick = pick.clone();
                 let hover = hover.clone();
                 let ch = if trigger == '$' && item.kind == CompletionKind::Skill && prefix_of(item) != '$' { '$' } else { prefix_of(item) };
+                let named = crate::mention::agent_of(item);
                 let is_server = item.kind == CompletionKind::McpServer;
                 list = list.child(
                     div()
@@ -251,7 +254,10 @@ pub fn popup(
                         .when(active, |d| d.bg(theme::bg_selected()))
                         .on_mouse_move(move |_, window, cx| hover(i, window, cx))
                         .on_click(move |_, window, cx| pick(i, window, cx))
-                        .child(icon(kind_icon(item.kind)).size_4().text_color(if active { theme::text() } else { theme::text_muted() }))
+                        .child(match named {
+                            Some(agent) => crate::ui::agent_logo(agent, 16.),
+                            None => icon(if item.insert.trim_end() == crate::arena_mention::TAG { "swords" } else { kind_icon(item.kind) }).size_4().text_color(if active { theme::text() } else { theme::text_muted() }).into_any_element(),
+                        })
                         .child(
                             div()
                                 .flex_none()
@@ -259,7 +265,7 @@ pub fn popup(
                                 .truncate()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
-                                .child(format!("{ch}{}", item.name)),
+                                .child(if named.is_some() { item.name.clone() } else { format!("{ch}{}", item.name) }),
                         )
                         .when_some(item.argument_hint.clone().filter(|h| !h.is_empty()), |d, h| {
                             d.child(div().flex_none().max_w(px(160.)).truncate().text_color(theme::text_faint()).child(h))

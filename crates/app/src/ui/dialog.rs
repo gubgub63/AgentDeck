@@ -48,11 +48,6 @@ pub fn dialog_footer() -> Div {
     div().flex_none().h_flex().items_center().gap_2().px_5().py_3().border_t_1().border_color(theme::border())
 }
 
-/// Heading above a field or a list inside a popup.
-pub fn field_label(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(theme::TEXT_SMALL)).font_weight(FontWeight::MEDIUM).text_color(theme::text_muted()).child(text.into())
-}
-
 /// One bordered container whose children are rows separated by hairlines.
 pub fn row_group(rows: Vec<AnyElement>) -> Div {
     div()
@@ -71,6 +66,7 @@ fn button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
+        .justify_center()
         .h(px(30.))
         .px_3()
         .rounded(px(theme::RADIUS_CONTROL))

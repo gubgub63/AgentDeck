@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 
 use crate::AgentKind;
 
-/// Binary name of the official CLI (`claude` / `codex`).
+/// Binary name of the official CLI (`claude`, `codex`...).
 pub fn binary_name(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "claude",
         AgentKind::Codex => "codex",
+        AgentKind::Cursor => "cursor-agent",
+        AgentKind::Copilot => "copilot",
     }
 }
 
@@ -20,23 +22,18 @@ pub fn cli_installed(kind: AgentKind) -> bool {
     resolve_cli(kind).is_some()
 }
 
-/// Installed CLIs, Claude first when both exist.
+/// Installed CLIs, Claude first.
 pub fn installed_clis() -> Vec<AgentKind> {
-    let mut out = Vec::new();
-    if cli_installed(AgentKind::Claude) {
-        out.push(AgentKind::Claude);
-    }
-    if cli_installed(AgentKind::Codex) {
-        out.push(AgentKind::Codex);
-    }
-    out
+    AgentKind::ALL.into_iter().filter(|k| cli_installed(*k)).collect()
 }
 
-/// Resolve the CLI path: env override (`AGENTDECK_CLAUDE_BIN` / `AGENTDECK_CODEX_BIN`), then `PATH`.
+/// Resolve the CLI path: env override (`AGENTDECK_CLAUDE_BIN`, `AGENTDECK_CODEX_BIN`...), then `PATH`.
 pub fn resolve_cli(kind: AgentKind) -> Option<PathBuf> {
     let env_key = match kind {
         AgentKind::Claude => "AGENTDECK_CLAUDE_BIN",
         AgentKind::Codex => "AGENTDECK_CODEX_BIN",
+        AgentKind::Cursor => "AGENTDECK_CURSOR_BIN",
+        AgentKind::Copilot => "AGENTDECK_COPILOT_BIN",
     };
     if let Some(p) = std::env::var_os(env_key) {
         let path = PathBuf::from(p);

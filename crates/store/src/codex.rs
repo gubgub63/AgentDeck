@@ -171,6 +171,8 @@ pub(crate) fn list_all(root: &Path) -> Vec<ConversationSummary> {
                 updated_at_ms: h.updated_at_ms,
                 source: fp,
                 summary: None,
+                parent: None,
+                branch: None,
             })
         })
         .collect()

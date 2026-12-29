@@ -2,6 +2,7 @@
 //! the glue feeds it `CallInput`s and performs the `CallEffect`s it returns.
 #![allow(dead_code)]
 
+use crate::i18n::t;
 use std::time::{Duration, Instant};
 
 use crate::master::tokens_label;
@@ -173,14 +174,14 @@ impl Default for CallSession {
 /// "4 min 12 · 2 agents lancés · 1,8k tokens". Zero counts are left out.
 pub fn recap_label(secs: u64, agents: u32, tokens: u64) -> String {
     let mut parts = vec![match secs {
-        0 => "Moins d'une seconde".to_string(),
+        0 => t("Moins d'une seconde", "Less than a second").to_string(),
         1..=59 => format!("{secs} s"),
-        _ => format!("{} min {:02}", secs / 60, secs % 60),
+        _ => tr!("{} min {:02}", "{} min {:02}", secs / 60, secs % 60),
     }];
     match agents {
         0 => {}
-        1 => parts.push("1 agent lancé".to_string()),
-        n => parts.push(format!("{n} agents lancés")),
+        1 => parts.push(t("1 agent lancé", "1 agent launched").to_string()),
+        n => parts.push(tr!("{n} agents lancés", "{n} agents launched")),
     }
     if tokens > 0 {
         let plural = if tokens > 1 { "s" } else { "" };

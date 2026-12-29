@@ -5,7 +5,9 @@
 //! the face from a frontal cap, both rotated by `(yaw, pitch)`. At rest the planet looks
 //! three-quarter up-right; on hover it turns to face the user.
 
+use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::sync::RwLock;
 
 use gpui_kit::*;
 
@@ -157,8 +159,34 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
 }
 
+/// Planets handed out by [`assign`].
+static ASSIGNED: RwLock<Option<HashMap<String, AvatarKind>>> = RwLock::new(None);
+
+/// Share the planets out between the projects `keys`, in order: no two get the same one while
+/// another is free. Saturn is the Master's, so it goes last. A project added at the end changes
+/// nothing for the others.
+pub fn assign(keys: &[String]) {
+    if let Ok(mut slot) = ASSIGNED.write() {
+        *slot = Some(share_out(keys));
+    }
+}
+
+fn share_out(keys: &[String]) -> HashMap<String, AvatarKind> {
+    let mut used = AvatarKind::ALL.map(|kind| usize::from(kind == AvatarKind::Saturn));
+    let mut out = HashMap::new();
+    for key in keys {
+        let first = (fnv1a64(key.as_bytes()) % 6) as usize;
+        let least = used.iter().copied().min().unwrap_or(0);
+        let ix = (0..6).map(|step| (first + step) % 6).find(|ix| used[*ix] == least).unwrap_or(first);
+        used[ix] += 1;
+        out.insert(key.clone(), AvatarKind::ALL[ix]);
+    }
+    out
+}
+
 pub fn avatar_for_key(key: &str) -> AvatarKind {
-    AvatarKind::ALL[(fnv1a64(key.as_bytes()) % 6) as usize]
+    let assigned = ASSIGNED.read().ok().and_then(|a| a.as_ref()?.get(key).copied());
+    assigned.unwrap_or(AvatarKind::ALL[(fnv1a64(key.as_bytes()) % 6) as usize])
 }
 
 /// Avatar and animation key of a project: its path, or its name when the path is empty.
@@ -815,12 +843,7 @@ fn cue_color(cue: AvatarCue) -> Option<Hsla> {
     }
 }
 
-/// 38×38 px flat avatar painted on the GPU (no SVG, no bitmap).
-pub fn render(kind: AvatarKind, pose: AvatarPose, cue: AvatarCue) -> impl IntoElement {
-    render_at(kind, pose, cue, AVATAR_SIZE)
-}
-
-/// Same avatar, painted into a `size`×`size` box.
+/// Flat avatar painted on the GPU (no SVG, no bitmap) into a `size`×`size` box.
 pub fn render_at(kind: AvatarKind, pose: AvatarPose, cue: AvatarCue, size: f32) -> impl IntoElement {
     let scale = size / AVATAR_SIZE;
     canvas(
@@ -869,6 +892,19 @@ mod tests {
         for kind in AvatarKind::ALL {
             assert!(seen.contains(&kind), "{kind:?} never produced");
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn projects_share_the_planets_without_twins() {
+        let keys: Vec<String> = (0..5).map(|i| format!("/projects/p{i}")).collect();
+        let five = share_out(&keys);
+        let kinds: std::collections::HashSet<_> = five.values().copied().collect();
+        assert_eq!(kinds.len(), 5);
+        assert!(!kinds.contains(&AvatarKind::Saturn), "the Master's planet goes last");
+        // More projects than planets: the first ones keep theirs.
+        let more: Vec<String> = (0..9).map(|i| format!("/projects/p{i}")).collect();
+        let nine = share_out(&more);
+        assert!(keys.iter().all(|k| nine[k] == five[k]));
     }
 
     #[core::prelude::v1::test]
@@ -1214,6 +1250,5 @@ mod tests {
         let working = working_activity_pose();
         assert!(working.tilt_deg != 0.0);
         assert!(working.look_dx != 0.0 && working.look_dy != 0.0);
-        assert_eq!(ACTIVITY_AVATAR_SIZE, 19.0);
     }
 }

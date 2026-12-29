@@ -6,6 +6,7 @@
 //!   skills, MCP prompts) are forwarded to the CLI.
 //! - Interactive TUI-only commands (`/vim`, `/config`...) are hidden and answered locally.
 
+use crate::i18n::t;
 use std::path::Path;
 
 use agentdeck_core::{AgentKind, CompletionItem, CompletionKind};
@@ -126,6 +127,8 @@ fn agent_name(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "Claude Code",
         AgentKind::Codex => "Codex",
+        AgentKind::Cursor => "Cursor",
+        AgentKind::Copilot => "Copilot",
     }
 }
 
@@ -133,6 +136,8 @@ fn cli_commands(kind: AgentKind) -> &'static [(&'static str, Option<&'static str
     match kind {
         AgentKind::Claude => &CLAUDE_CLI,
         AgentKind::Codex => &CODEX_CLI,
+        // They tell theirs once started.
+        AgentKind::Cursor | AgentKind::Copilot => &[],
     }
 }
 
@@ -143,25 +148,58 @@ fn is_tui_only(name: &str) -> bool {
 /// French hint for a TUI-only command, pointing at the AgentDeck equivalent when there is one.
 fn tui_hint(name: &str, kind: AgentKind) -> String {
     let specific = match name {
-        "voice" => Some("Pour dicter, utilisez le bouton micro du composer."),
-        "config" => Some("Ouvrez les Réglages avec /settings ou ⌘,."),
-        "resume" => Some("Reprenez une conversation depuis la liste latérale ou la palette ⌘K."),
-        "quit" | "exit" => Some("Quittez AgentDeck avec ⌘Q."),
-        "vim" => Some("Le mode Vim n'existe que dans le terminal ; le composer AgentDeck reste un éditeur standard."),
-        "terminal-setup" => Some("Rien à configurer : Entrée envoie, Maj+Entrée insère une ligne."),
+        "voice" => Some(t("Pour dicter, utilisez le bouton micro du composer.", "To dictate, use the mic button in the composer.")),
+        "config" => Some(t("Ouvrez les Réglages avec /settings ou ⌘,.", "Open Settings with /settings or ⌘,.")),
+        "resume" => Some(t("Reprenez une conversation depuis la liste latérale ou la palette ⌘K.", "Resume a chat from the sidebar or the ⌘K palette.")),
+        "quit" | "exit" => Some(t("Quittez AgentDeck avec ⌘Q.", "Quit AgentDeck with ⌘Q.")),
+        "vim" => Some(t("Le mode Vim n'existe que dans le terminal ; le composer AgentDeck reste un éditeur standard.", "Vim mode only exists in the terminal; the AgentDeck composer is a standard editor.")),
+        "terminal-setup" => Some(t("Rien à configurer : Entrée envoie, Maj+Entrée insère une ligne.", "Nothing to set up: Enter sends, Shift+Enter adds a line.")),
         "keybindings" => {
-            Some("Raccourcis AgentDeck : ⌘K palette, ⌘N Claude, ⇧⌘N Codex, ⌘/ modèle, ⌘. effort, ⌘, réglages, ⇧⌘D modifications.")
+            Some(t("Raccourcis AgentDeck : ⌘K palette, ⌘N Claude, ⇧⌘N Codex, ⌘/ modèle, ⌘. effort, ⌘, réglages, ⇧⌘D modifications.", "AgentDeck shortcuts: ⌘K palette, ⌘N Claude, ⇧⌘N Codex, ⌘/ model, ⌘. effort, ⌘, settings, ⇧⌘D changes."))
         }
-        "statusline" => Some("Les quotas sont affichés en bas de la barre latérale (/usage pour le détail)."),
-        "ide" => Some("Les fichiers modifiés sont dans le panneau Modifications (/diff ou ⇧⌘D)."),
-        "mcp" => Some("Les serveurs MCP et leur statut sont listés dans le menu / du composer."),
-        "doctor" => Some("Lancez le diagnostic dans un terminal, ou tapez !claude doctor ici."),
+        "statusline" => Some(t("Les quotas sont affichés en bas de la barre latérale (/usage pour le détail).", "Usage limits are shown at the bottom of the sidebar (/usage for details).")),
+        "ide" => Some(t("Les fichiers modifiés sont dans le panneau Modifications (/diff ou ⇧⌘D).", "Changed files are in the Changes panel (/diff or ⇧⌘D).")),
+        "mcp" => Some(t("Les serveurs MCP et leur statut sont listés dans le menu / du composer.", "MCP servers and their status are listed in the composer's / menu.")),
+        "doctor" => Some(t("Lancez le diagnostic dans un terminal, ou tapez !claude doctor ici.", "Run the diagnostic in a terminal, or type !claude doctor here.")),
         _ => None,
     };
-    let lead = format!("/{name} n'est disponible que dans le terminal interactif {}.", agent_name(kind));
+    let lead = tr!("/{name} n'est disponible que dans le terminal interactif {}.", "/{name} only works in the interactive {} terminal.", agent_name(kind));
     match specific {
         Some(s) => format!("{lead} {s}"),
-        None => format!("{lead} AgentDeck ne l'envoie pas au CLI."),
+        None => tr!("{lead} AgentDeck ne l'envoie pas au CLI.", "{lead} AgentDeck does not send it to the CLI."),
+    }
+}
+
+/// The French text of a command table, in the language of the app.
+fn shown(text: &'static str) -> &'static str {
+    if !crate::i18n::is_en() {
+        return text;
+    }
+    match text {
+        "Se connecter au compte de l'agent (navigateur)" => "Sign in to the agent's account (browser)",
+        "Se déconnecter du compte de l'agent" => "Sign out of the agent's account",
+        "Afficher les quotas d'abonnement (5h, 7d)" => "Show plan usage limits (5h, 7d)",
+        "Agent, connexion, modèle, permission, session et dossier" => "Agent, sign-in, model, permission, session and folder",
+        "Nouvelle conversation vierge" => "New empty chat",
+        "[nom]" => "[name]",
+        "Changer de modèle" => "Switch model",
+        "Changer le mode de permission" => "Change the permission mode",
+        "Passer en mode Plan, puis envoyer le message" => "Switch to Plan mode, then send the message",
+        "Tout autoriser sans confirmation (éditions et commandes)" => "Allow everything without asking (edits and commands)",
+        "Autoriser automatiquement les éditions de fichiers" => "Allow file edits automatically",
+        "Ouvrir les Réglages" => "Open Settings",
+        "Afficher ou masquer le panneau Modifications" => "Show or hide the Changes panel",
+        "Lister les commandes disponibles" => "List available commands",
+        "Résumer l'historique pour libérer du contexte" => "Summarize history to free up context",
+        "Créer un CLAUDE.md pour ce projet" => "Create a CLAUDE.md for this project",
+        "Relire les changements" => "Review changes",
+        "Revue de sécurité des changements" => "Security review of the changes",
+        "Simplifier le code modifié" => "Simplify the changed code",
+        "Afficher l'usage du contexte" => "Show context usage",
+        "Coût de la session" => "Session cost",
+        "Question rapide sans interrompre" => "Quick question without interrupting",
+        "Relire les changements non commités" => "Review uncommitted changes",
+        other => other,
     }
 }
 
@@ -189,10 +227,10 @@ pub fn merge_completions(
     backend: Option<&[CompletionItem]>,
     local: &[CompletionItem],
 ) -> Vec<CompletionItem> {
-    let mut out: Vec<CompletionItem> = NATIVES.iter().map(|(n, h, d)| item(n, *h, d)).collect();
+    let mut out: Vec<CompletionItem> = NATIVES.iter().map(|(n, h, d)| item(n, h.map(shown), shown(d))).collect();
     for (n, h, d) in cli_commands(kind) {
         if !out.iter().any(|i| i.name == *n) {
-            out.push(item(n, *h, d));
+            out.push(item(n, h.map(shown), shown(d)));
         }
     }
     for it in local {
@@ -314,6 +352,7 @@ pub fn discover_local_commands(kind: AgentKind, home: Option<&Path>, project: Op
             }
             '$'
         }
+        AgentKind::Cursor | AgentKind::Copilot => '/',
     };
     let mut out: Vec<CompletionItem> = Vec::new();
     let all = commands
@@ -367,7 +406,7 @@ pub fn parse_slash_command(text: &str, kind: AgentKind) -> SlashRoute {
     let claude_only = CLAUDE_CLI.iter().any(|(n, ..)| *n == name) && !cli_commands(kind).iter().any(|(n, ..)| *n == name);
     if claude_only {
         return SlashRoute::UnsupportedInteractive {
-            hint: format!("/{name} n'existe pas dans {}. AgentDeck ne l'envoie pas au CLI.", agent_name(kind)),
+            hint: tr!("/{name} n'existe pas dans {}. AgentDeck ne l'envoie pas au CLI.", "/{name} does not exist in {}. AgentDeck does not send it to the CLI.", agent_name(kind)),
             command: name,
         };
     }
@@ -394,7 +433,7 @@ pub fn help_text(kind: AgentKind, backend: Option<&[CompletionItem]>, local: &[C
         .filter(|i| prefix_of(i) == '/' && i.kind != CompletionKind::McpServer && !NATIVES.iter().any(|(n, ..)| *n == i.name))
         .map(|i| format!("/{}", i.name))
         .collect();
-    format!("AgentDeck : {}  ·  {} : {}", natives.join(" "), agent_name(kind), cli.join(" "))
+    tr!("AgentDeck : {}  ·  {} : {}", "AgentDeck: {}  ·  {}: {}", natives.join(" "), agent_name(kind), cli.join(" "))
 }
 
 #[cfg(test)]

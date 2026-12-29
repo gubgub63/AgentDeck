@@ -77,6 +77,8 @@ pub fn hydrate() {
     let merged = merge_path(&merge_path(&current, &shell_path), &standard_paths(home.as_deref()).join(":"));
     // SAFETY: called at the very start of `main`, before the runtime or any other thread exists.
     unsafe {
+        // Inherited by every agent and what it starts.
+        std::env::set_var(crate::browser::servers::MARK, "1");
         if merged != current {
             std::env::set_var("PATH", &merged);
         }

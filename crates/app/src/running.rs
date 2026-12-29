@@ -20,18 +20,11 @@ pub struct RunningEntry {
     pub status: SubagentStatus,
 }
 
-/// Sidebar Mission Control row: live running count and needs-attention count.
+/// Sidebar Mission Control button: live running count and needs-attention count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MissionNav {
     pub running: usize,
     pub attention: usize,
-}
-
-impl MissionNav {
-    pub fn badge(self) -> Option<usize> {
-        let n = self.running + self.attention;
-        (n > 0).then_some(n)
-    }
 }
 
 /// Working sessions plus every running subagent, sessions first then pane order.
@@ -90,7 +83,11 @@ pub fn elapsed_label(started_at_ms: i64, now_ms: i64) -> String {
     if started_at_ms <= 0 {
         return String::new();
     }
-    let secs = ((now_ms - started_at_ms).max(0) / 1000) as u64;
+    duration_label(now_ms - started_at_ms)
+}
+
+pub fn duration_label(ms: i64) -> String {
+    let secs = (ms.max(0) / 1000) as u64;
     if secs < 60 {
         format!("{secs}s")
     } else {
@@ -158,7 +155,6 @@ mod tests {
         let nav = nav_state(&sessions, &running);
         assert_eq!(nav.running, 3);
         assert_eq!(nav.attention, 0);
-        assert_eq!(nav.badge(), Some(3));
     }
 
     #[test]
@@ -172,7 +168,6 @@ mod tests {
         let nav = nav_state(&sessions, &running);
         assert_eq!(nav.running, 1);
         assert_eq!(nav.attention, 2);
-        assert_eq!(nav.badge(), Some(3));
         let idle = [sess(0, AttentionState::Idle)];
         let nav = nav_state(&idle, &collect_running(&idle, &[]));
         assert_eq!(
@@ -182,7 +177,6 @@ mod tests {
                 attention: 0
             }
         );
-        assert_eq!(nav.badge(), None);
     }
 
     #[test]

@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use agentdeck_core::arena::{judge_prompt, Contender, Verdict, Winner};
 use agentdeck_core::cli::installed_clis;
-use agentdeck_core::{AgentKind, ApprovalDecision, PermissionLevel};
+use agentdeck_core::{worktree, AgentKind, ApprovalDecision, PermissionLevel};
 use gpui_kit::*;
 
+use super::arena_state::ONLY_FINISHER;
 use crate::session::Status;
 use crate::workspace::Workspace;
 
@@ -51,6 +52,46 @@ impl Workspace {
         let wanted = self.arena_run.as_ref().and_then(|run| run.worktree(who).ok()).map(|w| &w.path);
         let shown = self.panes[who.index()].read(cx).worktree.as_ref().map(|w| &w.path);
         wanted.is_some() && wanted == shown
+    }
+
+    fn arena_is_open(&self, ix: usize, cx: &App) -> bool {
+        self.arena_run.as_ref().is_some_and(|run| ix < run.candidate_count())
+            && Winner::from_index(ix).is_some_and(|who| self.arena_holds(who, cx))
+    }
+
+    /// What stands over each chat on screen: a candidate, or nothing. `None` when no candidate is there.
+    pub(crate) fn arena_columns(&self, cx: &App) -> Option<Vec<Option<usize>>> {
+        let shown = self.layout.leaves().into_iter().map(|ix| Some(ix).filter(|ix| self.arena_is_open(*ix, cx)));
+        // Stacked chats have no column of their own: only the candidates are named then.
+        let side_by_side = self.layout.columns() == self.layout.count();
+        let columns: Vec<_> = shown.filter(|c| side_by_side || c.is_some()).collect();
+        columns.iter().any(Option::is_some).then_some(columns)
+    }
+
+    /// The user closed the chat of every candidate: the contest is over. What they wrote stays on
+    /// disk and the project is told where; only empty copies are removed.
+    pub(crate) fn arena_end_if_left(&mut self, cx: &mut Context<Self>) {
+        let Some(count) = self.arena_run.as_ref().map(|run| run.candidate_count()) else { return };
+        if (0..count).any(|ix| self.arena_is_open(ix, cx)) {
+            return;
+        }
+        self.arena_close_judge(cx);
+        self.arena_live = None;
+        let Some(run) = self.arena_run.take() else { return };
+        let mut kept = Vec::new();
+        for wt in &run.worktrees {
+            // A copy that cannot be read is not known to be empty.
+            if worktree::diff_stat(wt).is_ok_and(|stat| stat.files == 0) {
+                let _ = worktree::remove(wt);
+            } else {
+                kept.push(wt.branch.clone());
+            }
+        }
+        if !kept.is_empty() {
+            let text = tr!("Arena fermée. Le travail des candidats reste dans leurs copies : {}.", "Arena closed. The work of the candidates stays in their copies: {}.", kept.join(", "));
+            self.panes[self.focused].clone().update(cx, |p, cx| p.push_notice(text, cx));
+        }
+        cx.notify();
     }
 
     fn arena_candidate(&self, who: Winner, cx: &App) -> Candidate {
@@ -141,7 +182,7 @@ impl Workspace {
         if ready.len() < 2 {
             live.verdict = ready.first().map(|base| Verdict {
                 base: *base,
-                why: "Seul candidat arrivé au bout.".into(),
+                why: ONLY_FINISHER.into(),
                 grafts: Vec::new(),
             });
             live.round = Round::Done;
@@ -188,6 +229,7 @@ impl Workspace {
                 let focus = window.focused(cx);
                 pane.update(cx, |p, cx| {
                     p.permission = PermissionLevel::Ask;
+                    p.solo = true;
                     p.begin_with(kind, project, None, Some(folder), None, window, cx);
                     p.autosend(prompt, cx);
                 });

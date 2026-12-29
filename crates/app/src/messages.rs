@@ -1,12 +1,12 @@
 //! Transcript rendering: virtualized list, cached markdown, tool steps, approval cards.
 
+use crate::i18n::t;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use agentdeck_core::ApprovalDecision;
 use gpui_kit::component::button::*;
-use gpui_kit::component::input::Textarea;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{Sizable as _, StyledExt as _};
@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chat_pane::ChatPane;
-use crate::session::{self, ApprovalState, BashStatus, Item, Status, ToolState};
+use crate::session::{self, ApprovalState, Ask, BashStatus, Item, Status, ToolState};
 use crate::settings::{self, UserBubbleColor};
 use crate::transcript::{self, Row, TranscriptSnapshot};
 use crate::ui::{self, icon};
@@ -43,6 +43,7 @@ fn tool_group_summary(items: &[Item]) -> String {
     let mut reads = 0;
     let mut cmds = 0;
     let mut edits = 0;
+    let mut searches = 0;
     let mut other = 0;
     for item in items {
         let Item::Tool { name, .. } = item else { continue };
@@ -50,23 +51,73 @@ fn tool_group_summary(items: &[Item]) -> String {
             "file-text" => reads += 1,
             "terminal" => cmds += 1,
             "file-pen" => edits += 1,
+            "search" => searches += 1,
             _ => other += 1,
         }
     }
     let mut parts = Vec::new();
     if reads > 0 {
-        parts.push(plural(reads, "fichier lu", "fichiers lus"));
+        parts.push(plural(reads, t("fichier lu", "file read"), t("fichiers lus", "files read")));
     }
     if cmds > 0 {
-        parts.push(plural(cmds, "commande", "commandes"));
+        parts.push(plural(cmds, t("commande", "command"), t("commandes", "commands")));
     }
     if edits > 0 {
-        parts.push(plural(edits, "fichier modifié", "fichiers modifiés"));
+        parts.push(plural(edits, t("fichier modifié", "file edited"), t("fichiers modifiés", "files edited")));
+    }
+    if searches > 0 {
+        parts.push(plural(searches, t("recherche", "search"), t("recherches", "searches")));
     }
     if other > 0 {
-        parts.push(plural(other, "autre", "autres"));
+        parts.push(plural(other, t("autre", "other"), t("autres", "others")));
     }
-    format!("{} étapes · {}", items.len(), parts.join(", "))
+    format!("{} · {}", plural(items.len(), t("étape", "step"), t("étapes", "steps")), parts.join(", "))
+}
+
+/// What a folded turn holds: "12 étapes · 3 fichiers lus, 2 commandes · 2 messages".
+fn turn_summary(items: &[Item]) -> String {
+    let steps: Vec<Item> = items.iter().filter(|i| matches!(i, Item::Tool { .. })).cloned().collect();
+    let messages = items.iter().filter(|i| matches!(i, Item::Assistant(_))).count();
+    let mut parts = Vec::new();
+    if !steps.is_empty() {
+        parts.push(tool_group_summary(&steps));
+    }
+    if messages > 0 {
+        parts.push(plural(messages, t("message", "message"), t("messages", "messages")));
+    }
+    parts.join(" · ")
+}
+
+/// A plan the agent submitted, and what became of it.
+fn plan_card(state: ApprovalState, body: AnyElement) -> AnyElement {
+    let (word, color) = match state {
+        ApprovalState::Pending => (t("À valider", "To approve"), theme::amber()),
+        ApprovalState::Allowed => (t("Validé", "Approved"), theme::green()),
+        ApprovalState::Denied => (t("Refusé", "Denied"), theme::red()),
+    };
+    div()
+        .v_flex()
+        .w_full()
+        .rounded(px(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::bg_surface())
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .h(px(38.))
+                .px_4()
+                .border_b_1()
+                .border_color(theme::border())
+                .text_size(px(theme::TEXT_UI))
+                .child(icon("list-checks").size_3p5().text_color(theme::text_muted()))
+                .child(div().flex_1().child("Plan"))
+                .child(div().text_color(color).child(word)),
+        )
+        .child(div().px_4().py_3().child(body))
+        .into_any_element()
 }
 
 /// From this many steps in a row, they share a heading that folds them.
@@ -106,6 +157,10 @@ fn markdown_style() -> TextViewStyle {
                 .line_height(relative(1.55))
                 .text_size(px(11.5)),
         )
+        // Rules between the rows only: a boxed grid weighs more than the text around it.
+        .table(StyleRefinement::default().bg(transparent_black()).border_0().rounded(px(0.)))
+        .table_head(StyleRefinement::default().bg(transparent_black()).text_color(theme::text_muted()))
+        .table_cell(StyleRefinement::default().border_color(transparent_black()))
 }
 
 /// Corner of a fenced code block: language tag and a copy button.
@@ -127,7 +182,7 @@ fn code_block_corner(lang: Option<SharedString>, code: SharedString) -> Div {
             )
         })
         .child(
-            ui::icon_button(("code-copy", id), "copy", "Copier le code")
+            ui::icon_button(("code-copy", id), "copy", t("Copier le code", "Copy code"))
                 .size(px(22.))
                 .text_color(theme::text_faint())
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
@@ -143,23 +198,24 @@ fn inline_code_style() -> StyleRefinement {
         .text_size(px(13.))
 }
 
-fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
+pub(crate) fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
     Some(match (icon, running) {
-        ("terminal", false) => "Exécuté",
-        ("terminal", true) => "Exécute",
-        ("file-pen", false) => "Modifié",
-        ("file-pen", true) => "Modifie",
-        ("file-text", false) => "Lu",
-        ("file-text", true) => "Lit",
-        ("search", false) => "Recherché",
-        ("search", true) => "Recherche",
-        ("globe", false) => "Consulté",
-        ("globe", true) => "Consulte",
+        ("terminal", false) => t("Exécuté", "Ran"),
+        ("terminal", true) => t("Exécute", "Running"),
+        ("file-pen", false) => t("Modifié", "Edited"),
+        ("file-pen", true) => t("Modifie", "Editing"),
+        ("file-text", false) => t("Lu", "Read"),
+        ("file-text", true) => t("Lit", "Reading"),
+        ("search", false) => t("Recherché", "Searched"),
+        ("search", true) => t("Recherche", "Searching"),
+        ("globe", false) => t("Consulté", "Fetched"),
+        ("globe", true) => t("Consulte", "Fetching"),
+        ("message-square", _) => "Question",
         _ => return None,
     })
 }
 
-fn tool_target(icon: &str, summary: &str) -> String {
+pub(crate) fn tool_target(icon: &str, summary: &str) -> String {
     if matches!(icon, "file-pen" | "file-text") && !summary.contains(' ') {
         summary.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(summary).to_string()
     } else {
@@ -168,9 +224,19 @@ fn tool_target(icon: &str, summary: &str) -> String {
 }
 
 pub(crate) fn tool_icon(name: &str) -> &'static str {
+    if agentdeck_core::browser_tool(name).is_some() {
+        return "globe";
+    }
+    if agentdeck_core::agents_tool(name).is_some() {
+        return "users";
+    }
     let n = name.to_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| n.contains(k));
-    if has(&["bash", "shell", "command", "exec", "terminal"]) {
+    if has(&["askuser"]) {
+        "message-square"
+    } else if has(&["todo", "planmode"]) {
+        "list-checks"
+    } else if has(&["bash", "shell", "command", "exec", "terminal"]) {
         "terminal"
     } else if has(&["edit", "write", "patch", "apply", "notebook", "change"]) {
         "file-pen"
@@ -216,8 +282,8 @@ fn delta_label(adds: u32, dels: u32) -> Div {
         .h_flex()
         .gap_2()
         .flex_none()
-        .child(div().text_color(theme::diff_add()).child(format!("+{adds}")))
-        .child(div().text_color(theme::diff_del()).child(format!("\u{2212}{dels}")))
+        .when(adds > 0 || dels == 0, |d| d.child(div().text_color(theme::diff_add()).child(format!("+{adds}"))))
+        .when(dels > 0, |d| d.child(div().text_color(theme::diff_del()).child(format!("\u{2212}{dels}"))))
 }
 
 /// What a message shows besides its text. Looking for it reads the disk, so it is done once per
@@ -356,7 +422,11 @@ impl TranscriptView {
 
     /// The parsed reply at `item_ix`, or `None` when that item is not a reply.
     fn reply_state(&mut self, item_ix: usize, pane: &Entity<ChatPane>, cx: &mut Context<Self>) -> Option<Entity<TextViewState>> {
-        let Some(Item::Assistant(text)) = pane.read(cx).transcript.items.get(item_ix) else { return None };
+        let text = match pane.read(cx).transcript.items.get(item_ix) {
+            Some(Item::Assistant(text)) => text,
+            Some(Item::Approval { ask: Ask::Plan(plan), .. }) if !plan.is_empty() => plan,
+            _ => return None,
+        };
         if let Some((_, state)) = self.markdown.get(&item_ix).filter(|(made_from, _)| made_from.as_ref() == text) {
             return Some(state.clone());
         }
@@ -398,8 +468,10 @@ impl Render for TranscriptView {
         let pane = self.pane.clone();
         let rows = self.rows.clone();
         let view = cx.entity().clone();
+        let away = !self.is_following();
         div()
             .id("transcript")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -410,6 +482,14 @@ impl Render for TranscriptView {
                 .flex_1()
                 .size_full(),
             )
+            .when(away, |d| {
+                d.child(
+                    ui::to_latest("chat-latest", t("Derniers messages", "Latest messages"), false).on_click(cx.listener(|this, _, _, cx| {
+                        this.follow_tail();
+                        cx.notify();
+                    })),
+                )
+            })
     }
 }
 
@@ -436,6 +516,7 @@ impl TranscriptView {
         };
         let inner = match row {
             Row::Streaming => self.render_stream(cx),
+            Row::Fold { start, end } => pane_ent.update(cx, |p, cx| p.render_fold(start, end, cx)),
             Row::Tools { start, end } => {
                 pane_ent.update(cx, |p, cx| p.render_tool_group(start, end, cx))
             }
@@ -448,7 +529,9 @@ impl TranscriptView {
                         !p.transcript.streaming.is_empty(),
                         p.transcript.status,
                     );
-                    if is_reply {
+                    if let Some(Item::Approval { state: approval, .. }) = p.transcript.items.get(item_ix) {
+                        plan_card(*approval, markdown_block(state, p.session_cwd()))
+                    } else if is_reply {
                         pane_ent.update(cx, |p, cx| p.render_reply_cached(item_ix, state, cx))
                     } else {
                         let cwd = p.session_cwd();
@@ -566,6 +649,37 @@ impl ChatPane {
         cx.notify();
     }
 
+    /// Open or close the work of the finished turn that starts at `start`.
+    fn toggle_turn(&mut self, start: usize, cx: &mut Context<Self>) {
+        if !self.open_turns.remove(&start) {
+            self.open_turns.insert(start);
+        }
+        self.sync_transcript_view(cx);
+        self.tool_layout_changed(cx);
+    }
+
+    /// One line in place of what the agent did before its reply.
+    pub(crate) fn render_fold(&self, start: usize, end: usize, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.open_turns.contains(&start);
+        div()
+            .id(("turn-fold", self.index * 100_000 + start))
+            .debug_selector(|| format!("turn-fold-{start}"))
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .h(px(30.))
+            .border_b_1()
+            .border_color(theme::border())
+            .cursor_pointer()
+            .text_size(px(theme::TEXT_UI))
+            .text_color(theme::text_muted())
+            .hover(|d| d.text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_turn(start, cx)))
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }).size_3().flex_none())
+            .child(div().min_w_0().truncate().child(turn_summary(&self.transcript.items[start..end])))
+            .into_any_element()
+    }
+
     pub(crate) fn render_tool_group(&self, start: usize, end: usize, cx: &mut Context<Self>) -> AnyElement {
         let items = &self.transcript.items[start..end];
         let count = |wanted: ToolState| items.iter().filter(|i| matches!(i, Item::Tool { state, .. } if *state == wanted)).count();
@@ -594,7 +708,7 @@ impl ChatPane {
                     .child(icon(if expanded { "chevron-down" } else { "chevron-right" }).size_3().flex_none())
                     .child(div().min_w_0().truncate().child(tool_group_summary(items)))
                     .when(failed > 0, |d| {
-                        d.child(div().flex_none().text_color(theme::red()).child(plural(failed, "échec", "échecs")))
+                        d.child(div().flex_none().text_color(theme::red()).child(plural(failed, t("échec", "failed"), t("échecs", "failed"))))
                     }),
             );
         }
@@ -636,8 +750,10 @@ impl ChatPane {
             .items_center()
             .gap_1()
             .child(
-                ui::icon_button(("copy", self.index * 100_000 + ix), "copy", "Copier")
+                ui::icon_button(("copy", self.index * 100_000 + ix), "copy", t("Copier", "Copy"))
                     .size(px(26.))
+                    // The glyph, not its hover square, lines up with the text.
+                    .ml(px(-5.))
                     .text_color(theme::text_faint())
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()))),
             )
@@ -657,7 +773,7 @@ impl ChatPane {
             let mut card = div()
                 .v_flex()
                 .w_full()
-                .gap_2()
+                .gap_1()
                 .px_4()
                 .py_3()
                 .rounded(px(theme::RADIUS_CARD))
@@ -671,7 +787,7 @@ impl ChatPane {
                         .items_center()
                         .justify_between()
                         .text_color(theme::text_muted())
-                        .child(if files.len() == 1 { "1 fichier modifié".to_string() } else { format!("{} fichiers modifiés", files.len()) })
+                        .child(plural(files.len(), t("fichier modifié", "file edited"), t("fichiers modifiés", "files edited")))
                         .when(has_delta, |d| d.child(delta_label(adds, dels))),
                 );
             for (path, delta) in files {
@@ -684,7 +800,16 @@ impl ChatPane {
                         .items_center()
                         .justify_between()
                         .gap_3()
+                        .h(px(28.))
+                        .px_2()
+                        .mx(px(-8.))
+                        .rounded(px(theme::RADIUS_CONTROL))
                         .cursor_pointer()
+                        .hover(|d| d.bg(theme::bg_hover()))
+                        .tooltip({
+                            let full = SharedString::from(path.clone());
+                            move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_changed_file(path_open.clone(), cx);
                         }))
@@ -709,8 +834,8 @@ impl ChatPane {
             .gap_1p5()
             .child(markdown_block(state, self.session_cwd()))
             .children(thumbs)
-            .child(actions)
             .children(card.map(|c| div().pt_2().child(c)))
+            .child(actions)
             .into_any_element()
     }
 
@@ -736,10 +861,25 @@ impl ChatPane {
     }
 
     fn render_user_message(&self, ix: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
+        // Not written by the user: the reports of the agents this one had at work.
+        if let Some(tasks) = crate::delegate::reported(text) {
+            let names = tasks.iter().map(|t| format!("« {t} »")).collect::<Vec<_>>().join(", ");
+            let word = if tasks.len() > 1 { t("Rapports reçus", "Reports received") } else { t("Rapport reçu", "Report received") };
+            return div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .child(icon("users").size_3p5().flex_none())
+                .child(div().min_w_0().truncate().child(tr!("{word} : {names}", "{word}: {names}")))
+                .into_any_element();
+        }
         let facts = self.facts(ix, text, |cwd| MessageFacts {
             images: crate::images::paths_in(text, cwd),
             files: Vec::new(),
-            shown: crate::images::without_path_lines(text, cwd).into(),
+            shown: crate::images::without_path_lines(agentdeck_core::arena::task_of(text), cwd).into(),
         });
         let can_rewind = self.has_checkpoint(ix);
         let editing = self.user_edit.as_ref().is_some_and(|e| e.ix == ix);
@@ -764,7 +904,7 @@ impl ChatPane {
                     .items_center()
                     .text_size(px(theme::TEXT_TINY))
                     .text_color(theme::text_faint())
-                    .child("Arrêt…")
+                    .child(t("Arrêt…", "Stopping…"))
                     .into_any_element()
             } else if draft_ok {
                 div()
@@ -780,7 +920,7 @@ impl ChatPane {
                     .bg(theme::bg_selected())
                     .hover(|d| d.bg(theme::bg_hover()))
                     .on_click(cx.listener(|this, _, window, cx| this.submit_user_edit(window, cx)))
-                    .child("Envoyer")
+                    .child(t("Envoyer", "Send"))
                     .into_any_element()
             } else {
                 div()
@@ -792,7 +932,7 @@ impl ChatPane {
                     .items_center()
                     .text_size(px(theme::TEXT_TINY))
                     .text_color(theme::text_faint())
-                    .child("Envoyer")
+                    .child(t("Envoyer", "Send"))
                     .into_any_element()
             };
             user_bubble(div(), settings::user_bubble(), theme::is_dark())
@@ -805,7 +945,7 @@ impl ChatPane {
                     div()
                         .w_full()
                         .min_h(px(22.))
-                        .child(Textarea::new(&self.edit_input).appearance(false).bordered(false)),
+                        .child(crate::mention::field(&self.edit_input)),
                 )
                 .child(
                     div()
@@ -826,7 +966,7 @@ impl ChatPane {
                                 .text_color(theme::text_muted())
                                 .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
                                 .on_click(cx.listener(|this, _, window, cx| this.cancel_user_edit(window, cx)))
-                                .child("Annuler"),
+                                .child(t("Annuler", "Cancel")),
                         )
                         .child(send),
                 )
@@ -839,16 +979,18 @@ impl ChatPane {
                     .min_w_0()
                     .text_size(px(theme::TEXT_CHAT))
                     .line_height(relative(theme::LINE_CHAT))
-                    .child(gpui_kit::base::SelectableText::new(
-                        ("user-text", self.index * 100_000 + ix),
-                        facts.shown.clone(),
-                    ))
+                    .child(match crate::mention::find(&facts.shown) {
+                        mentions if mentions.is_empty() => {
+                            gpui_kit::base::SelectableText::new(("user-text", self.index * 100_000 + ix), facts.shown.clone()).into_any_element()
+                        }
+                        mentions => crate::mention::message(&facts.shown, &mentions).into_any_element(),
+                    })
             });
             div().w_full().v_flex().items_end().gap_1().children(thumbs).children(bubble).into_any_element()
         };
 
         let copy_icon = if copied { "check" } else { "copy" };
-        let copy_tip = if copied { "Copié" } else { "Copier" };
+        let copy_tip = if copied { t("Copié", "Copied") } else { t("Copier", "Copy") };
         let actions = (!editing).then(|| {
             div()
                 .h_flex()
@@ -863,7 +1005,7 @@ impl ChatPane {
                         div()
                             .text_size(px(theme::TEXT_TINY))
                             .text_color(theme::text_faint())
-                            .child("Copié"),
+                            .child(t("Copié", "Copied")),
                     )
                 })
                 .child(
@@ -871,7 +1013,7 @@ impl ChatPane {
                         .on_click(cx.listener(move |this, _, _, cx| this.copy_user_message(ix, cx))),
                 )
                 .child(
-                    Self::user_action_button(("user-edit", self.index * 100_000 + ix), "pencil", "Modifier")
+                    Self::user_action_button(("user-edit", self.index * 100_000 + ix), "pencil", t("Modifier", "Edit"))
                         .on_click(cx.listener(move |this, _, window, cx| this.begin_user_edit(ix, window, cx))),
                 )
         });
@@ -894,7 +1036,7 @@ impl ChatPane {
                         .cursor_pointer()
                         .hover(|d| d.text_color(theme::text_muted()))
                         .on_click(cx.listener(move |this, _, _, cx| this.rewind_turn(ix, cx)))
-                        .child("Restaurer les fichiers avant ce tour"),
+                        .child(t("Restaurer les fichiers avant ce tour", "Restore files from before this turn")),
                 )
             })
             .into_any_element()
@@ -918,9 +1060,11 @@ impl ChatPane {
                 .text_color(theme::text_faint())
                 .child(div().min_w_0().text_center().child(text.clone()))
                 .into_any_element(),
-            Item::Approval { request_id, tool, description, state } => {
+            Item::Approval { request_id, tool, description, state, ask, .. } => {
                 if *state == ApprovalState::Pending {
                     div().into_any_element()
+                } else if let (Ask::Questions { questions, answers }, ApprovalState::Allowed) = (ask, *state) {
+                    crate::ask::answered(questions, answers).into_any_element()
                 } else {
                     self.render_approval(ix, request_id, tool, description, *state, cx)
                 }
@@ -1042,18 +1186,18 @@ impl ChatPane {
                     .items_center()
                     .gap_1()
                     .when(running, |d| {
-                        d.child(action("Arrêter", ("bash-stop", self.index * 100_000 + ix)).on_click(
+                        d.child(action(t("Arrêter", "Stop"), ("bash-stop", self.index * 100_000 + ix)).on_click(
                             cx.listener(move |this, _, _, cx| this.stop_bash(&stop_id, cx)),
                         ))
                     })
-                    .child(action("Copier", ("bash-copy", self.index * 100_000 + ix)).on_click(
+                    .child(action(t("Copier", "Copy"), ("bash-copy", self.index * 100_000 + ix)).on_click(
                         cx.listener(move |this, _, _, cx| this.copy_bash(&copy_id, cx)),
                     ))
-                    .child(action("Relancer", ("bash-rerun", self.index * 100_000 + ix)).on_click(
+                    .child(action(t("Relancer", "Run again"), ("bash-rerun", self.index * 100_000 + ix)).on_click(
                         cx.listener(move |this, _, _, cx| this.rerun_bash(&rerun_id, cx)),
                     ))
                     .child(
-                        action("Envoyer à l'agent", ("bash-send", self.index * 100_000 + ix)).on_click(
+                        action(t("Envoyer à l'agent", "Send to agent"), ("bash-send", self.index * 100_000 + ix)).on_click(
                             cx.listener(move |this, _, window, cx| this.send_bash_to_agent(&send_id, window, cx)),
                         ),
                     ),
@@ -1068,7 +1212,12 @@ impl ChatPane {
         let open = can_expand && self.expanded.contains(&ix);
         let failed = *state == ToolState::Failed;
         let ic = tool_icon(name);
-        let verb = tool_verb(ic, running);
+        let verb = match agentdeck_core::browser_tool(name) {
+            Some("open") => Some(if running { t("Ouvre", "Opening") } else { t("Ouvert", "Opened") }),
+            Some(_) => Some(t("Navigateur", "Browser")),
+            None if agentdeck_core::agents_tool(name).is_some() => Some(t("Agents", "Agents")),
+            None => tool_verb(ic, running),
+        };
         let accent = running.then(|| crate::working::phase_color(crate::activity::tool_phase(name)));
         let lead: AnyElement = if let Some(accent) = accent {
             div().size(px(12.)).child(Spinner::new().xsmall().color(accent)).into_any_element()
@@ -1118,7 +1267,7 @@ impl ChatPane {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(if failed { theme::red() } else { accent.unwrap_or(theme::text_muted()) })
+                            .text_color(accent.unwrap_or(theme::text_muted()))
                             .child(
                         match verb {
                             Some(v) => v.to_string(),
@@ -1137,6 +1286,9 @@ impl ChatPane {
                             .child(target),
                     )
                     .when_some(*delta, |d, (a, r)| d.child(delta_label(a, r)))
+                    .when(failed, |d| {
+                        d.child(div().flex_none().text_size(px(theme::TEXT_SMALL)).text_color(theme::red()).child(t("échec", "failed")))
+                    })
                     .when(can_expand, |d| {
                         // Its own target: on a modified file the row itself opens the diff.
                         d.child(
@@ -1186,9 +1338,9 @@ impl ChatPane {
                     .pr_1()
                     .text_size(px(theme::TEXT_SMALL))
                     .text_color(theme::text_faint())
-                    .child(div().flex_1().child("Sortie"))
+                    .child(div().flex_1().child(t("Sortie", "Output")))
                     .when(cut || all, |d| {
-                        d.child(output_button(("tool-voir-tout", key), if all { "Voir moins" } else { "Voir tout" }).on_click(
+                        d.child(output_button(("tool-voir-tout", key), if all { t("Voir moins", "Show less") } else { t("Voir tout", "Show all") }).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 if !this.tool_output_show_all.remove(&ix) {
                                     this.tool_output_show_all.insert(ix);
@@ -1198,12 +1350,12 @@ impl ChatPane {
                         ))
                     })
                     .child(
-                        ui::icon_button(("copy-out", key), "copy", "Copier la sortie")
+                        ui::icon_button(("copy-out", key), "copy", t("Copier la sortie", "Copy output"))
                             .size(px(24.))
                             .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
                     )
                     .child(
-                        output_button(("tool-close", key), "Fermer")
+                        output_button(("tool-close", key), t("Fermer", "Close"))
                             .debug_selector(|| format!("tool-close-{ix}"))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(ix, cx))),
                     ),
@@ -1235,9 +1387,9 @@ impl ChatPane {
         let pending = state == ApprovalState::Pending;
         if !pending {
             let (word, color, ic) = if state == ApprovalState::Allowed {
-                ("Autorisé", theme::green(), "check")
+                (t("Autorisé", "Allowed"), theme::green(), "check")
             } else {
-                ("Refusé", theme::red(), "x")
+                (t("Refusé", "Denied"), theme::red(), "x")
             };
             return div()
                 .h_flex()
@@ -1276,7 +1428,7 @@ impl ChatPane {
                     .text_size(px(theme::TEXT_UI))
                     .text_color(theme::text_muted())
                     .child(icon("shield-alert").size_3p5().text_color(theme::amber()))
-                    .child(format!("Autoriser {tool} ?")),
+                    .child(tr!("Autoriser {} ?", "Allow {}?", crate::ask::request_name(tool))),
             )
             .child(
                 div()
@@ -1297,7 +1449,7 @@ impl ChatPane {
                     .gap_2()
                     .child(
                         Button::new(("allow", ix))
-                            .label("Autoriser")
+                            .label(t("Autoriser", "Allow"))
                             .primary()
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1306,7 +1458,7 @@ impl ChatPane {
                     )
                     .child(
                         Button::new(("always", ix))
-                            .label("Autoriser pour la session")
+                            .label(t("Autoriser pour la session", "Allow for this session"))
                             .outline()
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1315,7 +1467,7 @@ impl ChatPane {
                     )
                     .child(
                         Button::new(("deny", ix))
-                            .label("Refuser")
+                            .label(t("Refuser", "Deny"))
                             .ghost()
                             .small()
                             .text_color(theme::red())

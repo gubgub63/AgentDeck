@@ -24,6 +24,7 @@ use serde_json::json;
 
 use crate::attention::AttentionState;
 use crate::call::{CallPhase, Speaker};
+use crate::i18n::Language;
 use crate::listen::Ear;
 use crate::master_jobs::JobState;
 use crate::master_panel::FeedItem;
@@ -73,6 +74,32 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Speaks ACP: answers at once, unless the message says `ask` (a permission first) or `hang`.
+const FAKE_CURSOR: &str = r#"#!/bin/sh
+T="$AGENTDECK_TRIAL_DIR"
+say() { printf '%s\n' "$1"; }
+end() {
+  say '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Rapport de cursor"}}}}'
+  say '{"jsonrpc":"2.0","id":'$prompt',"result":{"stopReason":"'$1'"}}'
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$T/cursor.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) say '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":1}}';;
+    *'"session/new"'*) say '{"jsonrpc":"2.0","id":'$id',"result":{"sessionId":"cursor-'$$'"}}';;
+    *'"session/prompt"'*) prompt=$id
+      case "$line" in
+        *hang*) ;;
+        *ask*) say '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"t","title":"git push","kind":"execute"},"options":[{"optionId":"yes","kind":"allow_once"}]}}';;
+        *) end end_turn;;
+      esac;;
+    *'"optionId":"yes"'*) end end_turn;;
+    *'"session/cancel"'*) end cancelled;;
+  esac
+done
+"#;
+
 const FAKE_SAY: &str = "#!/bin/sh\n{ cat; echo; } >> \"$AGENTDECK_TRIAL_DIR/say.log\"\n";
 
 /// Run `body` in a process of its own: the environment and settings are global to one.
@@ -107,6 +134,7 @@ fn run_apart(name: &str) {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
     script(&dir.join("bin/claude"), FAKE_CLAUDE);
+    script(&dir.join("bin/cursor"), FAKE_CURSOR);
     script(&dir.join("bin/say"), FAKE_SAY);
     // Links go nowhere.
     script(&dir.join("bin/open"), "#!/bin/sh\n");
@@ -122,6 +150,8 @@ fn run_apart(name: &str) {
         .env("SHELL", "/bin/sh")
         .env("AGENTDECK_CLAUDE_BIN", dir.join("bin/claude"))
         .env("AGENTDECK_CODEX_BIN", "/usr/bin/false")
+        .env("AGENTDECK_CURSOR_BIN", dir.join("bin/cursor"))
+        .env("AGENTDECK_COPILOT_BIN", "/usr/bin/false")
         .env("AGENTDECK_SAY_BIN", dir.join("bin/say"))
         .env("AGENTDECK_STATE", dir.join("state.json"))
         .env("AGENTDECK_WORKTREES", dir.join("worktrees"))
@@ -259,7 +289,7 @@ impl Bench {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+    fn until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
         let start = Instant::now();
         while !done(self) {
             assert!(start.elapsed() < PATIENCE, "still waiting for {what}\njobs: {:#?}\nfeed: {:#?}", self.states(), self.read(|ws| format!("{:#?}", ws.master.feed)));
@@ -367,6 +397,91 @@ fn an_empty_chat_opens_again() {
     });
 }
 
+/// Clicked for real in Settings: applied at once, saved, kept by the other settings and by a
+/// restart, and back again.
+#[test]
+fn the_language_is_chosen_in_settings() {
+    trial("the_language_is_chosen_in_settings", |b| {
+        let file = settings::default_path().unwrap();
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.step();
+        // The chat is fresh, the palette and Settings hold their own texts.
+        let texts = |b: &Bench| {
+            b.ws.read_with(&*b.cx, |ws, cx| {
+                let chat = ws.panes[ws.focused].read(cx).input_placeholder(cx);
+                [ws.search.read(cx).presentation().placeholder().to_string(), ws.master_input.read(cx).presentation().placeholder().to_string(), chat]
+            })
+        };
+        let french = texts(b);
+        assert_eq!(french[..2], ["Rechercher", "Écris au Master"]);
+        assert!(french[2].starts_with("Demande à "), "{french:?}");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.open_settings(window, cx));
+        for (segment, language) in [("segment-en", Language::En), ("segment-fr", Language::Fr), ("segment-en", Language::En)] {
+            b.step();
+            let at = b.cx.debug_bounds(segment).expect("the language row").center();
+            b.cx.simulate_click(at, Modifiers::default());
+            b.step();
+            assert_eq!((crate::i18n::language(), settings::load_from(&file).language), (language, language));
+            let shown = texts(b);
+            match language {
+                Language::Fr => assert_eq!(shown, french),
+                Language::En => {
+                    assert_eq!(shown[..2], ["Search", "Write to Master"]);
+                    assert!(shown[2].starts_with("Ask "), "{shown:?}");
+                }
+            }
+        }
+        // Another setting does not bring French back.
+        b.ws.update_in(b.cx, |ws, _, cx| {
+            ws.set_notifications(false, cx);
+            ws.set_color_theme(settings::ColorTheme::Grok, cx);
+        });
+        settings::add_master_tokens("2026-12-28", 5);
+        assert_eq!(settings::load_from(&file).language, Language::En);
+        // The app starts again and only knows the file.
+        crate::i18n::set_language(Language::Fr);
+        settings::load_startup();
+        assert_eq!(crate::i18n::language(), Language::En);
+        b.restart();
+        assert_eq!(b.ws.read_with(&*b.cx, |ws, cx| ws.search.read(cx).presentation().placeholder().to_string()), "Search");
+    });
+}
+
+#[test]
+fn in_english_the_work_is_told_in_english() {
+    trial("in_english_the_work_is_told_in_english", |b| {
+        b.ws.update_in(b.cx, |ws, window, cx| ws.set_language(Language::En, window, cx));
+        b.agent("add", "echo a > a.txt");
+        b.reply("Launching it.", json!([isolated("a", "alpha", "Fix add", "add")]));
+        b.say("In alpha, fix add");
+        assert_eq!(b.settle(1), [merged()]);
+        assert!(b.feed_has("Fix add, on alpha, is verified and merged into main"), "{}", b.read(|ws| format!("{:?}", ws.master.feed)));
+        assert_eq!(b.model_calls(), 1);
+    });
+}
+
+#[test]
+fn in_english_only_a_plain_order_stops_an_agent() {
+    trial("in_english_only_a_plain_order_stops_an_agent", |b| {
+        b.ws.update_in(b.cx, |ws, window, cx| ws.set_language(Language::En, window, cx));
+        b.reply("Launching it.", json!([launch("a", "alpha", "Long job", "wait")]));
+        b.say("In alpha, start the long job");
+        b.until("the agent at work", |b| b.log("turns.log") == ["wait"]);
+        b.reply("Okay, it goes on.", json!([]));
+        b.say("Don't stop agent 1");
+        b.until("the answer", |b| b.feed_has("Okay, it goes on."));
+        assert_eq!((b.states(), b.model_calls()), (vec![JobState::Running], 2));
+        b.say("Stop agent 1");
+        assert_eq!(b.settle(1), [JobState::Stopped]);
+        assert!(b.feed_has("I stopped agent 1."));
+        assert_eq!(b.model_calls(), 2);
+    });
+}
+
 #[test]
 fn one_sentence_runs_two_agents_without_a_question() {
     trial("one_sentence_runs_two_agents_without_a_question", |b| {
@@ -452,7 +567,8 @@ fn an_agent_is_redirected_mid_work() {
     });
 }
 
-/// The crew beside the chat: a click on an agent unfolds its card, which can stop it.
+/// The crew beside the chat: a click on a planet shows the progress of its agent, which can be
+/// stopped from there.
 #[test]
 fn the_crew_shows_each_agent_and_can_stop_it() {
     trial("the_crew_shows_each_agent_and_can_stop_it", |b| {
@@ -466,10 +582,28 @@ fn the_crew_shows_each_agent_and_can_stop_it() {
         }
         assert!(b.cx.debug_bounds("crew-panel").is_some());
         assert!(b.cx.debug_bounds("crew-node-1").is_some());
-        assert!(b.cx.debug_bounds("crew-stop").is_none(), "cards start folded");
-        let node = b.cx.debug_bounds("crew-node-2").expect("the second agent");
-        b.cx.simulate_click(node.center(), Modifiers::default());
-        b.step();
+        let click = |b: &mut Bench, name: &'static str| {
+            let at = b.cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not on screen"));
+            b.cx.simulate_click(at.center(), Modifiers::default());
+            b.step();
+        };
+        let shown = |b: &Bench| b.read(|ws| ws.master.crew_open.clone());
+        assert!(b.cx.debug_bounds("crew-list").is_some() && b.cx.debug_bounds("crew-progress").is_none());
+        click(b, "crew-node-1");
+        assert!(b.cx.debug_bounds("crew-progress").is_some() && b.cx.debug_bounds("crew-list").is_none());
+        let first = shown(b);
+        // Another planet takes its place; the same one, or the button, goes back to the list.
+        click(b, "crew-node-2");
+        assert!(b.cx.debug_bounds("crew-progress").is_some());
+        assert_ne!(shown(b), first);
+        click(b, "crew-node-2");
+        assert!(b.cx.debug_bounds("crew-list").is_some());
+        click(b, "crew-row-1");
+        assert_eq!(shown(b), first);
+        click(b, "crew-back");
+        assert!(b.cx.debug_bounds("crew-list").is_some());
+        assert!(b.read(|ws| ws.master_open), "the Master stays on screen");
+        click(b, "crew-node-2");
         let stop = b.cx.debug_bounds("crew-stop").expect("a way to stop it");
         b.cx.simulate_click(stop.center(), Modifiers::default());
         b.step();
@@ -817,7 +951,7 @@ fn the_named_branch_model_and_effort_are_used() {
         b.say("Lance Opus 5.6 en très élevé sur la branche feature login de alpha, et le reste");
         let states = b.settle(2);
         assert_eq!(states[0], JobState::Done);
-        assert!(matches!(&states[1], JobState::Failed { reason } if reason.contains("n'existe pas")), "{states:?}");
+        assert!(matches!(&states[1], JobState::Failed { reason, .. } if reason.contains("n'existe pas")), "{states:?}");
         assert_eq!(std::fs::read_to_string(b.repo("alpha").join("where.txt")).unwrap().trim(), "feature/login");
         let agents = b.log("agents.log");
         assert_eq!(agents.len(), 1, "{agents:?}");
@@ -909,7 +1043,7 @@ fn the_end_is_notified_and_a_click_opens_the_summary() {
         assert!(shown[0].body.contains("Travail de one livré.") && shown[0].body.contains("Travail de two livré."), "{shown:?}");
         b.ws.update_in(b.cx, |ws, window, cx| ws.open_settings(window, cx));
         click(b);
-        assert!(b.read(|ws| ws.master_on_screen()));
+        b.until("the Master to open", |b| b.read(|ws| ws.master_on_screen()));
         let summary = b.read(|ws| match ws.master.feed.last() {
             Some(FeedItem::Master { text, .. }) => text.clone(),
             other => panic!("no summary: {other:?}"),
@@ -1026,6 +1160,98 @@ fn what_the_user_must_do_is_said_in_a_call() {
         b.settle(2);
         b.until("the end to be said", |b| b.spoken().contains("Travail de two livré."));
         assert_eq!(b.spoken().matches("Autorise le micro").count(), 1, "{}", b.spoken());
+    });
+}
+
+/// The branch under the composer is the one git is on, from a subfolder or a lone commit too.
+#[test]
+fn the_composer_names_the_branch() {
+    trial("the_composer_names_the_branch", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        let path = b.read(|ws| ws.projects[project].project.path.clone());
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.step();
+        assert!(b.cx.debug_bounds("branch").is_some());
+        git(&path, &["checkout", "-q", "-b", "feat/notes"]);
+        std::fs::create_dir_all(path.join("sub/dir")).unwrap();
+        assert_eq!(crate::data::checked_out(&path.join("sub/dir")).as_deref(), Some("feat/notes"));
+        git(&path, &["checkout", "-q", "--detach"]);
+        let commit = git(&path, &["rev-parse", "HEAD"]);
+        assert_eq!(crate::data::checked_out(&path), Some(format!("commit {}", &commit[..7])));
+        assert_eq!(crate::data::checked_out(&b.dir.join("nowhere")), None);
+    });
+}
+
+/// A pane can leave the split without losing its chat, take the whole page, or be deleted. The way
+/// back to the end shows up once the reader is away from it.
+#[test]
+fn a_pane_leaves_the_split_and_its_chat_goes_on() {
+    use agentdeck_core::AgentEvent as E;
+    use crate::tiles::{Dir, Layout};
+    trial("a_pane_leaves_the_split_and_its_chat_goes_on", |b| {
+        std::fs::write(b.dir.join("sessions"), "").unwrap();
+        b.cx.simulate_resize(size(px(1400.), px(800.)));
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.until("the chat", |b| b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_cwd().is_some()));
+        let click = |b: &mut Bench, name: &'static str| {
+            let at = b.cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+            b.cx.simulate_click(at, Modifiers::default());
+            b.step();
+        };
+        assert_eq!(b.read(|ws| ws.focused), 0);
+        assert!(b.cx.debug_bounds("pane-hide-0").is_none(), "one pane: nothing to leave");
+        let first = b.read(|ws| ws.panes[0].clone());
+        first.update_in(b.cx, |p, window, cx| {
+            p.prefill("do:wait", window, cx);
+            p.send(window, cx);
+        });
+        b.until("the turn", |b| b.log("turns.log") == ["wait"]);
+
+        for _ in 0..2 {
+            b.ws.update_in(b.cx, |ws, window, cx| ws.add_split(Dir::Row, window, cx));
+            b.step();
+        }
+        assert_eq!(b.read(|ws| ws.layout.leaves()), [0, 1, 2]);
+        // The chat at work leaves the page, not its work, and the focus stays where it was.
+        click(b, "pane-hide-0");
+        assert_eq!(b.read(|ws| (ws.layout.leaves(), ws.focused)), (vec![1, 2], 2));
+        assert!(first.read_with(&*b.cx, |p, _| p.is_busy() && p.session_cwd().is_some()));
+        // A pane where nothing was said keeps no agent.
+        click(b, "pane-hide-2");
+        assert_eq!(b.read(|ws| (ws.layout.clone(), ws.focused)), (Layout::Leaf(1), 1));
+        assert!(b.cx.debug_bounds("pane-hide-1").is_none());
+
+        b.ws.update_in(b.cx, |ws, _, cx| ws.set_layout(Layout::row([1, 0]), cx));
+        b.step();
+        click(b, "pane-alone-0");
+        assert_eq!(b.read(|ws| (ws.layout.clone(), ws.focused)), (Layout::Leaf(0), 0));
+
+        // Deleting a pane's chat closes the pane and opens nothing in its place.
+        b.ws.update_in(b.cx, |ws, _, cx| ws.set_layout(Layout::row([0, 1]), cx));
+        let conv = first.read_with(&*b.cx, |p, _| p.conversation_record());
+        assert!(conv.is_some());
+        first.update(b.cx, |p, cx| p.close_session(cx));
+        b.ws.update_in(b.cx, |ws, window, cx| ws.close_pane(0, conv, window, cx));
+        b.step();
+        assert_eq!(b.read(|ws| ws.layout.clone()), Layout::Leaf(1));
+        assert!(first.read_with(&*b.cx, |p, _| p.session_cwd().is_none()));
+
+        let pane = b.read(|ws| ws.panes[1].clone());
+        pane.update(b.cx, |p, cx| (0..40).for_each(|i| p.feed_event(E::AssistantMessage { text: format!("Message {i}") }, cx)));
+        b.step();
+        assert!(b.cx.debug_bounds("chat-latest").is_none());
+        let position = b.cx.debug_bounds("composer").unwrap().center() - point(px(0.), px(300.));
+        b.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Pixels(point(px(0.), px(300.))), ..Default::default() });
+        b.step();
+        click(b, "chat-latest");
+        assert!(b.cx.debug_bounds("chat-latest").is_none());
     });
 }
 
@@ -1247,6 +1473,145 @@ fn closing_an_arena_stops_its_judge() {
     });
 }
 
+/// A new chat is a draft: nothing runs before its first message, which starts the agent with the
+/// model picked, in a copy of the project when asked.
+#[test]
+fn a_new_chat_starts_with_its_first_message() {
+    trial("a_new_chat_starts_with_its_first_message", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_draft(project, None, window, cx);
+        });
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        let send = |b: &mut Bench, text: &str| {
+            pane.update_in(b.cx, |p, window, cx| {
+                p.prefill(text, window, cx);
+                p.send(window, cx);
+            });
+        };
+        let users = |b: &Bench| pane.read_with(&*b.cx, |p, _| format!("{:?}", p.transcript.items).matches("User(").count());
+        send(b, "");
+        for _ in 0..20 {
+            b.step();
+        }
+        assert!(b.log("agents.log").is_empty(), "an empty draft starts nothing");
+
+        pane.update_in(b.cx, |p, window, cx| p.set_draft_agent(AgentKind::Claude, Some("claude-haiku-4-5"), window, cx));
+        send(b, "do:one");
+        b.until("the first turn", |b| b.log("turns.log").len() == 1);
+        assert_eq!(users(b), 1);
+        assert!(b.log("agents.log")[0].contains("--model claude-haiku-4-5"), "{:?}", b.log("agents.log"));
+        b.until("the answer", |b| pane.read_with(&*b.cx, |p, _| !p.is_busy()));
+
+        b.ws.update_in(b.cx, |ws, window, cx| ws.new_draft(project, None, window, cx));
+        assert_eq!(users(b), 0);
+        pane.update(b.cx, |p, _| p.isolate_next = true);
+        send(b, "do:two");
+        b.until("the second turn", |b| b.log("turns.log").len() == 2);
+        let agents = b.log("agents.log");
+        assert!(Path::new(&agents[1]).starts_with(b.dir.join("worktrees")), "{agents:?}");
+        assert!(!agents[1].contains("haiku"), "a new draft goes back to the default model");
+        assert!(!pane.read_with(&*b.cx, |p, _| p.isolate_next));
+    });
+}
+
+/// A session that asks for a permission can be answered from the sidebar, and the project list
+/// stays where it was.
+#[test]
+fn a_permission_is_answered_from_the_sidebar() {
+    use agentdeck_core::{AgentEvent as E, ApprovalRequest};
+    trial("a_permission_is_answered_from_the_sidebar", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| ws.new_session(project, AgentKind::Claude, window, cx));
+        b.until("the chat", |b| b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_cwd().is_some()));
+        for _ in 0..20 {
+            b.step();
+        }
+        let list = b.cx.debug_bounds("project-0").unwrap();
+        assert!(b.cx.debug_bounds("attn-allow").is_none());
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        pane.update(b.cx, |p, cx| {
+            let ask = ApprovalRequest { request_id: "r1".into(), tool: "Bash".into(), description: "git push".into(), input: json!({"command": "git push"}) };
+            p.feed_event(E::ApprovalRequested(ask), cx);
+        });
+        b.step();
+        assert_eq!(b.cx.debug_bounds("project-0"), Some(list));
+        let allow = b.cx.debug_bounds("attn-allow").expect("the sidebar offers to answer");
+        assert!(allow.top() > list.bottom());
+        b.cx.simulate_click(allow.center(), Modifiers::default());
+        b.step();
+        assert!(pane.read_with(&*b.cx, |p, _| p.pending_approval().is_none()));
+        assert!(b.cx.debug_bounds("attn-allow").is_none());
+    });
+}
+
+/// The « Publier » panel, from the button to the pull request: a branch of its own, without the
+/// file that looks like a secret, and GitHub CLI called once.
+#[test]
+fn a_change_becomes_a_pull_request_from_the_window() {
+    trial("a_change_becomes_a_pull_request_from_the_window", |b| {
+        script(
+            &b.dir.join("bin/gh"),
+            r#"#!/bin/sh
+case "$1 $2" in
+  "pr list") ;;
+  "pr create") printf '%s\n' "$*" >> "$AGENTDECK_TRIAL_DIR/gh.log"; echo https://github.com/o/alpha/pull/7;;
+esac
+"#,
+        );
+        let (repo, remote) = (b.repo("alpha"), b.dir.join("alpha.git"));
+        git(&b.dir, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+        std::fs::write(repo.join(".env"), "TOKEN=x\n").unwrap();
+        std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_draft(project, None, window, cx);
+        });
+        b.step();
+        let click = |b: &mut Bench, id: &'static str| {
+            let start = Instant::now();
+            while b.cx.debug_bounds(id).is_none() {
+                assert!(start.elapsed() < PATIENCE, "{id} is not on screen");
+                b.step();
+            }
+            let at = b.cx.debug_bounds(id).unwrap().center();
+            b.cx.simulate_click(at, Modifiers::default());
+            b.step();
+        };
+        click(b, "toggle-ship");
+        // No message yet: the button does nothing.
+        click(b, "ship-pr");
+        for _ in 0..20 {
+            b.step();
+        }
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.ship.message.update(cx, |s, cx| s.set_value("Réécrit le README\n\nPlus court.", window, cx));
+        });
+        b.step();
+        click(b, "ship-pr");
+        click(b, "ship-open-pr");
+        assert_eq!(b.cx.opened_url().as_deref(), Some("https://github.com/o/alpha/pull/7"));
+
+        assert_eq!(b.ws.read_with(&*b.cx, |ws, cx| ws.ship.message.read(cx).value().to_string()), "");
+
+        let branch = "reecrit-le-readme";
+        assert_eq!(git(&repo, &["branch", "--show-current"]), branch);
+        assert_eq!(git(&remote, &["log", "-1", "--format=%s", branch]), "Réécrit le README");
+        assert_eq!(git(&remote, &["show", "--format=", "--name-only", branch]), "README.md");
+        assert_eq!(git(&remote, &["rev-list", "--count", "main"]), "1");
+        assert_eq!(git(&repo, &["status", "--porcelain"]), "?? .env");
+        let calls = b.log("gh.log").join("\n");
+        assert_eq!(calls.matches("pr create").count(), 1);
+        assert!(calls.contains("--head reecrit-le-readme --title Réécrit le README --body Plus court. --base main"), "{calls}");
+    });
+}
+
 /// Images and videos open over the window, never in another app.
 #[test]
 fn images_and_videos_open_in_the_app() {
@@ -1291,5 +1656,778 @@ fn images_and_videos_open_in_the_app() {
             assert!(b.cx.debug_bounds("media-viewer").is_none(), "{media} did not close");
         }
         assert!(b.log("open.log").is_empty());
+    });
+}
+
+/// The model and the effort share one button: its menu fits above the composer, wherever that is.
+#[test]
+fn a_model_menu_fits_above_the_composer() {
+    trial("a_model_menu_fits_above_the_composer", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_draft(project, None, window, cx);
+        });
+        for height in [900., 600.] {
+            b.cx.simulate_resize(size(px(1000.), px(height)));
+            b.step();
+            b.step();
+            assert!(b.cx.debug_bounds("model-popover").is_none());
+            let pill = b.cx.debug_bounds("model-pill").expect("the model button");
+            b.cx.simulate_click(pill.center(), Modifiers::default());
+            b.step();
+            let menu = b.cx.debug_bounds("model-popover").expect("the menu");
+            let composer = b.cx.debug_bounds("composer").expect("the composer");
+            assert!(f32::from(menu.top()) >= crate::theme::TOPBAR_H, "{height}: {menu:?}");
+            assert!(menu.bottom() <= composer.top() && menu.right() <= composer.right() + px(1.), "{height}: {menu:?}");
+            let pill = b.cx.debug_bounds("model-pill").unwrap();
+            b.cx.simulate_click(pill.center(), Modifiers::default());
+            b.step();
+        }
+    });
+}
+
+/// Messages sent while the agent works wait for their turn, one at a time; a stop gives them back.
+#[test]
+fn a_message_waits_for_the_end_of_the_turn() {
+    use agentdeck_core::{AgentEvent as E, ApprovalRequest};
+    trial("a_message_waits_for_the_end_of_the_turn", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.until("the chat", |b| b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_cwd().is_some()));
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        let send = |b: &mut Bench, text: &str| {
+            pane.update_in(b.cx, |p, window, cx| {
+                p.prefill(text, window, cx);
+                p.send(window, cx);
+            });
+            b.step();
+        };
+        let typed = |b: &mut Bench| pane.read_with(&*b.cx, |p, cx| p.input.read(cx).value().to_string());
+        let click = |b: &mut Bench, name: &'static str| {
+            let at = b.cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+            b.cx.simulate_click(at, Modifiers::default());
+            b.step();
+        };
+
+        // The fake agent never answers "wait": the turn ends when the trial says so.
+        send(b, "do:wait");
+        b.until("the first turn", |b| b.log("turns.log") == ["wait"]);
+        for text in ["do:one", "do:oops", "do:two"] {
+            send(b, text);
+        }
+        assert_eq!(typed(b), "");
+        assert!(b.cx.debug_bounds("queued-remove-2").is_some());
+        click(b, "queued-remove-1");
+        assert!(b.cx.debug_bounds("queued-remove-2").is_none());
+        for _ in 0..20 {
+            b.step();
+        }
+        assert_eq!(b.log("turns.log").len(), 1, "nothing leaves during the turn");
+        pane.update(b.cx, |p, cx| p.feed_event(E::TurnCompleted { is_error: false, error: None }, cx));
+        b.until("the waiting messages", |b| b.log("turns.log") == ["wait", "one", "two"]);
+        b.until("the last answer", |b| pane.read_with(&*b.cx, |p, _| !p.is_busy()));
+        assert!(b.cx.debug_bounds("queued-remove-0").is_none());
+
+        // Taken back by hand, then given back by a stop, before what was being typed.
+        send(b, "do:wait");
+        b.until("the turn", |b| b.log("turns.log").len() == 4);
+        send(b, "do:three");
+        click(b, "queued-edit-0");
+        assert_eq!(typed(b), "do:three");
+        send(b, "do:three");
+        pane.update_in(b.cx, |p, window, cx| {
+            p.prefill("draft", window, cx);
+            p.interrupt(cx);
+        });
+        b.until("the stop", |b| pane.read_with(&*b.cx, |p, _| !p.is_busy()));
+        for _ in 0..20 {
+            b.step();
+        }
+        assert_eq!(typed(b), "do:three\n\ndraft");
+        assert_eq!(b.log("turns.log").len(), 4, "a stop sends nothing");
+
+        // The reason of a refusal goes with the refusal, not to the queue.
+        pane.update_in(b.cx, |p, window, cx| {
+            let ask = ApprovalRequest { request_id: "r1".into(), tool: "Bash".into(), description: "git push".into(), input: json!({}) };
+            p.feed_event(E::ApprovalRequested(ask), cx);
+            p.deny_note = true;
+            p.prefill("pas sur main", window, cx);
+            p.send(window, cx);
+        });
+        b.step();
+        assert!(pane.read_with(&*b.cx, |p, _| p.pending_approval().is_none() && !p.deny_note));
+        assert_eq!(typed(b), "");
+        assert!(b.cx.debug_bounds("queued-remove-0").is_none());
+    });
+}
+
+/// Questions are answered by click, key or words; a plan is shown and accepted; the task list and
+/// the work of a finished turn open on a click.
+#[test]
+fn questions_plans_tasks_and_finished_work() {
+    use agentdeck_core::{ASK_TOOL, AgentEvent as E, ApprovalRequest, PLAN_TOOL, PermissionLevel, TaskItem, TaskState};
+    trial("questions_plans_tasks_and_finished_work", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| ws.new_session(project, AgentKind::Claude, window, cx));
+        b.until("the chat", |b| b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_cwd().is_some()));
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        let feed = |b: &mut Bench, events: Vec<E>| {
+            pane.update(b.cx, |p, cx| events.into_iter().for_each(|e| p.feed_event(e, cx)));
+            b.step();
+        };
+        let click = |b: &mut Bench, name: &'static str| {
+            let at = b.cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+            b.cx.simulate_click(at, Modifiers::default());
+            b.step();
+        };
+        let ask = |id: &str, tool: &str, input: serde_json::Value| {
+            E::ApprovalRequested(ApprovalRequest { request_id: id.into(), tool: tool.into(), description: "x".into(), input })
+        };
+        let answers = |b: &Bench| {
+            pane.read_with(&*b.cx, |p, _| {
+                p.transcript.items.iter().rev().find_map(|i| match i {
+                    crate::session::Item::Approval { ask: crate::session::Ask::Questions { answers, .. }, .. } => Some(answers.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap()
+        };
+        let waits = |b: &Bench| pane.read_with(&*b.cx, |p, _| p.pending_approval().is_some());
+
+        pane.update(b.cx, |p, _| p.transcript.push_user("Fais-le".into()));
+        let options = json!([{"label": "Rouge", "description": "chaud"}, {"label": "Bleu"}]);
+        let questions = json!({"questions": [
+            {"question": "Couleur ?", "header": "Couleur", "options": options, "multiSelect": false},
+            {"question": "Où ?", "options": options, "multiSelect": true},
+            {"question": "Nom ?", "options": options, "multiSelect": false},
+        ]});
+        feed(b, vec![E::TurnStarted, ask("q1", ASK_TOOL, questions.clone())]);
+        assert!(b.cx.debug_bounds("attn-allow").is_none(), "a question takes more than a yes");
+        assert!(b.cx.debug_bounds("ask-next").is_none());
+        assert!(b.cx.debug_bounds("tasks").is_none(), "no list, no bar");
+        click(b, "ask-option-1");
+        b.cx.update(|window, cx| pane.update(cx, |p, cx| p.focus_input(window, cx)));
+        b.step();
+        b.cx.simulate_keystrokes("1 2 enter");
+        b.step();
+        assert!(waits(b));
+        assert_eq!(pane.read_with(&*b.cx, |p, cx| p.input.read(cx).value().to_string()), "");
+        pane.update_in(b.cx, |p, window, cx| {
+            p.prefill("Zoé", window, cx);
+            p.send(window, cx);
+        });
+        b.step();
+        assert!(!waits(b));
+        assert_eq!(answers(b), [vec!["Bleu"], vec!["Rouge", "Bleu"], vec!["Zoé"]]);
+
+        // Even an open door does not answer in the user's place.
+        feed(b, vec![ask("q2", ASK_TOOL, questions)]);
+        let ix = b.read(|ws| ws.focused);
+        b.ws.update(b.cx, |ws, cx| ws.decide_approval(ix, true, cx));
+        pane.update(b.cx, |p, cx| p.set_permission(PermissionLevel::AcceptEdits, cx));
+        assert!(waits(b));
+        click(b, "ask-close");
+        assert!(!waits(b) && answers(b).is_empty());
+
+        pane.update(b.cx, |p, cx| p.set_permission(PermissionLevel::Plan, cx));
+        feed(b, vec![ask("p1", PLAN_TOOL, json!({"plan": "# Plan\n\n1. Lire"}))]);
+        click(b, "allow-bar");
+        assert!(!waits(b));
+        assert_eq!(pane.read_with(&*b.cx, |p, _| p.permission), PermissionLevel::AcceptEdits);
+
+        let task = |text: &str, state| TaskItem { text: text.into(), state };
+        feed(b, vec![E::Tasks { items: vec![task("Lire", TaskState::Done), task("Écrire", TaskState::Active)] }]);
+        assert!(b.cx.debug_bounds("tasks-list").is_none());
+        click(b, "tasks");
+        assert!(b.cx.debug_bounds("tasks-list").is_some());
+
+        let tool = |id: &str| {
+            [
+                E::ToolCall { id: id.into(), name: "Bash".into(), input: json!({"command": id}) },
+                E::ToolResult { id: id.into(), output: "ok".into(), is_error: false },
+            ]
+        };
+        feed(b, tool("a").into_iter().chain(tool("b")).collect());
+        let steps = pane.read_with(&*b.cx, |p, _| p.transcript.items.len()) - 2;
+        let (fold, step): (&'static str, &'static str) =
+            (Box::leak(format!("turn-fold-{steps}").into_boxed_str()), Box::leak(format!("tool-{steps}").into_boxed_str()));
+        assert!(b.cx.debug_bounds(step).is_some(), "work in progress is in sight");
+        let all = vec![task("Lire", TaskState::Done), task("Écrire", TaskState::Done)];
+        feed(b, vec![E::Tasks { items: all }, E::AssistantMessage { text: "Fait.".into() }, E::TurnCompleted { is_error: false, error: None }]);
+        assert!(b.cx.debug_bounds("tasks").is_none());
+        assert!(b.cx.debug_bounds(step).is_none());
+        click(b, fold);
+        assert!(b.cx.debug_bounds(step).is_some());
+        click(b, fold);
+        assert!(b.cx.debug_bounds(step).is_none());
+    });
+}
+
+impl Bench {
+    /// A click where a person would click, once it is on screen.
+    fn click(&mut self, id: &'static str) {
+        let start = Instant::now();
+        while self.cx.debug_bounds(id).is_none() {
+            assert!(start.elapsed() < PATIENCE, "{id} is not on screen");
+            self.step();
+        }
+        let at = self.cx.debug_bounds(id).unwrap().center();
+        self.cx.simulate_click(at, Modifiers::default());
+        self.step();
+    }
+
+    /// Leave the Master for an empty chat in alpha.
+    fn draft(&mut self) {
+        let project = self.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        self.ws.update_in(self.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_draft(project, None, window, cx);
+            ws.panes[ws.focused].clone().update(cx, |p, cx| p.focus_input(window, cx));
+        });
+        self.step();
+    }
+
+    /// One call of the agent of pane `server`, the way its MCP server sends it.
+    fn browse(&mut self, server: &agentdeck_core::ToolServer, tool: &str, input: serde_json::Value) -> serde_json::Value {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let env: std::collections::HashMap<_, _> = server.env.iter().cloned().collect();
+        let mut stream = std::os::unix::net::UnixStream::connect(&env["AGENTDECK_BROWSER_SOCKET"]).unwrap();
+        writeln!(stream, "{}", json!({"token": env["AGENTDECK_BROWSER_TOKEN"], "tool": tool, "input": input})).unwrap();
+        let answer = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        });
+        let start = Instant::now();
+        while !answer.is_finished() {
+            assert!(start.elapsed() < PATIENCE, "{tool} got no answer");
+            self.step();
+        }
+        answer.join().unwrap()
+    }
+}
+
+/// The panel says where the project is, and each tab opens from the window.
+#[test]
+fn the_side_panel_sums_the_project_up() {
+    trial("the_side_panel_sums_the_project_up", |b| {
+        std::fs::write(b.repo("alpha").join("README.md"), "changed\n").unwrap();
+        b.draft();
+        // Always there, and the message box stays in the middle, clear of it.
+        for (width, height) in [(1920., 900.), (1400., 900.), (1200., 900.), (960., 700.), (960., 600.)] {
+            b.cx.simulate_resize(size(px(width), px(height)));
+            for _ in 0..3 {
+                b.ws.update_in(b.cx, |_, _, cx| cx.notify());
+                b.step();
+            }
+            let card = b.cx.debug_bounds("card").expect("the card is always there");
+            let composer = b.cx.debug_bounds("composer").unwrap();
+            let middle = (b.read(|ws| ws.sidebar_width) + width) / 2.;
+            assert!((f32::from(composer.center().x) - middle).abs() < 1.5, "{width}: {composer:?}");
+            assert!(composer.right() <= card.left() || composer.top() >= card.bottom(), "{width}: {composer:?} {card:?}");
+        }
+        b.cx.simulate_resize(size(px(1200.), px(900.)));
+        b.step();
+        b.until("the state of the folder", |b| b.read(|ws| ws.side.repo.is_some() && ws.changes.snapshot.files.len() == 1));
+        b.click("card-changes");
+        assert_eq!(b.read(|ws| ws.side.tab), crate::side::Tab::Changes);
+        b.cx.dispatch_action(gpui_kit::component::input::Escape);
+        b.step();
+        assert!(!b.read(|ws| ws.changes.visible));
+
+        // Escape belongs to the page: it does not close the browser.
+        b.cx.dispatch_action(crate::workspace::ToggleBrowser);
+        b.step();
+        assert!(b.cx.debug_bounds("browser").is_some());
+        b.cx.dispatch_action(gpui_kit::component::input::Escape);
+        b.step();
+        assert!(b.read(|ws| ws.changes.visible));
+        b.cx.dispatch_action(crate::workspace::ToggleBrowser);
+        b.step();
+        b.click("card-ship");
+        assert!(b.cx.debug_bounds("ship-pr").is_some());
+    });
+}
+
+/// An agent opens the site it works on, acts on it and hears what broke; the user sees it, and can
+/// show it an element.
+#[test]
+fn an_agent_uses_the_browser_of_its_chat() {
+    trial("an_agent_uses_the_browser_of_its_chat", |b| {
+        b.draft();
+        let server = crate::browser::bridge::tool_server(0, crate::browser::bridge::Service::Browser).unwrap();
+        let text = |v: &serde_json::Value| v["content"][0]["text"].as_str().unwrap_or_default().to_string();
+
+        let empty = b.browse(&server, "read", json!({}));
+        assert!(empty["isError"] == true && text(&empty).contains("open an address"), "{empty}");
+        let refused = b.browse(&server, "open", json!({"url": "http://localhost:9/"}));
+        assert!(refused["isError"] == true && text(&refused).contains("Connexion refusée"), "{refused}");
+        let page = b.browse(&server, "open", json!({"url": "localhost:3000"}));
+        assert!(text(&page).contains("http://localhost:3000") && text(&page).contains("[1] button"), "{page}");
+        assert!(b.cx.debug_bounds("browser").is_some(), "the panel opens on the page");
+
+        let clicked = b.browse(&server, "click", json!({"ref": 1, "element": "Go"}));
+        assert!(text(&clicked).contains("New errors in the console:\nboom"), "{clicked}");
+        assert_eq!(text(&b.browse(&server, "console", json!({}))), "error: boom");
+        assert_eq!(b.browse(&server, "screenshot", json!({}))["content"][0]["type"], "image");
+        // Text is passed as data, whatever is in it.
+        b.browse(&server, "type", json!({"ref": 1, "element": "Go", "text": "\"); evil(\""}));
+        let browser = b.read(|ws| ws.browsers[0].clone());
+        let ran = b.cx.read(|cx| browser.read(cx).ran());
+        assert_eq!(ran.last().unwrap(), r#"return __deck.type(1, "\"); evil(\"", false)"#);
+        // A computer's screen shrinks to the room of the panel.
+        b.browse(&server, "resize", json!({"width": 1280}));
+        assert!(b.cx.read(|cx| browser.read(cx).zoom()) < 0.6);
+
+        // Another tab is on screen: the agent does not take it away.
+        b.click("side-files");
+        b.browse(&server, "open", json!({"url": "localhost:3000/b"}));
+        assert!(b.read(|ws| ws.side.tab == crate::side::Tab::Files && ws.side.browser_news));
+
+        b.click("side-browser");
+        b.click("web-pick");
+        b.step();
+        let typed = b.ws.read_with(&*b.cx, |ws, cx| ws.panes[0].read(cx).input.read(cx).value().to_string());
+        assert!(typed.contains("<button> « Go » (`#go`)"), "{typed}");
+
+        // The next session of the pane has its own key.
+        let next = crate::browser::bridge::tool_server(0, crate::browser::bridge::Service::Browser).unwrap();
+        assert_eq!(b.browse(&server, "read", json!({}))["isError"], true);
+        assert_eq!(b.browse(&next, "read", json!({}))["isError"], false);
+        assert!(b.cx.read(|cx| browser.read(cx).url().ends_with("/b")));
+    });
+}
+
+/// Closing the chats of the candidates ends the contest: nothing is left over the other chats, and
+/// what the candidates wrote is still there.
+#[test]
+fn an_arena_ends_with_its_chats() {
+    trial("an_arena_ends_with_its_chats", |b| {
+        b.agent("race", "case \"$(git branch --show-current)\" in *arena-a*) echo a > a.txt;; esac");
+        b.verdict("BASE: A");
+        b.arena("do:race", 2);
+        b.arena_done();
+        assert!(b.cx.debug_bounds("arena-card-0").is_some() && b.cx.debug_bounds("arena-card-1").is_some());
+        // Work of the user in the project: the result cannot land, and it says so.
+        std::fs::write(b.repo("alpha").join("mine.txt"), "mine\n").unwrap();
+        b.click("arena-keep-0");
+        assert_eq!(b.arena_says().1.as_deref(), Some(agentdeck_core::worktree::DIRTY));
+        let copies = b.read(|ws| ws.arena_run.as_ref().unwrap().worktrees.iter().map(|w| w.path.clone()).collect::<Vec<_>>());
+
+        b.ws.update_in(b.cx, |ws, window, cx| ws.hide_pane(1, window, cx));
+        b.step();
+        assert!(b.cx.debug_bounds("arena-card-0").is_some() && b.cx.debug_bounds("arena-card-1").is_none(), "one header per chat on screen");
+        for ix in 0..2 {
+            b.ws.update_in(b.cx, |ws, _, cx| ws.panes[ix].clone().update(cx, |p, cx| p.close_session(cx)));
+            b.step();
+        }
+        assert!(b.read(|ws| ws.arena_run.is_none() && ws.arena_live.is_none()));
+        assert!(b.cx.debug_bounds("arena-bar").is_none());
+        assert_eq!(std::fs::read_to_string(copies[0].join("a.txt")).unwrap(), "a\n", "the work stays");
+        assert!(!copies[1].exists(), "an empty copy does not");
+    });
+}
+
+/// `@arena` in a message: agents named after it take the places, the rest is the task.
+#[test]
+fn an_arena_is_run_from_a_message() {
+    trial("an_arena_is_run_from_a_message", |b| {
+        b.agent("race", "echo x > x.txt");
+        b.verdict("BASE: A\nWHY: Net.");
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| ws.new_session(project, AgentKind::Claude, window, cx));
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        b.ws.update_in(b.cx, |ws, window, cx| ws.panes[ws.focused].update(cx, |p, cx| p.focus_input(window, cx)));
+        b.step();
+        let field = |b: &Bench| pane.read_with(&*b.cx, |p, cx| p.input.read(cx).value().to_string());
+        let slots = |b: &Bench| pane.read_with(&*b.cx, |p, _| p.arena.as_ref().map(|a| a.slots.clone()));
+        let pick = |b: &mut Bench, text: &str| {
+            b.cx.simulate_input(text);
+            b.step();
+            b.cx.simulate_keystrokes("enter");
+            b.step();
+        };
+        pick(b, "@are");
+        assert_eq!(field(b), "@arena ");
+        assert_eq!(slots(b).unwrap().len(), 2);
+        assert!(b.cx.debug_bounds("arena-band").is_some());
+
+        // The cross takes the word out, and the band with it.
+        b.click("arena-band-close");
+        assert_eq!((field(b), slots(b)), (String::new(), None));
+
+        pick(b, "@are");
+        pick(b, "@opus-5");
+        pick(b, "@opus-5");
+        assert_eq!(field(b), "@arena ", "they are in the band, not in the text");
+        assert!(slots(b).unwrap().iter().all(|s| s.model.as_deref() == Some("claude-opus-5-6")));
+        b.click("arena-band-add");
+        assert!(b.cx.debug_bounds("arena-band-2").is_some() && b.cx.debug_bounds("arena-band-add").is_none());
+        b.click("arena-band-remove-2");
+        assert_eq!(slots(b).unwrap().len(), 2);
+
+        // The menu of a place: an agent, then its model.
+        b.click("arena-band-pick-1");
+        for key in ["down", "right", "down", "down", "enter"] {
+            b.cx.simulate_keystrokes(key);
+            b.step();
+        }
+        let picked = slots(b).unwrap()[1].clone();
+        assert!(picked.kind == AgentKind::Claude && picked.model.is_some() && picked.model.as_deref() != Some("claude-opus-5-6"), "{picked:?}");
+        b.ws.update_in(b.cx, |ws, window, cx| ws.panes[ws.focused].update(cx, |p, cx| p.focus_input(window, cx)));
+        b.step();
+
+        // Without a task it says so, and keeps the message.
+        b.cx.simulate_keystrokes("enter");
+        b.step();
+        assert!(b.cx.debug_bounds("arena-band-error").is_some());
+        assert!(b.read(|ws| ws.arena_run.is_none()));
+
+        // A chat at work is not cut off.
+        b.agent("slow", "touch slow; while [ ! -e go ]; do sleep 0.05; done");
+        pane.update(b.cx, |p, cx| p.autosend("do:slow".into(), cx));
+        let repo = b.repo("alpha");
+        b.until("the agent at work", |_| repo.join("slow").exists());
+        b.cx.simulate_input("do:race");
+        b.cx.simulate_keystrokes("enter");
+        b.step();
+        assert!(b.read(|ws| ws.arena_run.is_none()));
+        assert_eq!(field(b), "@arena do:race");
+        std::fs::write(repo.join("go"), "").unwrap();
+        b.until("the end of its turn", |b| pane.read_with(&*b.cx, |p, _| !p.is_busy()));
+
+        b.cx.simulate_keystrokes("enter");
+        b.step();
+        assert!(b.cx.debug_bounds("arena-card-1").is_some());
+        assert_eq!(field(b), "");
+        assert!(b.cx.debug_bounds("arena-band").is_none());
+        b.arena_done();
+        assert_eq!(b.log("turns.log").iter().filter(|t| *t == "race").count(), 2);
+    });
+}
+
+/// The sheet makes the contest, the cards over the chats end it.
+#[test]
+fn an_arena_is_run_from_the_window() {
+    trial("an_arena_is_run_from_the_window", |b| {
+        b.agent("race", "echo x > x.txt");
+        b.verdict("BASE: A\nWHY: Net.");
+        b.draft();
+        b.ws.update_in(b.cx, |ws, window, cx| ws.open_arena_setup(window, cx));
+        b.click("arena-add");
+        assert!(b.cx.debug_bounds("arena-slot-2").is_some());
+        assert!(b.cx.debug_bounds("arena-add").is_none(), "three at most");
+        // Nothing to do yet: the button does nothing.
+        b.click("arena-setup-start");
+        assert!(b.read(|ws| ws.arena_run.is_none()));
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.remove_arena_slot(2, cx);
+            ws.remove_arena_slot(1, cx);
+            ws.remove_arena_slot(0, cx);
+            ws.arena_prompt.update(cx, |s, cx| s.set_value("do:race", window, cx));
+        });
+        assert_eq!(b.read(|ws| ws.arena_slots.len()), 2, "two at least");
+        b.step();
+        b.click("arena-setup-start");
+        assert!(b.cx.debug_bounds("arena-setup").is_none() && b.cx.debug_bounds("arena-card-1").is_some());
+        b.arena_done();
+        b.click("arena-compare");
+        assert!(b.cx.debug_bounds("arena-compare-overlay").is_some());
+        // Asked again during a run, the Arena shows where it lives instead of a sheet.
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.open_arena_setup(window, cx);
+        });
+        b.step();
+        assert!(b.read(|ws| !ws.master_open && !ws.arena_setup_open));
+
+        b.click("arena-cancel");
+        assert!(b.read(|ws| ws.arena_run.is_some()), "one click throws nothing away");
+        b.click("arena-keep-0");
+        b.step();
+        assert!(b.repo("alpha").join("x.txt").exists());
+        assert!(b.read(|ws| ws.arena_run.is_none()));
+    });
+}
+
+impl Bench {
+    fn terminal(&mut self) -> Option<gpui_kit::Entity<crate::terminal::Terminal>> {
+        let ws = self.ws.clone();
+        self.cx.read(|cx| {
+            let ws = ws.read(cx);
+            ws.terminals.current(&ws.focused_session_cwd(cx).unwrap(), cx)
+        })
+    }
+
+    fn shell_text(&mut self) -> String {
+        self.terminal().map(|t| self.cx.read(|cx| t.read(cx).text())).unwrap_or_default()
+    }
+
+    /// A program runs in the terminal on screen.
+    fn busy(&mut self) -> bool {
+        self.terminal().is_some_and(|t| self.cx.read(|cx| t.read(cx).busy()))
+    }
+
+    /// Path and text of the file open in the panel.
+    fn file_shown(&mut self) -> Option<(String, String)> {
+        let ws = self.ws.clone();
+        self.cx.read(|cx| ws.read(cx).files.read(cx).shown_text(cx))
+    }
+
+    fn draft_text(&mut self) -> String {
+        let ws = self.ws.clone();
+        self.cx.read(|cx| {
+            let ws = ws.read(cx);
+            ws.panes[ws.focused].read(cx).draft_text(cx)
+        })
+    }
+}
+
+/// The terminal is a real shell in the folder of the chat: it runs what is typed, survives the panel,
+/// and is not stopped by one careless click.
+#[test]
+fn a_shell_runs_in_the_side_panel() {
+    trial("a_shell_runs_in_the_side_panel", |b| {
+        b.draft();
+        b.cx.dispatch_action(crate::workspace::ToggleTerminal);
+        b.step();
+        b.cx.simulate_input("echo \"$((40 + 2)) in $(basename \"$PWD\")\"");
+        b.cx.simulate_keystrokes("enter");
+        b.until("the answer of the shell", |b| b.shell_text().contains("42 in alpha"));
+        let wide = b.terminal().map(|t| b.cx.read(|cx| t.read(cx).size())).unwrap();
+        assert!(wide.0 > 40 && wide.1 > 20, "{wide:?}");
+        b.cx.simulate_input("stty size");
+        b.cx.simulate_keystrokes("enter");
+        b.until("the shell to know its size", |b| b.shell_text().contains(&format!("{} {}", wide.1, wide.0)));
+
+        // Escape is for the shell, and what runs goes on while the panel is closed.
+        b.cx.simulate_input("sleep 60; echo woken");
+        b.cx.simulate_keystrokes("enter");
+        b.until("the program to start", |b| b.busy());
+        b.cx.dispatch_action(gpui_kit::component::input::Escape);
+        b.step();
+        assert!(b.read(|ws| ws.changes.visible));
+        b.cx.dispatch_action(crate::workspace::ToggleTerminal);
+        b.step();
+        assert!(!b.read(|ws| ws.changes.visible));
+        b.cx.dispatch_action(crate::workspace::ToggleTerminal);
+        b.step();
+        assert!(b.busy());
+        b.click("terminal-close-0");
+        assert!(b.busy(), "one click stopped a running program");
+        b.cx.simulate_keystrokes("ctrl-c");
+        b.until("the program to stop", |b| !b.busy());
+
+        // What is selected goes in the message.
+        b.cx.dispatch_action(gpui_kit::component::input::SelectAll);
+        b.click("terminal-quote");
+        let draft = b.draft_text();
+        assert!(draft.contains("42 in alpha"), "{draft}");
+
+        // A shell that ends takes its tab with it.
+        b.click("side-terminal");
+        b.cx.simulate_input("exit");
+        b.cx.simulate_keystrokes("enter");
+        b.until("the tab to go", |b| b.terminal().is_none());
+        b.click("terminal-first");
+        assert!(b.terminal().is_some());
+    });
+}
+
+/// The tree opens folders and files, follows what is written on the disk, and names files to the agent.
+#[test]
+fn a_file_is_read_beside_the_chat() {
+    trial("a_file_is_read_beside_the_chat", |b| {
+        let repo = b.repo("alpha");
+        std::fs::create_dir_all(repo.join("src/api")).unwrap();
+        std::fs::write(repo.join("src/api/notes.rs"), "fn one() {}\n").unwrap();
+        b.draft();
+        b.click("card-files");
+        b.click("file-src");
+        b.click("file-src/api");
+        b.click("file-src/api/notes.rs");
+        b.until("the file", |b| b.file_shown() == Some(("src/api/notes.rs".into(), "fn one() {}\n".into())));
+
+        std::fs::write(repo.join("src/api/notes.rs"), "fn two() {}\n").unwrap();
+        std::fs::write(repo.join("src/later.rs"), "").unwrap();
+        let old = std::time::SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options().write(true).open(repo.join("src/api/notes.rs")).unwrap().set_modified(old).unwrap();
+        b.until("the new text", |b| b.file_shown().is_some_and(|(_, text)| text.contains("two")));
+        b.until("the new file", |b| b.cx.debug_bounds("file-src/later.rs").is_some());
+
+        b.click("file-mention");
+        let draft = b.draft_text();
+        assert_eq!(draft.trim(), "@src/api/notes.rs");
+        b.click("file-close");
+        assert!(b.cx.debug_bounds("file-reader").is_none());
+    });
+}
+
+/// An agent gives work to another provider's: each task is a conversation of its own, the reports come
+/// back, and stopping the first stops the others.
+#[test]
+fn an_agent_hands_work_to_another_provider() {
+    use crate::delegate::TaskPhase;
+    trial("an_agent_hands_work_to_another_provider", |b| {
+        std::fs::write(b.dir.join("sessions"), "").unwrap();
+        b.agent("one", "true");
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| ws.new_session(project, AgentKind::Claude, window, cx));
+        let parent = b.read(|ws| ws.focused);
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        pane.update(b.cx, |p, cx| p.autosend("do:one".into(), cx));
+        b.until("the first answer", |b| pane.read_with(&*b.cx, |p, _| p.can_hear() && p.last_assistant_text().is_some()));
+
+        let server = crate::browser::bridge::tool_server(parent, crate::browser::bridge::Service::Agents).unwrap();
+        let text = |v: &serde_json::Value| v["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        let phases = |b: &Bench| b.ws.read_with(&*b.cx, |ws, cx| ws.lineage(parent, cx).iter().map(|m| m.phase).collect::<Vec<_>>());
+        assert!(text(&b.browse(&server, "list_agents", json!({}))).contains("cursor: default"));
+        assert_eq!(b.browse(&server, "delegate_task", json!({"agent": "gpt", "title": "x", "prompt": "x"}))["isError"], true);
+
+        // A task that needs a permission: the user answers from the sidebar.
+        let task = json!({"agent": "cursor", "title": "Relire", "prompt": "ask"});
+        assert!(text(&b.browse(&server, "delegate_task", task)).starts_with("task-1 started with cursor"));
+        b.until("the permission", |b| phases(b) == [TaskPhase::Asking]);
+        assert_eq!(b.read(|ws| ws.focused), parent, "the task works out of sight");
+        b.click("team");
+        assert!(b.cx.debug_bounds("team-0").is_some());
+        b.click("attn-allow");
+        b.until("the report to come back", |b| {
+            pane.read_with(&*b.cx, |p, _| p.transcript.items.iter().any(|i| {
+                matches!(i, crate::session::Item::User(t) if t.contains("Rapport de cursor") && crate::delegate::reported(t) == Some(vec!["Relire".into()]))
+            }))
+        });
+        assert_eq!(phases(b), [TaskPhase::Done]);
+
+        // Its conversation is reached from the one that asked, and leads back to it.
+        b.until("the task to be kept", |b| {
+            b.read(|ws| ws.projects[project].conversations.iter().any(|c| c.agent == AgentKind::Cursor && c.parent.is_some()))
+        });
+        let kept = b.read(|ws| ws.projects[project].conversations.iter().find(|c| c.parent.is_some()).cloned()).unwrap();
+        assert_eq!((kept.title.as_str(), kept.branch.as_deref()), ("Relire", Some("main")));
+        assert_eq!(crate::data::transcript(&kept).len(), 2);
+        let row: &'static str = format!("conv-{}", kept.id).leak();
+        assert!(b.cx.debug_bounds(row).is_none(), "a task is not in the sidebar");
+        b.click("card-member-0");
+        let shown = b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_id());
+        assert_eq!(shown, Some(kept.id));
+        b.click("lead");
+        assert_eq!(b.read(|ws| ws.focused), parent);
+        b.click("card-member-0");
+        b.click("lead-top");
+        assert_eq!(b.read(|ws| ws.focused), parent);
+
+        // The agent can wait for a report; stopping it stops its tasks.
+        b.until("the agent to be idle", |b| pane.read_with(&*b.cx, |p, _| p.can_hear()));
+        b.browse(&server, "delegate_task", json!({"agent": "cursor", "title": "Vite", "prompt": "go"}));
+        let got = text(&b.browse(&server, "wait_for_tasks", json!({"tasks": ["task-2"]})));
+        assert!(got.contains("cursor · done") && got.contains("Rapport de cursor"), "{got}");
+        b.browse(&server, "delegate_task", json!({"agent": "cursor", "title": "Long", "prompt": "hang"}));
+        assert_eq!(phases(b)[2], TaskPhase::Working);
+        b.until("the prompt", |b| b.log("cursor.log").iter().any(|l| l.contains("hang")));
+        // The project is not checked while a task still writes in it.
+        std::fs::write(b.repo("alpha").join("half.txt"), "done").unwrap();
+        let check = |b: &mut Bench| {
+            b.ws.update(b.cx, |ws, cx| {
+                ws.verify_status = crate::verify::VerifyStatus::Idle;
+                ws.arm_verify(cx);
+                ws.on_turn_completed(cx);
+                ws.verify_status
+            })
+        };
+        assert_eq!(check(b), crate::verify::VerifyStatus::Idle);
+        pane.update(b.cx, |p, cx| p.interrupt(cx));
+        b.until("the task to be told to stop", |b| b.log("cursor.log").iter().any(|l| l.contains("session/cancel")));
+        assert_eq!(phases(b)[2], TaskPhase::Stopped);
+        b.until("the end of the turn", |b| b.read(|ws| ws.panes.iter().all(|p| p.read_with(&*b.cx, |p, _| !p.is_busy()))));
+        assert_ne!(check(b), crate::verify::VerifyStatus::Idle);
+    });
+}
+
+/// An agent named with `@` is one piece in the message, and reaches the agent as text it can read.
+#[test]
+fn a_message_names_an_agent() {
+    trial("a_message_names_an_agent", |b| {
+        std::fs::write(b.dir.join("sessions"), "").unwrap();
+        b.agent("one", "true");
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| ws.new_session(project, AgentKind::Claude, window, cx));
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        b.ws.update_in(b.cx, |ws, window, cx| ws.panes[ws.focused].update(cx, |p, cx| p.focus_input(window, cx)));
+        b.step();
+        let field = |b: &Bench| pane.read_with(&*b.cx, |p, cx| {
+            let input = p.input.read(cx);
+            (input.value().to_string(), input.tokens().iter().map(|t| t.token().label().to_string()).collect::<Vec<_>>())
+        });
+        b.cx.simulate_input("do:one relu par @curs");
+        b.step();
+        b.cx.simulate_keystrokes("enter");
+        b.step();
+        b.cx.simulate_input("et @opus-5");
+        b.step();
+        b.cx.simulate_keystrokes("enter");
+        b.step();
+        assert_eq!(field(b), ("do:one relu par model:cursor/default et model:claude/claude-opus-5-6 ".into(), vec!["Cursor".into(), "Opus 5.6".into()]));
+        // The space, then the whole piece.
+        b.cx.simulate_keystrokes("backspace backspace");
+        b.step();
+        assert_eq!(field(b), ("do:one relu par model:cursor/default et ".into(), vec!["Cursor".into()]));
+        b.cx.simulate_keystrokes("enter");
+        b.until("the message to leave", |b| {
+            pane.read_with(&*b.cx, |p, _| p.transcript.items.iter().any(|i| matches!(i, crate::session::Item::User(t) if t.contains("model:cursor/default"))))
+        });
+        assert!(pane.read_with(&*b.cx, |p, _| p.title()).starts_with("do:one relu par Cursor"));
+        assert_eq!(field(b), (String::new(), vec![]));
+
+        // Named agents are listed before they start, then give their place to the one that did.
+        b.until("the answer", |b| pane.read_with(&*b.cx, |p, _| p.can_hear() && p.last_assistant_text().is_some()));
+        assert!(pane.read_with(&*b.cx, |p, _| p.members().is_empty()), "nothing is awaited once the turn is over");
+        let parent = b.read(|ws| ws.focused);
+        pane.update(b.cx, |p, cx| p.autosend("do:wait model:cursor/default puis model:claude/claude-opus-5-6".into(), cx));
+        let team = |b: &Bench| pane.read_with(&*b.cx, |p, _| p.members().into_iter().map(|m| (m.label, m.phase)).collect::<Vec<_>>());
+        b.step();
+        use crate::delegate::TaskPhase::{Waiting, Working};
+        assert_eq!(team(b), [("Cursor".to_string(), Waiting), ("Opus 5.6".to_string(), Waiting)]);
+        assert!(b.cx.debug_bounds("team").is_some());
+        let server = crate::browser::bridge::tool_server(parent, crate::browser::bridge::Service::Agents).unwrap();
+        b.browse(&server, "delegate_task", json!({"agent": "cursor", "title": "Relire", "prompt": "hang"}));
+        b.step();
+        assert_eq!(team(b), [("Relire".to_string(), Working), ("Opus 5.6".to_string(), Waiting)]);
+        pane.update(b.cx, |p, cx| p.interrupt(cx));
+        b.step();
+        assert!(team(b).iter().all(|(_, phase)| *phase != Waiting));
+    });
+}
+
+/// The sidebar lists the conversations of every project; a planet keeps only its own.
+#[test]
+fn a_planet_filters_the_conversations() {
+    trial("a_planet_filters_the_conversations", |b| {
+        std::fs::write(b.dir.join("sessions"), "").unwrap();
+        b.agent("one", "true");
+        let index = |b: &Bench, name: &str| b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with(name)));
+        let beta = b.repo("beta");
+        b.ws.update(b.cx, |ws, cx| ws.add_project_path(&beta, cx));
+        let mut rows = Vec::new();
+        for name in ["alpha", "beta"] {
+            let project = index(b, name).unwrap();
+            b.ws.update_in(b.cx, |ws, window, cx| ws.new_session(project, AgentKind::Claude, window, cx));
+            let pane = b.read(|ws| ws.panes[ws.focused].clone());
+            pane.update(b.cx, |p, cx| p.autosend("do:one".into(), cx));
+            b.until("the answer", |b| pane.read_with(&*b.cx, |p, _| p.can_hear() && p.last_assistant_text().is_some()));
+            let id = pane.read_with(&*b.cx, |p, _| p.session_id()).unwrap();
+            rows.push(&*format!("conv-{id}").leak());
+        }
+        b.step();
+        assert!(rows.iter().all(|r| b.cx.debug_bounds(r).is_some()));
+        let planet: &'static str = format!("project-{}", index(b, "alpha").unwrap()).leak();
+        b.click(planet);
+        assert!(b.cx.debug_bounds(rows[0]).is_some() && b.cx.debug_bounds(rows[1]).is_none());
+        b.click(planet);
+        assert!(b.cx.debug_bounds(rows[1]).is_some());
     });
 }

@@ -20,6 +20,22 @@ pub mod worktree;
 pub enum AgentKind {
     Claude,
     Codex,
+    Cursor,
+    Copilot,
+}
+
+impl AgentKind {
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Cursor, Self::Copilot];
+
+    /// The agent's own history files are read; the app keeps those of the others itself.
+    pub fn keeps_history(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
+    }
+
+    /// The agent `name` stands for, as [`Display`](std::fmt::Display) writes it.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.to_string().eq_ignore_ascii_case(name.trim()))
+    }
 }
 
 impl std::fmt::Display for AgentKind {
@@ -27,6 +43,8 @@ impl std::fmt::Display for AgentKind {
         match self {
             AgentKind::Claude => f.write_str("claude"),
             AgentKind::Codex => f.write_str("codex"),
+            AgentKind::Cursor => f.write_str("cursor"),
+            AgentKind::Copilot => f.write_str("copilot"),
         }
     }
 }
@@ -57,11 +75,100 @@ pub struct SessionConfig {
     pub permission: PermissionLevel,
     /// Reasoning effort (`low` / `medium` / `high` / `xhigh` / `max`), if the user picked one.
     pub effort: Option<String>,
+    /// Tools of the app itself that the agent may call.
+    pub tool_servers: Vec<ToolServer>,
+}
+
+/// A local MCP server the agent starts and talks to over stdio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolServer {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Name of the [`ToolServer`] that drives the app's own browser.
+pub const BROWSER_SERVER: &str = "agentdeck_browser";
+
+/// `click` for a call to the browser's `click`, whatever way the agent spells the server.
+pub fn browser_tool(tool: &str) -> Option<&str> {
+    let rest = tool.strip_prefix("mcp__").unwrap_or(tool).strip_prefix(BROWSER_SERVER)?;
+    rest.strip_prefix("__").or_else(|| rest.strip_prefix('.'))
+}
+
+/// Name of the [`ToolServer`] that hands work to other agents.
+pub const AGENTS_SERVER: &str = "agentdeck_agents";
+
+/// `delegate_task` for a call to that tool, whatever way the agent spells the server.
+pub fn agents_tool(tool: &str) -> Option<&str> {
+    let rest = tool.strip_prefix("mcp__").unwrap_or(tool).strip_prefix(AGENTS_SERVER)?;
+    rest.strip_prefix("__").or_else(|| rest.strip_prefix('.'))
+}
+
+/// What such a call does, in a few words: `Confier « Relire l'API » à codex`.
+pub fn agents_summary(tool: &str, input: &Value) -> Option<String> {
+    let text = |k: &str| input[k].as_str().unwrap_or_default();
+    Some(match agents_tool(tool)? {
+        "list_agents" => "Lister les agents disponibles".into(),
+        "delegate_task" => format!("Confier « {} » à {}", text("title"), text("agent")),
+        "wait_for_tasks" => "Attendre les sous-agents".into(),
+        "cancel_task" => format!("Arrêter {}", text("task")),
+        other => other.to_string(),
+    })
+}
+
+/// What a browser call does, in a few words: `Cliquer sur « Enregistrer »`.
+pub fn browser_summary(tool: &str, input: &Value) -> Option<String> {
+    let text = |k: &str| input[k].as_str().unwrap_or_default();
+    let target = match text("element") {
+        "" => "un élément".to_string(),
+        name => format!("« {name} »"),
+    };
+    Some(match browser_tool(tool)? {
+        "open" => text("url").to_string(),
+        "read" => "Lire la page".into(),
+        "click" => format!("Cliquer sur {target}"),
+        "type" => format!("Écrire « {} » dans {target}", text("text")),
+        "screenshot" => "Capturer la page".into(),
+        "console" => "Lire la console".into(),
+        "resize" => match input["width"].as_u64() {
+            Some(w) if w > 0 => format!("Passer la page en {w} px de large"),
+            _ => "Rendre à la page sa largeur".into(),
+        },
+        "evaluate" => format!("Exécuter {}", text("script")),
+        other => other.to_string(),
+    })
+}
+
+/// Whether `url` is served by this computer, which is where a project under test runs.
+pub fn is_local_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else { return false };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    // `localhost@elsewhere.com` goes elsewhere.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.ends_with(".localhost")
+}
+
+/// Browser calls that need no permission: they look at the page on screen, or open a local one.
+pub fn browser_call_is_free(tool: &str, input: &Value) -> bool {
+    match browser_tool(tool) {
+        Some("read" | "screenshot" | "console" | "resize") => true,
+        Some("open") => input["url"].as_str().is_some_and(is_local_url),
+        _ => false,
+    }
 }
 
 impl SessionConfig {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
-        Self { cwd: cwd.into(), model: None, resume: None, permission: PermissionLevel::Ask, effort: None }
+        Self { cwd: cwd.into(), model: None, resume: None, permission: PermissionLevel::Ask, effort: None, tool_servers: Vec::new() }
     }
 }
 
@@ -81,6 +188,8 @@ pub enum ApprovalDecision {
     /// Allow this and similar requests for the rest of the session.
     AllowForSession,
     Deny { message: Option<String> },
+    /// Answers to an [`ASK_TOOL`] request: the picked or typed texts, by [`Question::id`].
+    Answer { answers: Vec<(String, Vec<String>)> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +222,79 @@ pub struct ApprovalRequest {
     pub input: Value,
 }
 
+/// Tool of a request that asks the user to choose, whatever the agent.
+pub const ASK_TOOL: &str = "AskUserQuestion";
+/// Tool of a request that submits a plan.
+pub const PLAN_TOOL: &str = "ExitPlanMode";
+
+/// One question of an [`ASK_TOOL`] request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// What the agent expects its answer under: an id (Codex) or the question itself (Claude).
+    pub id: String,
+    pub header: String,
+    pub text: String,
+    pub options: Vec<QuestionOption>,
+    pub multi: bool,
+    /// The answer must not stay on screen.
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// The questions in the input of an [`ASK_TOOL`] request.
+pub fn questions(input: &Value) -> Vec<Question> {
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    list(&input["questions"])
+        .iter()
+        .filter(|q| q["question"].as_str().is_some_and(|t| !t.trim().is_empty()))
+        .map(|q| Question {
+            // Echoed as it came: the agent looks its answer up by this exact text.
+            id: q["id"].as_str().or(q["question"].as_str()).unwrap_or_default().to_string(),
+            header: text(q, "header"),
+            text: text(q, "question"),
+            options: list(&q["options"])
+                .iter()
+                .map(|o| QuestionOption { label: text(o, "label"), description: text(o, "description") })
+                .filter(|o| !o.label.is_empty())
+                .collect(),
+            multi: q["multiSelect"].as_bool().unwrap_or(false),
+            secret: q["isSecret"].as_bool().unwrap_or(false),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskState {
+    Pending,
+    Active,
+    Done,
+}
+
+impl TaskState {
+    /// `in_progress` (Claude), `inProgress` (Codex), `completed`...
+    pub fn parse(status: &str) -> Self {
+        match status {
+            "in_progress" | "inProgress" => Self::Active,
+            "completed" => Self::Done,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// One line of the agent's own task list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskItem {
+    pub text: String,
+    pub state: TaskState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum AgentEvent {
@@ -131,6 +313,8 @@ pub enum AgentEvent {
     ToolResult { id: String, output: String, is_error: bool },
     /// The agent waits for the user's decision.
     ApprovalRequested(ApprovalRequest),
+    /// The agent's task list, in full, each time it changes.
+    Tasks { items: Vec<TaskItem> },
     /// Subscription usage info, as the CLI reports it (shape differs per agent).
     RateLimit { info: Value },
     /// Normalized subscription limits (sent alongside `RateLimit` when they can be parsed).

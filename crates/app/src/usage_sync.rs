@@ -86,6 +86,8 @@ impl AgentUsage {
 pub struct UsageModel {
     claude: AgentUsage,
     codex: AgentUsage,
+    /// Agents that say nothing of their limits: always empty.
+    silent: AgentUsage,
     /// In-flight `fetch_usage` calls (0 when idle).
     inflight: u8,
 }
@@ -95,6 +97,7 @@ impl UsageModel {
         match kind {
             AgentKind::Claude => &self.claude,
             AgentKind::Codex => &self.codex,
+            AgentKind::Cursor | AgentKind::Copilot => &self.silent,
         }
     }
 
@@ -102,6 +105,7 @@ impl UsageModel {
         match kind {
             AgentKind::Claude => &mut self.claude,
             AgentKind::Codex => &mut self.codex,
+            AgentKind::Cursor | AgentKind::Copilot => &mut self.silent,
         }
     }
 
@@ -227,6 +231,7 @@ pub fn fake_snapshot(kind: AgentKind) -> UsageSnapshot {
             ],
             fetched_at_ms: now - 5 * 60_000,
         },
+        AgentKind::Cursor | AgentKind::Copilot => UsageSnapshot { agent: kind, plan: None, windows: Vec::new(), fetched_at_ms: now },
     }
 }
 

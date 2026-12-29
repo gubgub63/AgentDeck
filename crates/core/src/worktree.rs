@@ -207,6 +207,9 @@ pub fn unified_diff(cwd: &Path, base: &str) -> Result<String> {
                 out.push('\n');
             }
             out.push_str(&format!("diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n"));
+            if !body.is_empty() {
+                out.push_str(&format!("@@ -0,0 +1,{} @@\n", body.lines().count()));
+            }
             for line in body.lines() {
                 out.push('+');
                 out.push_str(line);
@@ -296,6 +299,9 @@ pub fn snapshot_commit(wt: &Worktree, message: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Why [`apply`] refuses to touch a checkout with work of the user in it.
+pub const DIRTY: &str = "Ton projet a des modifications non commitées. Commite-les, puis réessaie : rien n'est perdu ici.";
+
 /// Apply `wt` onto the working branch of `wt.repo` with a regular merge or rebase.
 ///
 /// Never squash-merges. On conflict the merge/rebase is aborted so the working
@@ -307,7 +313,7 @@ pub fn apply(wt: &Worktree, mode: ApplyMode) -> Result<ApplyResult> {
     let dirty = git_allow_empty(&wt.repo, &["status", "--porcelain"])?;
     if !dirty.trim().is_empty() {
         return Ok(ApplyResult::Failed {
-            message: "working tree has uncommitted changes; commit or stash before applying".into(),
+            message: DIRTY.into(),
         });
     }
 

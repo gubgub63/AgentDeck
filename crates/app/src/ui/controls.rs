@@ -1,10 +1,12 @@
 //! Interactive building blocks: icon button and segmented control.
 
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{icon, tip};
+use crate::i18n::t;
 use crate::theme;
 
 /// 28px square ghost icon button with hover state and tooltip. Add `.on_click(..)` on the result.
@@ -30,22 +32,72 @@ fn icon_square(id: impl Into<ElementId>, glyph: impl IntoElement, tooltip: &'sta
         .child(glyph)
 }
 
+/// Pill over the bottom of a conversation that leads back to its end. `lit`: something new is there.
+/// It centers itself: the parent only has to be `relative`.
+pub fn to_latest(id: &'static str, label: &'static str, lit: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .bottom(px(10.))
+        .left(relative(0.5))
+        .ml(px(-LATEST_W / 2.))
+        .w(px(LATEST_W))
+        .debug_selector(move || id.into())
+        .occlude()
+        .h(px(30.))
+        .rounded_full()
+        .h_flex()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .cursor_pointer()
+        .bg(theme::bg_raised())
+        .border_1()
+        .border_color(theme::border_strong())
+        .shadow_md()
+        .text_size(px(theme::TEXT_SMALL))
+        .text_color(if lit { theme::text() } else { theme::text_muted() })
+        .hover(|d| d.text_color(theme::text()))
+        .child(icon("arrow-down").size_3p5())
+        .child(label)
+}
+
+const LATEST_W: f32 = 166.0;
+
 /// Filled "stop" square: the outlined icon reads as an unchecked box.
 pub fn stop_glyph(size: f32, color: Hsla) -> Div {
     div().flex_none().size(px(size)).rounded(px(2.)).bg(color)
 }
 
-/// Card of a message composer: text on top, one toolbar row below. Callers add the border state.
+/// Card of a message composer: text on top, one toolbar row below.
 pub fn composer_card(focused: bool) -> Div {
     div()
         .w_full()
         .v_flex()
         .gap_1()
         .p_2()
-        .rounded(px(theme::RADIUS_CARD))
+        .rounded(px(theme::RADIUS_COMPOSER))
         .bg(theme::composer_fill())
         .border_1()
         .border_color(if focused { theme::border_strong() } else { theme::border() })
+}
+
+/// Text of a composer: room for two lines before it grows, a step larger than the interface.
+pub fn composer_text(state: &Entity<TextareaState>) -> Div {
+    div()
+        .w_full()
+        .min_h(px(52.))
+        .pt_1()
+        .child(crate::mention::field(state).text_size(px(theme::TEXT_COMPOSER)))
+}
+
+/// Send button of an empty composer: same shape, nothing to press yet.
+pub fn composer_idle(id: impl Into<ElementId>) -> Stateful<Div> {
+    icon_square(id, icon("arrow-up").size_4(), t("Écris un message pour l'envoyer", "Type a message to send"))
+        .rounded_full()
+        .cursor_default()
+        .bg(theme::white(0.08))
+        .text_color(theme::text_faint())
 }
 
 /// Main action of a composer (send, stop, call), last in its toolbar.
@@ -55,6 +107,7 @@ pub fn composer_action(id: impl Into<ElementId>, name: &str, tooltip: &'static s
         _ => icon(name).size_4().into_any_element(),
     };
     icon_square(id, glyph, tooltip)
+        .rounded_full()
         .bg(fill)
         .text_color(theme::on_primary())
         .cursor_pointer()
@@ -104,6 +157,7 @@ where
         row = row.child(
             div()
                 .id(seg.id)
+                .debug_selector(|| format!("segment-{}", seg.id))
                 .h(px(22.))
                 .px_2()
                 .rounded(px(6.))
@@ -142,7 +196,6 @@ pub fn kbd(label: impl Into<SharedString>) -> Div {
         .rounded(px(theme::RADIUS_SM))
         .border_1()
         .border_color(theme::border())
-        .font_family(theme::MONO)
         .text_size(px(theme::TEXT_TINY))
         .text_color(theme::text_faint())
         .h_flex()

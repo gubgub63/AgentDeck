@@ -1,4 +1,4 @@
-//! Live activity row: the project avatar inside a tinted visor, a coloured label
+//! Live activity row: the project avatar inside a tinted visor, the mark of the agent at work, a coloured label
 //! and a small per-phase motif (dots, scanner, pulse, mark). Each phase has its
 //! own colour and its own face animation, so the state reads at a glance.
 //!
@@ -14,30 +14,38 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::activity::{Activity, Phase};
+use agentdeck_core::AgentKind;
+
 use crate::avatar::{self, AvatarCue, AvatarKind, AvatarPose, REST_PITCH};
 use crate::session::Status;
 use crate::theme;
-use crate::ui::icon;
+use crate::ui::{self, icon};
 
 const ROW_H: f32 = 30.0;
 const VISOR_W: f32 = 32.0;
 const VISOR_H: f32 = 26.0;
+const LOGO: f32 = 15.0;
 const SCANNER_W: f32 = 34.0;
 const SCANNER_SEG: f32 = 12.0;
 
 pub struct WorkingIndicator {
     activity: Option<Activity>,
+    /// When the running turn began.
+    since: Option<i64>,
+    agent: Option<AgentKind>,
     avatar_key: String,
 }
 
 impl WorkingIndicator {
     pub fn new() -> Self {
-        Self { activity: None, avatar_key: String::new() }
+        Self { activity: None, since: None, agent: None, avatar_key: String::new() }
     }
 
-    pub fn sync(&mut self, _status: Status, activity: Option<Activity>, avatar_key: String, cx: &mut Context<Self>) {
-        let changed = self.activity != activity || self.avatar_key != avatar_key;
+    pub fn sync(&mut self, _status: Status, activity: Option<Activity>, since: Option<i64>, agent: Option<AgentKind>, avatar_key: String, cx: &mut Context<Self>) {
+        let changed = self.activity != activity || self.since != since || self.agent != agent || self.avatar_key != avatar_key;
         self.activity = activity;
+        self.since = since;
+        self.agent = agent;
         self.avatar_key = avatar_key;
         if changed {
             cx.notify();
@@ -277,10 +285,16 @@ pub(crate) fn motif(phase: Phase) -> AnyElement {
     }
 }
 
-/// Same live activity row used by chat panes and Master.
-pub fn activity_row(kind: AvatarKind, activity: Activity) -> AnyElement {
+/// `since`: start of the turn, whose length
+/// is shown while the agent works (the animation redraws the row).
+fn activity_row(kind: AvatarKind, agent: AgentKind, activity: Activity, since: Option<i64>) -> AnyElement {
     let phase = activity.phase;
     let label_color = if phase == Phase::Writing { theme::text() } else { phase_color(phase) };
+    let elapsed = since
+        .filter(|_| phase.is_live())
+        .map(|t| crate::usage::now_ms() - t)
+        .filter(|ms| *ms >= 1_000)
+        .map(crate::running::duration_label);
     // New label: short fade-in so the change of step is noticed.
     let label_id = ElementId::Name(SharedString::from(format!("activity-label-{}", activity.label)));
     div()
@@ -299,6 +313,7 @@ pub fn activity_row(kind: AvatarKind, activity: Activity) -> AnyElement {
                 .h(px(ROW_H))
                 .min_w_0()
                 .child(visor(kind, phase))
+                .child(ui::agent_logo(agent, LOGO))
                 .child(
                     div()
                         .h_flex()
@@ -318,6 +333,15 @@ pub fn activity_row(kind: AvatarKind, activity: Activity) -> AnyElement {
                                 ),
                         )
                         .child(div().flex_none().h_flex().items_center().child(motif(phase)))
+                        .when_some(elapsed, |d, elapsed| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(theme::TEXT_SMALL))
+                                    .text_color(theme::text_faint())
+                                    .child(elapsed),
+                            )
+                        })
                         // The error itself is the transcript's last row, right above.
                         .when_some(activity.detail.filter(|_| phase != Phase::Error), |d, detail| {
                             d.child(
@@ -337,11 +361,10 @@ pub fn activity_row(kind: AvatarKind, activity: Activity) -> AnyElement {
 
 impl Render for WorkingIndicator {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let Some(activity) = self.activity.clone() else {
+        let (Some(activity), Some(agent)) = (self.activity.clone(), self.agent) else {
             return div().into_any_element();
         };
-        let kind = avatar::avatar_for_key(&self.avatar_key);
-        activity_row(kind, activity)
+        activity_row(avatar::avatar_for_key(&self.avatar_key), agent, activity, self.since)
     }
 }
 

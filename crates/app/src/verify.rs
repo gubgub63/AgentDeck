@@ -153,10 +153,26 @@ pub fn append_prefill(existing: &str, addition: &str) -> String {
     }
 }
 
+/// The system blocks signals on its background threads, and a child inherits that: a suite that stops
+/// a process would wait for it for ever, and fail here only.
+fn unblock_signals(command: &mut Command) {
+    // SAFETY: both calls are async-signal-safe, and the set lives on the stack.
+    unsafe {
+        command.pre_exec(|| {
+            let mut none = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+}
+
 /// Run `command` in `cwd` through the user's shell and capture the exit code.
 pub async fn run(cwd: PathBuf, command: String) -> VerifyOutcome {
     let started = Instant::now();
-    let mut child = match Command::new(shell())
+    let mut shell = Command::new(shell());
+    unblock_signals(&mut shell);
+    let mut child = match shell
         .arg("-c")
         .arg(&command)
         .current_dir(&cwd)
@@ -379,5 +395,22 @@ mod tests {
         assert!(prefill.contains("exit") || prefill.contains("nope"));
         assert!(prefill.contains(&fail.command));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_can_be_stopped_from_a_background_thread() {
+        let dir = temp_dir();
+        let outcome = std::thread::spawn(move || {
+            // What Grand Central Dispatch does to its own threads.
+            unsafe {
+                let mut all = std::mem::zeroed();
+                libc::sigfillset(&mut all);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &all, std::ptr::null_mut());
+            }
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(run(dir, "sh -c 'kill $$; echo alive'; echo end".into()))
+        });
+        let output = outcome.join().unwrap().output;
+        assert!(output.contains("end") && !output.contains("alive"), "{output}");
     }
 }

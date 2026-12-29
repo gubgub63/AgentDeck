@@ -2,7 +2,9 @@
 //! estimate per-frame prep cost. Nothing here touches GPUI, so the 250-message
 //! benchmark stays deterministic.
 
-use crate::session::{Item, Status};
+use std::collections::HashSet;
+
+use crate::session::{Ask, Item, Status};
 #[cfg(test)]
 use crate::session::ToolState;
 
@@ -13,6 +15,8 @@ pub enum Row {
     Item { ix: usize },
     /// Consecutive tool calls `[start, end)`.
     Tools { start: usize, end: usize },
+    /// Heading over the work of a finished turn, `[start, end)`, up to its reply.
+    Fold { start: usize, end: usize },
     /// In-progress assistant stream (not yet an item).
     Streaming,
 }
@@ -24,11 +28,15 @@ pub struct TranscriptSnapshot<'a> {
     pub items: &'a [Item],
     pub streaming: &'a str,
     pub conv_gen: u64,
+    busy: bool,
+    /// Starts of the finished turns whose work the user opened.
+    open_turns: &'a HashSet<usize>,
 }
 
 impl<'a> TranscriptSnapshot<'a> {
-    pub fn from_transcript(transcript: &'a crate::session::Transcript, conv_gen: u64) -> Self {
-        Self { items: &transcript.items, streaming: &transcript.streaming, conv_gen }
+    pub fn from_transcript(transcript: &'a crate::session::Transcript, conv_gen: u64, open_turns: &'a HashSet<usize>) -> Self {
+        let busy = matches!(transcript.status, Status::Working | Status::WaitingApproval);
+        Self { items: &transcript.items, streaming: &transcript.streaming, conv_gen, busy, open_turns }
     }
 
     pub fn streaming_active(&self) -> bool {
@@ -36,7 +44,28 @@ impl<'a> TranscriptSnapshot<'a> {
     }
 
     pub fn rows(&self) -> Vec<Row> {
-        layout_rows(self.items, self.streaming_active())
+        let mut rows = Vec::new();
+        let mut from = 0;
+        while from < self.items.len() {
+            let next_user = self.items[from + 1..].iter().position(|i| matches!(i, Item::User(_)));
+            let to = next_user.map_or(self.items.len(), |p| from + 1 + p);
+            let running = to == self.items.len() && (self.busy || self.streaming_active());
+            match worked(self.items, from, to).filter(|_| !running) {
+                Some((start, end)) => {
+                    push_rows(self.items, from..start, &mut rows, |_| true);
+                    rows.push(Row::Fold { start, end });
+                    let open = self.open_turns.contains(&start);
+                    push_rows(self.items, start..end, &mut rows, |i| open || !is_work(i));
+                    push_rows(self.items, end..to, &mut rows, |_| true);
+                }
+                None => push_rows(self.items, from..to, &mut rows, |_| true),
+            }
+            from = to;
+        }
+        if self.streaming_active() {
+            rows.push(Row::Streaming);
+        }
+        rows
     }
 }
 
@@ -50,25 +79,56 @@ pub fn changed_rows(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>,
 
 /// Group the transcript into display rows. Consecutive tools share one row so a
 /// 20-step turn does not explode the list.
+#[cfg(test)]
 pub fn layout_rows(items: &[Item], streaming: bool) -> Vec<Row> {
     let mut rows = Vec::new();
-    let mut ix = 0;
-    while ix < items.len() {
-        if matches!(items[ix], Item::Tool { .. }) {
-            let start = ix;
-            while ix < items.len() && matches!(items[ix], Item::Tool { .. }) {
-                ix += 1;
-            }
-            rows.push(Row::Tools { start, end: ix });
-        } else {
-            rows.push(Row::Item { ix });
-            ix += 1;
-        }
-    }
+    push_rows(items, 0..items.len(), &mut rows, |_| true);
     if streaming {
         rows.push(Row::Streaming);
     }
     rows
+}
+
+fn push_rows(items: &[Item], range: std::ops::Range<usize>, rows: &mut Vec<Row>, shown: impl Fn(&Item) -> bool) {
+    let mut ix = range.start;
+    while ix < range.end {
+        let start = ix;
+        ix += 1;
+        if !shown(&items[start]) {
+            continue;
+        }
+        if matches!(items[start], Item::Tool { .. }) {
+            while ix < range.end && matches!(items[ix], Item::Tool { .. }) {
+                ix += 1;
+            }
+            rows.push(Row::Tools { start, end: ix });
+        } else {
+            rows.push(Row::Item { ix: start });
+        }
+    }
+}
+
+/// What the agent did on its way to the reply. The user's own commands, their answers, plans and
+/// errors are not: they stay in sight.
+pub fn is_work(item: &Item) -> bool {
+    matches!(item, Item::Tool { .. } | Item::Assistant(_) | Item::Approval { ask: Ask::Tool, .. })
+}
+
+/// The work of the turn `items[from..to]`: from its first step to its last reply. `None` when
+/// there is no reply, or too little to fold.
+fn worked(items: &[Item], from: usize, to: usize) -> Option<(usize, usize)> {
+    if !matches!(items.get(from), Some(Item::User(_))) {
+        return None;
+    }
+    let end = from + items[from..to].iter().rposition(|i| matches!(i, Item::Assistant(_)))?;
+    let start = from + items[from..end].iter().position(is_work)?;
+    (items[start..end].iter().filter(|i| is_work(i)).count() > 1).then_some((start, end))
+}
+
+/// The turn on screen that just ended, by the start of its work.
+pub fn last_work(items: &[Item]) -> Option<usize> {
+    let from = items.iter().rposition(|i| matches!(i, Item::User(_)))?;
+    worked(items, from, items.len()).map(|(start, _)| start)
 }
 
 /// True when `items[ix]` is the last assistant reply of its turn.
@@ -188,6 +248,7 @@ pub fn virtualized_frame_prep(
                     }
                 }
             }
+            Row::Fold { .. } => {}
             Row::Streaming => {
                 cost += if cache_hits { streaming.len() / 32 + 1 } else { markdown_prep_cost(streaming) + streaming.len() };
             }
@@ -235,7 +296,8 @@ mod tests {
             agentdeck_store::TranscriptEntry::Tool { name: "Read".into(), summary: "a.rs".into() },
             agentdeck_store::TranscriptEntry::Assistant("done".into()),
         ]);
-        let rows = TranscriptSnapshot::from_transcript(&transcript, 1).rows();
+        let open = HashSet::new();
+        let rows = TranscriptSnapshot::from_transcript(&transcript, 1, &open).rows();
         assert_eq!(
             rows,
             vec![
@@ -248,13 +310,37 @@ mod tests {
         // Nothing new: only the last row, which may have grown.
         assert_eq!(changed_rows(&rows, &rows), Some((3..4, 1)));
         transcript.streaming = "partial".into();
-        let streaming = TranscriptSnapshot::from_transcript(&transcript, 1).rows();
+        let streaming = TranscriptSnapshot::from_transcript(&transcript, 1, &open).rows();
         assert_eq!(changed_rows(&rows, &streaming), Some((4..4, 1)));
         assert_eq!(changed_rows(&streaming, &rows), Some((4..5, 0)));
         // One more step in a group in the middle of the list: what comes before is kept.
         let grown = [Row::Item { ix: 0 }, Row::Tools { start: 1, end: 3 }];
         assert_eq!(changed_rows(&rows[..2], &grown), Some((1..2, 1)));
         assert_eq!(changed_rows(&[], &[]), None);
+    }
+
+    #[test]
+    fn a_finished_turn_folds_its_work() {
+        let tool = |s: &str| agentdeck_store::TranscriptEntry::Tool { name: "Read".into(), summary: s.into() };
+        let say = |s: &str| agentdeck_store::TranscriptEntry::Assistant(s.into());
+        let user = |s: &str| agentdeck_store::TranscriptEntry::User(s.into());
+        let mut t = crate::session::Transcript::default();
+        t.prepend_history(vec![user("a"), say("je regarde"), tool("x"), tool("y"), say("fait"), user("b"), tool("z"), say("ok")]);
+        let rows = |t: &crate::session::Transcript, open: &[usize]| {
+            TranscriptSnapshot::from_transcript(t, 1, &open.iter().copied().collect()).rows()
+        };
+        let item = |ix| Row::Item { ix };
+        let last = [item(5), Row::Tools { start: 6, end: 7 }, item(7)];
+        let folded = [item(0), Row::Fold { start: 1, end: 4 }, item(4)];
+        assert_eq!(rows(&t, &[]), [&folded[..], &last[..]].concat(), "a single step is shown as it is");
+        let open = [item(0), Row::Fold { start: 1, end: 4 }, item(1), Row::Tools { start: 2, end: 4 }, item(4)];
+        assert_eq!(rows(&t, &[1]), [&open[..], &last[..]].concat());
+
+        // The turn in progress shows everything.
+        t.truncate_from(5);
+        t.status = Status::Working;
+        assert_eq!(rows(&t, &[]), layout_rows(&t.items, false));
+        assert_eq!(last_work(&t.items), Some(1));
     }
 
     #[test]

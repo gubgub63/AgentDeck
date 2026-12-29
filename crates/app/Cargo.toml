@@ -8,10 +8,27 @@ name = "agentdeck"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "1.0.0"
+# The languages coloured in the code blocks of a reply.
+gpui-kit = { version = "1.0.0", features = [
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-diff",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-sql",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
 agentdeck-core.workspace = true
 agentdeck-claude.workspace = true
 agentdeck-codex.workspace = true
+agentdeck-acp.workspace = true
 agentdeck-store.workspace = true
 agentdeck-voice-io.workspace = true
 tokio.workspace = true
@@ -19,6 +36,8 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc = "0.2"
+uuid.workspace = true
+alacritty_terminal = { version = "0.26", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", features = ["test-support"] }
@@ -31,3 +50,5 @@ block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNUserNotificationCenter"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAlert", "NSApplication", "NSBitmapImageRep", "NSButton", "NSControl", "NSGraphics", "NSImage", "NSImageRep", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSText", "NSTextField", "NSView", "NSWindow"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKContentWorld", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKOpenPanelParameters", "WKPreferences", "WKScriptMessage", "WKScriptMessageHandler", "WKSnapshotConfiguration", "WKUIDelegate", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration", "WKWindowFeatures"] }

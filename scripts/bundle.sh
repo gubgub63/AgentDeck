@@ -23,11 +23,24 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$BUILD</string>
   <key>CFBundleIconFile</key><string>AgentDeck</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>CFBundleDevelopmentRegion</key><string>fr</string>
+  <key>CFBundleLocalizations</key><array><string>fr</string></array>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSMicrophoneUsageDescription</key><string>AgentDeck utilise le micro pour la dictée et les appels vocaux avec le Master.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>AgentDeck transcrit ta voix pour la dictée et les appels vocaux avec le Master.</string>
 </dict></plist>
 PLIST
+# macOS picks these by the system language, not by the one chosen in the app.
+mkdir -p "$APP/Contents/Resources/fr.lproj" "$APP/Contents/Resources/en.lproj"
+cat > "$APP/Contents/Resources/fr.lproj/InfoPlist.strings" <<STRINGS
+"NSMicrophoneUsageDescription" = "AgentDeck utilise le micro pour la dictée et les appels vocaux avec le Master.";
+"NSSpeechRecognitionUsageDescription" = "AgentDeck transcrit ta voix pour la dictée et les appels vocaux avec le Master.";
+STRINGS
+cat > "$APP/Contents/Resources/en.lproj/InfoPlist.strings" <<STRINGS
+"NSMicrophoneUsageDescription" = "AgentDeck uses the microphone for dictation and voice calls with Master.";
+"NSSpeechRecognitionUsageDescription" = "AgentDeck transcribes your voice for dictation and voice calls with Master.";
+STRINGS
 # A stable signature keeps the microphone permission across rebuilds. AGENTDECK_SIGN_ID picks
 # the identity; else the first Apple Development one; else ad hoc (macOS may ask again).
 SIGN_ID="${AGENTDECK_SIGN_ID:-$(security find-identity -v -p codesigning | awk '/Apple Development/ {print $2; exit}')}"

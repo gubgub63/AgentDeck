@@ -3,6 +3,7 @@
 //! Helpers stay argument-free so existing call sites keep compiling. The active
 //! palette is swapped by [`apply`] / [`set_choice`].
 
+use crate::i18n::t;
 use std::sync::RwLock;
 
 use agentdeck_core::AgentKind;
@@ -16,13 +17,14 @@ use crate::settings::{ColorTheme, UserBubbleColor};
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_CONTROL: f32 = 8.0;
 pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_COMPOSER: f32 = 20.0;
 pub const RADIUS_USER_BUBBLE: f32 = 12.;
 /// Height of the integrated titlebar band (traffic lights live inside it).
 pub const TOPBAR_H: f32 = 44.0;
 pub const CONTENT_MAX_W: f32 = 760.0;
 pub const SIDEBAR_MIN_W: f32 = 220.0;
 pub const SIDEBAR_MAX_W: f32 = 420.0;
-pub const SIDEBAR_DEFAULT_W: f32 = 276.0;
+pub const SIDEBAR_DEFAULT_W: f32 = 288.0;
 pub const CHANGES_DEFAULT_W: f32 = 380.0;
 pub const CHANGES_MIN_W: f32 = 300.0;
 pub const CHAT_MIN_W: f32 = 480.0;
@@ -37,6 +39,7 @@ pub const TEXT_UI: f32 = 12.5;
 pub const TEXT_SMALL: f32 = 11.5;
 pub const TEXT_TINY: f32 = 10.5;
 pub const TEXT_CHAT: f32 = 13.0;
+pub const TEXT_COMPOSER: f32 = 14.0;
 pub const LINE_CHAT: f32 = 1.60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,13 +482,13 @@ pub fn user_bubble_style(c: UserBubbleColor, dark: bool) -> Option<BubbleStyle> 
 
 pub fn user_bubble_label(c: UserBubbleColor) -> &'static str {
     match c {
-        UserBubbleColor::None => "Sans bulle",
-        UserBubbleColor::Neutral => "Neutre",
-        UserBubbleColor::RustRed => "Rouge Rust",
-        UserBubbleColor::Blue => "Bleu",
-        UserBubbleColor::Amber => "Ambre",
-        UserBubbleColor::Green => "Vert",
-        UserBubbleColor::Violet => "Violet",
+        UserBubbleColor::None => t("Sans bulle", "No bubble"),
+        UserBubbleColor::Neutral => t("Neutre", "Neutral"),
+        UserBubbleColor::RustRed => t("Rouge Rust", "Rust red"),
+        UserBubbleColor::Blue => t("Bleu", "Blue"),
+        UserBubbleColor::Amber => t("Ambre", "Amber"),
+        UserBubbleColor::Green => t("Vert", "Green"),
+        UserBubbleColor::Violet => t("Violet", "Purple"),
     }
 }
 
@@ -493,6 +496,7 @@ pub fn agent_color(kind: AgentKind) -> Hsla {
     match kind {
         AgentKind::Claude => current().agent_claude,
         AgentKind::Codex => current().agent_codex,
+        AgentKind::Cursor | AgentKind::Copilot => text(),
     }
 }
 
@@ -500,13 +504,16 @@ pub fn agent_name(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Claude => "Claude",
         AgentKind::Codex => "Codex",
+        AgentKind::Cursor => "Cursor",
+        AgentKind::Copilot => "Copilot",
     }
 }
 
-pub fn agent_letter(kind: AgentKind) -> &'static str {
+/// Color of the agent's mark, as its maker draws it.
+pub fn agent_mark(kind: AgentKind) -> Hsla {
     match kind {
-        AgentKind::Claude => "C",
-        AgentKind::Codex => "X",
+        AgentKind::Claude => rgb(0xd97757).into(),
+        AgentKind::Codex | AgentKind::Cursor | AgentKind::Copilot => text(),
     }
 }
 
@@ -539,6 +546,10 @@ pub fn apply(cx: &mut App) {
         t.font_size = px(TEXT_UI);
         t.font_family = UI_FONT.into();
         t.mono_font_family = MONO.into();
+        // A file read in the side panel sits on the panel itself, its line numbers too.
+        let style = &mut std::sync::Arc::make_mut(&mut t.highlight_theme).style;
+        style.editor_background = Some(p.bg_pane.alpha(1.));
+        style.editor_gutter_background = Some(p.bg_pane.alpha(1.));
         let c = &mut t.colors;
         // Root paints this behind the whole window. Keep it transparent so the
         // macOS blurred backdrop stays visible; panes paint their own fills.

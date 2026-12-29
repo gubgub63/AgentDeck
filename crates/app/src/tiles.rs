@@ -1,5 +1,6 @@
 //! Main area: minimal top bar (title chip, layout switcher) + grid of chat panes.
 
+use crate::i18n::t;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -45,6 +46,15 @@ impl Layout {
         match self {
             Layout::Leaf(ix) => vec![*ix],
             Layout::Split(_, kids) => kids.iter().flat_map(Layout::leaves).collect(),
+        }
+    }
+
+    /// Chats side by side, at the widest.
+    pub fn columns(&self) -> usize {
+        match self {
+            Layout::Leaf(_) => 1,
+            Layout::Split(Dir::Row, parts) => parts.iter().map(Self::columns).sum(),
+            Layout::Split(_, parts) => parts.iter().map(Self::columns).max().unwrap_or(1),
         }
     }
 
@@ -171,6 +181,7 @@ pub fn choose_slot(focused: usize, panes: &[PaneUse]) -> Slot {
 const TRAFFIC_LIGHTS_W: f32 = 78.0;
 
 fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    use crate::verify::VerifyStatus as V;
     // Split buttons: each click adds a conversation next to (or below) the focused one.
     let can_split = ws.layout.count() < MAX_PANES;
     let split = |id: &'static str, icon: &'static str, tip: &'static str, dir: Dir, cx: &mut Context<Workspace>| {
@@ -181,8 +192,8 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let switcher = div()
         .h_flex()
         .gap_0p5()
-        .child(split("split-right", "columns-2", "Diviser côte à côte", Dir::Row, cx))
-        .child(split("split-down", "rows-2", "Diviser haut / bas", Dir::Column, cx));
+        .child(split("split-right", "columns-2", t("Diviser côte à côte", "Split side by side"), Dir::Row, cx))
+        .child(split("split-down", "rows-2", t("Diviser haut / bas", "Split top / bottom"), Dir::Column, cx));
     // With one pane its title chip lives in the bar; with several, each pane has its own.
     let single = ws.layout.count() == 1;
     let header = single.then(|| ws.panes[ws.layout.leaves()[0]].update(cx, |p, cx| p.header(cx)));
@@ -199,7 +210,7 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .window_control_area(WindowControlArea::Drag)
         .when(!ws.sidebar_visible, |d| {
             d.pl(px(TRAFFIC_LIGHTS_W)).child(
-                ui::icon_button("show-sidebar", "panel-left", "Afficher la barre latérale  ⌘B")
+                ui::icon_button("show-sidebar", "panel-left", t("Afficher la barre latérale  ⌘B", "Show sidebar  ⌘B"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
         })
@@ -212,70 +223,84 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         }))
         .child(switcher)
         .child(separator())
-        .child(
-            ui::icon_button("open-master", "audio-lines", "Master  ⌘⇧M")
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_master(window, cx))),
-        )
-        .child(
-            ui::icon_button("open-arena", "swords", "Arena")
-                .on_click(cx.listener(|this, _, window, cx| this.open_arena_setup(window, cx))),
-        )
-        .child(separator())
-        .when(
-            ws.panes.get(ws.focused).is_some_and(|p| p.read(cx).can_interrogate()),
-            |d| {
-                d.child(
-                    ui::icon_button("audit-diff", "scan-search", "Auditer le diff dans une nouvelle session")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let pane = this.panes[this.focused].clone();
-                            this.begin_interrogate(pane, window, cx);
-                        })),
-                )
-            },
-        )
         .child({
-            let n = ws.changes.snapshot.files.len();
+            let files = &ws.changes.snapshot.files;
+            let (adds, dels) = files.iter().fold((0, 0), |(a, d), f| (a + f.adds, d + f.dels));
             div()
                 .id("toggle-changes")
+                .flex_none()
                 .h_flex()
                 .items_center()
-                .gap_1()
-                .child(
-                    ui::icon_button("changes-btn", "git-compare", "Modifications  ⌘⇧D")
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx))),
-                )
-                .when(n > 0, |d| d.child(ui::badge(n.to_string(), theme::amber())))
+                .gap_1p5()
+                .h(px(28.))
+                .px_1p5()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .when(ws.changes.visible && ws.side.tab == crate::side::Tab::Changes, |d| d.bg(theme::bg_selected()).text_color(theme::text()))
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                .tooltip(ui::tip(t("Modifications  ⌘⇧D", "Changes  ⌘⇧D")))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_changes(cx)))
+                .child(ui::icon("file-diff").size_4())
+                .when(!files.is_empty(), |d| {
+                    d.child(div().text_color(theme::diff_add()).child(format!("+{adds}")))
+                        .child(div().text_color(theme::diff_del()).child(format!("−{dels}")))
+                })
         })
-        .child({
-            use crate::verify::VerifyStatus as V;
+        .child(
+            div()
+                .id("toggle-ship")
+                .debug_selector(|| "toggle-ship".into())
+                .flex_none()
+                .h_flex()
+                .items_center()
+                .gap_1p5()
+                .h(px(28.))
+                .px_1p5()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .text_size(px(theme::TEXT_SMALL))
+                .text_color(theme::text_muted())
+                .when(ws.ship.open, |d| d.bg(theme::bg_selected()).text_color(theme::text()))
+                .hover(|d| d.bg(theme::bg_hover()).text_color(theme::text()))
+                .tooltip(ui::tip(t("Commit, push et PR  ⌘⇧P", "Commit, push and PR  ⌘⇧P")))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_ship(window, cx)))
+                .child(ui::icon("upload").size_4())
+                .when(!ws.changes.snapshot.files.is_empty(), |d| d.child(t("Publier", "Publish"))),
+        )
+        .when(!matches!(ws.verify_status, V::Idle | V::Disabled | V::Unavailable), |d| d.child({
             let (name, label, color) = match ws.verify_status {
-                V::Idle => ("circle-check", "Vérifier", theme::text_muted()),
-                V::Running => ("loader-circle", "Vérification…", theme::amber()),
-                V::Passed => ("circle-check", "Vérifié", theme::green()),
-                V::Failed => ("circle-x", "Échec", theme::red()),
-                V::Disabled | V::Unavailable => ("circle-check", "Vérifier", theme::text_faint()),
+                V::Running => ("loader-circle", t("Vérification…", "Verifying…"), theme::amber()),
+                V::Passed => ("circle-check", t("Vérifié", "Verified"), theme::green()),
+                V::Failed => ("circle-x", t("Échec", "Failed"), theme::red()),
+                _ => ("flask-conical", t("Vérifier", "Verify"), theme::text_muted()),
             };
             div()
                 .id("verify-badge")
                 .flex_none()
-                .ml_1()
                 .h_flex()
                 .items_center()
                 .gap_1p5()
                 .h(px(28.))
                 .px_2()
                 .rounded(px(theme::RADIUS_CONTROL))
-                .border_1()
-                .border_color(theme::border())
                 .cursor_pointer()
                 .text_size(px(theme::TEXT_SMALL))
                 .text_color(color)
                 .hover(|d| d.bg(theme::bg_hover()))
                 .active(|d| d.bg(theme::bg_selected()))
-                .tooltip(ui::tip("Lancer les tests du projet"))
+                .tooltip(ui::tip(t("Lancer les tests du projet", "Run the project's tests")))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_drawer(cx)))
-                .child(ui::icon(name).size_3p5())
+                .child(ui::icon(name).size_4())
                 .child(label)
+        }))
+        .when(!ws.changes.visible, |d| {
+            d.child(
+                ui::icon_button("toggle-browser", "globe", t("Navigateur  ⌘⇧B", "Browser  ⌘⇧B"))
+                    .debug_selector(|| "toggle-browser".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_side(crate::side::Tab::Browser, window, cx))),
+            )
         })
 }
 
@@ -283,6 +308,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     // Panes are separated by hairlines, not boxed cards.
     let grid = render_node(ws, &ws.layout, false, false);
 
+    let strip = match ws.side.card_room {
+        Some(crate::card::CardRoom::Beside(w)) => w,
+        _ => 0.,
+    };
     let sessions = ws.session_snapshots(cx);
     let running = ws.running_entries(cx);
     div()
@@ -292,7 +321,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .h_full()
         .bg(theme::bg_chat())
         .child(top_bar(ws, cx))
-        .children(running_strip(&running, cx))
+        // The sidebar already shows what runs: the strip stands in for it when it is hidden.
+        .when(!ws.sidebar_visible, |d| d.children(running_strip(&running, cx)))
         .children(crate::pstack::arena::status_bar(ws, cx))
         .child(if ws.mission_control {
             crate::mission::render(ws, &sessions, &running, cx).into_any_element()
@@ -302,7 +332,9 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .min_h_0()
                 .relative()
                 .flex()
-                .child(grid)
+                // Under the chats, for the menus of the message box to open over it.
+                .children(crate::card::render(ws, cx))
+                .child(div().flex().flex_1().min_w_0().h_full().pr(px(strip)).child(grid))
                 .children(crate::pstack::arena::compare_overlay(ws, cx))
                 .into_any_element()
         })
@@ -316,6 +348,8 @@ fn running_strip(running: &[crate::running::RunningEntry], cx: &mut Context<Work
     let now = crate::usage::now_ms();
     let mut row = div()
         .id("running-agents-strip")
+        .w_full()
+        .overflow_x_scroll()
         .h_flex()
         .items_center()
         .gap_2()
@@ -329,7 +363,7 @@ fn running_strip(running: &[crate::running::RunningEntry], cx: &mut Context<Work
                 .flex_none()
                 .text_size(px(theme::TEXT_TINY))
                 .text_color(theme::text_muted())
-                .child(format!("Agents en cours · {}", running.len())),
+                .child(tr!("Agents en cours · {}", "Running agents · {}", running.len())),
         );
     for (ix, entry) in running.iter().take(8).enumerate() {
         let pane = entry.pane;
