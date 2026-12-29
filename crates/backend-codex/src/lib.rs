@@ -8,6 +8,7 @@ pub mod rpc;
 
 use std::path::PathBuf;
 
+use agentdeck_core::platform;
 use agentdeck_core::{AgentBackend, AgentKind, SessionConfig, SessionHandle};
 
 #[derive(Debug, Default)]
@@ -70,21 +71,21 @@ async fn with_app_server<T>(
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let cwd = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let mut child = tokio::process::Command::new(&bin)
+    let cwd = platform::home_dir().unwrap_or_else(std::env::temp_dir);
+    let mut child = platform::tokio_command(&bin)
         .arg("app-server")
-        .current_dir(cwd)
+        .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("cannot spawn {}: {e}", bin.display()))?;
+    let tree = platform::Tree::of(child.id(), &cwd);
     let stdin = child.stdin.take().expect("piped stdin");
     let lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let result = talk(stdin, lines).await;
+    tree.kill();
     let _ = child.kill().await;
     result
 }
@@ -96,16 +97,17 @@ pub async fn login_via_app_server(bin: PathBuf) -> anyhow::Result<()> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let cwd = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let mut child = tokio::process::Command::new(&bin)
+    let cwd = platform::home_dir().unwrap_or_else(std::env::temp_dir);
+    let mut child = platform::tokio_command(&bin)
         .arg("app-server")
-        .current_dir(cwd)
+        .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("cannot spawn {}: {e}", bin.display()))?;
+    let tree = platform::Tree::of(child.id(), &cwd);
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let mut reqs: rpc::Requests<()> = Default::default();
@@ -142,6 +144,13 @@ pub async fn login_via_app_server(bin: PathBuf) -> anyhow::Result<()> {
                         .get("authUrl")
                         .and_then(serde_json::Value::as_str)
                         .ok_or_else(|| anyhow::anyhow!("account/login/start: no authUrl"))?;
+                    #[cfg(windows)]
+                    {
+                        // Only the web: the address comes from another program.
+                        anyhow::ensure!(url.starts_with("https://"), "unexpected login address");
+                        platform::windows::open(url)?;
+                    }
+                    #[cfg(not(windows))]
                     tokio::process::Command::new("open").arg(url).status().await?;
                 }
                 Some(rpc::Incoming::Notification { method, params }) if method == "account/login/completed" => {
@@ -157,6 +166,7 @@ pub async fn login_via_app_server(bin: PathBuf) -> anyhow::Result<()> {
         }
     }
     .await;
+    tree.kill();
     let _ = child.kill().await;
     result
 }

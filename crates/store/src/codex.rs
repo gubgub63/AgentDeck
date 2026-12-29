@@ -203,12 +203,23 @@ fn command_to_string(v: &Value) -> Option<String> {
             let parts: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
             if parts.len() == 3 && parts[1] == "-lc" {
                 Some(parts[2].to_string())
+            } else if let Some(script) = power_shell_script(&parts) {
+                Some(script.to_string())
             } else {
                 Some(parts.join(" "))
             }
         }
         _ => None,
     }
+}
+
+/// `["pwsh.exe","-NoProfile","-Command","dir"]` -> `dir`.
+fn power_shell_script<'a>(parts: &[&'a str]) -> Option<&'a str> {
+    let [program, options @ .., flag, script] = parts else { return None };
+    let name = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let known = matches!(name.strip_suffix(".exe").unwrap_or(&name), "powershell" | "pwsh");
+    let flag = flag.eq_ignore_ascii_case("-command") || flag.eq_ignore_ascii_case("-c");
+    (known && flag && options.iter().all(|o| o.starts_with('-'))).then_some(*script)
 }
 
 fn function_call_summary(args: &str) -> String {
@@ -306,6 +317,19 @@ mod tests {
 {"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"cat a.php\"]}","call_id":"x"}
 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
 "##;
+
+    #[test]
+    fn shell_wrappers_of_a_call_are_removed() {
+        for (args, to) in [
+            (serde_json::json!(["bash", "-lc", "ls"]), "ls"),
+            (serde_json::json!([r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoProfile", "-Command", "dir"]), "dir"),
+            (serde_json::json!(["powershell", "-c", "dir"]), "dir"),
+            (serde_json::json!(["python", "-c", "print(1)"]), "python -c print(1)"),
+            (serde_json::json!(["pwsh", "run.ps1", "-c", "x"]), "pwsh run.ps1 -c x"),
+        ] {
+            assert_eq!(command_to_string(&args).as_deref(), Some(to), "{args}");
+        }
+    }
 
     #[test]
     fn new_format() {

@@ -13,8 +13,8 @@ use agentdeck_core::{
     ASK_TOOL, AgentBackend, AgentEvent, AgentKind, ApprovalDecision, Command, PLAN_TOOL, PermissionLevel, SessionConfig,
     SessionHandle, ToolServer, agents_tool, browser_call_is_free,
 };
+use agentdeck_core::platform;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command as Proc;
 use tokio::sync::mpsc;
 
 pub use parse::base64_encode;
@@ -135,7 +135,8 @@ impl AgentBackend for ClaudeBackend {
     }
 
     fn start(&self, config: SessionConfig) -> anyhow::Result<SessionHandle> {
-        let mut child = Proc::new(self.bin())
+        platform::check_folder(&self.bin(), &config.cwd)?;
+        let mut child = platform::tokio_command(self.bin())
             .args(build_args(&config))
             .current_dir(&config.cwd)
             .stdin(Stdio::piped())
@@ -147,6 +148,7 @@ impl AgentBackend for ClaudeBackend {
                 anyhow::anyhow!("failed to spawn claude ({}): {e}", self.bin().display())
             })?;
 
+        let tree = platform::Tree::of(child.id(), &config.cwd);
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -308,6 +310,8 @@ impl AgentBackend for ClaudeBackend {
                 match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
                     Ok(Ok(s)) => s.code(),
                     _ => {
+                        // A wrapper may stand between us and claude.
+                        tree.kill();
                         let _ = child.kill().await;
                         child.wait().await.ok().and_then(|s| s.code())
                     }
@@ -339,10 +343,8 @@ impl AgentBackend for ClaudeBackend {
 async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapshot> {
     // Stamp before spawn so a slow poll cannot overwrite a fresher push event.
     let fetched_at_ms = usage::now_ms();
-    let cwd = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let mut child = Proc::new(&bin)
+    let cwd = platform::home_dir().unwrap_or_else(std::env::temp_dir);
+    let mut child = platform::tokio_command(&bin)
         .args([
             "-p",
             "--input-format",
@@ -358,6 +360,7 @@ async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapsh
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to spawn claude ({}): {e}", bin.display()))?;
+    let tree = platform::Tree::of(child.id(), &std::env::temp_dir());
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let id = "agentdeck-usage";
@@ -387,6 +390,7 @@ async fn fetch_usage(bin: PathBuf) -> anyhow::Result<agentdeck_core::UsageSnapsh
         );
     };
     drop(stdin);
+    tree.kill();
     let _ = child.kill().await;
     result
 }

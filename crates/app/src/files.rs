@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
@@ -100,7 +101,7 @@ fn list(root: &Path, folder: &str) -> Vec<Entry> {
 
 /// Every file of the project, without what git ignores.
 fn every_file(root: &Path) -> Vec<String> {
-    let git = Command::new("git")
+    let git = agentdeck_core::platform::command("git")
         .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .current_dir(root)
         .stdin(std::process::Stdio::null())
@@ -440,7 +441,7 @@ impl Files {
                     view.update(cx, |f, cx| f.mention(&path, window, cx)).ok();
                 }))
                 .item(PopupMenuItem::new(t("Copier le chemin", "Copy path")).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))))
-                .item(PopupMenuItem::new(t("Montrer dans le Finder", "Show in Finder")).on_click(move |_, _, cx| cx.reveal_path(&full)))
+                .item(PopupMenuItem::new(if cfg!(windows) { t("Montrer dans l'Explorateur", "Show in Explorer") } else { t("Montrer dans le Finder", "Show in Finder") }).on_click(move |_, _, cx| cx.reveal_path(&agentdeck_core::platform::native_path(&full))))
             })
             .into_any_element()
     }
@@ -535,6 +536,9 @@ impl Files {
                         let path = outside.clone();
                         // As text: opening a script must not run it.
                         cx.background_spawn(async move {
+                            #[cfg(windows)]
+                            let _ = agentdeck_core::platform::command("notepad.exe").arg(agentdeck_core::platform::native_path(&path)).spawn();
+                            #[cfg(not(windows))]
                             let _ = Command::new("open").arg("-t").arg(path).status();
                         })
                         .detach();

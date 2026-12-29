@@ -109,11 +109,16 @@ impl ArenaRun {
     ///
     /// On conflict or apply failure every worktree is kept so the user can retry.
     pub fn keep_winner(&self, winner: Winner) -> Result<ApplyResult> {
-        let result = worktree::apply(self.worktree(winner)?, self.apply_mode)?;
+        let result = self.apply_winner(winner)?;
         if matches!(result, ApplyResult::Applied { .. }) {
             self.cleanup_both()?;
         }
         Ok(result)
+    }
+
+    /// [`Self::keep_winner`] that leaves every worktree in place.
+    pub fn apply_winner(&self, winner: Winner) -> Result<ApplyResult> {
+        worktree::apply(self.worktree(winner)?, self.apply_mode)
     }
 
     /// Drop every worktree without applying any of them.

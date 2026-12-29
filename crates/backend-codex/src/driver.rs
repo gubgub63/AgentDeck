@@ -8,6 +8,7 @@ use agentdeck_core::{
     AgentEvent, AgentKind, ApprovalDecision, Command, CompletionItem, ModelInfo, PermissionLevel,
     SessionConfig, SessionHandle, ToolServer,
 };
+use agentdeck_core::platform;
 use anyhow::Context;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -103,7 +104,8 @@ fn server_args(servers: &[ToolServer]) -> Vec<String> {
 }
 
 pub fn start(bin: PathBuf, config: SessionConfig) -> anyhow::Result<SessionHandle> {
-    let mut child = tokio::process::Command::new(&bin)
+    platform::check_folder(&bin, &config.cwd)?;
+    let mut child = platform::tokio_command(&bin)
         .args(server_args(&config.tool_servers))
         .current_dir(&config.cwd)
         .stdin(Stdio::piped())
@@ -112,6 +114,7 @@ pub fn start(bin: PathBuf, config: SessionConfig) -> anyhow::Result<SessionHandl
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("cannot spawn {}", bin.display()))?;
+    let tree = platform::Tree::of(child.id(), &config.cwd);
     let stdin = child.stdin.take().context("no stdin")?;
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
@@ -141,7 +144,9 @@ pub fn start(bin: PathBuf, config: SessionConfig) -> anyhow::Result<SessionHandl
         }
     });
 
-    tokio::spawn(run(child, stdin, config, cmd_rx, line_rx, ev_tx));
+    tokio::spawn(async move {
+        run(child, tree, stdin, config, cmd_rx, line_rx, ev_tx).await;
+    });
     Ok(SessionHandle {
         kind: AgentKind::Codex,
         commands: cmd_tx,
@@ -177,6 +182,7 @@ struct Driver {
 
 async fn run(
     mut child: Child,
+    tree: platform::Tree,
     stdin: ChildStdin,
     config: SessionConfig,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -221,10 +227,12 @@ async fn run(
     }
     let _ = d.stdin.shutdown().await;
     drop(d.stdin);
-    let code = match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await
-    {
+    // Windows gives more: past it the whole job dies, the agent's dev servers with it.
+    let grace = std::time::Duration::from_millis(if cfg!(windows) { 5000 } else { 500 });
+    let code = match tokio::time::timeout(grace, child.wait()).await {
         Ok(Ok(s)) => s.code(),
         _ => {
+            tree.kill();
             let _ = child.kill().await;
             child.wait().await.ok().and_then(|s| s.code())
         }

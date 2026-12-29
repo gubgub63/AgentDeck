@@ -3,7 +3,7 @@
 
 use crate::i18n::t;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// How far to go once the button is pressed. Each step includes the previous ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,7 +89,7 @@ pub struct Failure {
 }
 
 fn run(cwd: &Path, program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    let out = agentdeck_core::platform::command(program)
         .args(args)
         .current_dir(cwd)
         // Nobody can answer a prompt here: fail instead of waiting forever.
@@ -386,6 +386,7 @@ mod tests {
         clean((dir, remote));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_commit_refused_by_a_hook_commits_nothing() {
         use std::os::unix::fs::PermissionsExt as _;

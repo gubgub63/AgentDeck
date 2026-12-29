@@ -2,11 +2,14 @@
 //!
 //! Images are drawn by GPUI. Videos are played by macOS's own player view (picture, sound,
 //! controls), placed inside our window; so are the few image formats GPUI cannot decode.
+//! On Windows a WebView2 view does that part, and says when it cannot read a file.
 
 use crate::i18n::t;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::StyledExt as _;
+#[cfg(all(windows, not(test)))]
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::theme;
@@ -36,8 +39,11 @@ pub fn kind_of(path: &Path) -> Option<MediaKind> {
 
 enum Content {
     Image,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(windows, not(test))))]
     Native(native::Media),
+    /// Why Windows cannot show it: another app may.
+    #[cfg(all(windows, not(test)))]
+    Refused(String),
     Unreadable,
 }
 
@@ -81,18 +87,47 @@ impl MediaViewer {
             MediaKind::Image => Content::Image,
             #[cfg(target_os = "macos")]
             _ => native::Media::open(&path, kind, window, cx).map_or(Content::Unreadable, Content::Native),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(windows, not(test)))]
+            _ => self.open_native(&path, kind, window, cx),
+            #[cfg(not(any(target_os = "macos", all(windows, not(test)))))]
             _ => Content::Unreadable,
         };
         let focus = match &content {
             // The player takes the keyboard: space plays and pauses.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, not(test))))]
             Content::Native(media) => media.view.focus_handle(cx),
             _ => self.focus.clone(),
         };
         self.shown = Some(Shown { path, content });
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// The view of `path`, and the wait for it to say it cannot read it.
+    #[cfg(all(windows, not(test)))]
+    fn open_native(&mut self, path: &Path, kind: MediaKind, window: &mut Window, cx: &mut Context<Self>) -> Content {
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let media = match native::Media::open(path, kind, send, window, cx) {
+            Ok(media) => media,
+            Err(why) => return Content::Refused(why),
+        };
+        let asked = path.to_path_buf();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.recv().await {
+                let crate::browser::Event::Failed(why) = event else { continue };
+                this.update_in(cx, |this, window, cx| {
+                    if let Some(shown) = this.shown.as_mut().filter(|s| s.path == asked) {
+                        shown.content = Content::Refused(why);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }
+                })
+                .ok();
+                break;
+            }
+        })
+        .detach();
+        Content::Native(media)
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -117,6 +152,56 @@ fn unreadable() -> AnyElement {
         .into_any_element()
 }
 
+/// A file the viewer cannot show: the app Windows has for it can.
+#[cfg(all(windows, not(test)))]
+fn refused(why: &str, path: &Path) -> AnyElement {
+    let file = path.to_path_buf();
+    div()
+        .size_full()
+        .v_flex()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .p_6()
+        .child(div().text_center().text_color(theme::text_muted()).child(why.to_string()))
+        .when(why == crate::browser::no_runtime(), |d| {
+            d.child(ui::outline_button("media-runtime", t("Télécharger WebView2", "Download WebView2")).on_click(|_, _, cx| cx.open_url(crate::browser::RUNTIME_DOWNLOAD)))
+        })
+        .child(ui::outline_button("media-outside", t("Ouvrir avec l'application par défaut", "Open with the default app")).on_click(move |_, _, _| {
+            let _ = agentdeck_core::platform::windows::open(&file);
+        }))
+        .into_any_element()
+}
+
+/// `name` in an address: everything but plain characters is encoded, so that it holds in HTML and in
+/// a content security policy too.
+#[cfg(any(windows, test))]
+fn encoded_name(name: &str) -> String {
+    name.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// The page that shows the file at `url` and nothing else. It speaks up when it cannot.
+#[cfg(any(windows, test))]
+fn media_page(url: &str, video: bool, background: &str) -> String {
+    let element = if video {
+        format!("<video id=m src=\"{url}\" controls autoplay controlslist=\"nodownload\"></video>")
+    } else {
+        format!("<img id=m src=\"{url}\" alt=\"\">")
+    };
+    let fit = if video { "contain" } else { "scale-down" };
+    // A video without a picture is a codec that Windows lacks.
+    let ready = if video { "m.onloadedmetadata = () => { if (!m.videoWidth) { m.pause(); no(); } };" } else { "" };
+    format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; media-src {url}; img-src {url}; style-src 'unsafe-inline'; script-src 'nonce-deck'\">\
+         <style>html,body{{margin:0;height:100%;overflow:hidden;background:{background}}}#m{{width:100%;height:100%;object-fit:{fit}}}</style>\
+         <body>{element}<script nonce=\"deck\">const m = document.getElementById('m'); const no = () => chrome.webview.postMessage('unreadable'); m.onerror = no; {ready} m.focus();\
+         if (m.error || (m.complete && m.naturalWidth === 0)) no();</script>"
+    )
+}
+
 impl Render for MediaViewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(shown) = &self.shown else { return div().into_any_element() };
@@ -130,8 +215,10 @@ impl Render for MediaViewer {
                 .object_fit(ObjectFit::ScaleDown)
                 .with_fallback(unreadable)
                 .into_any_element(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(windows, not(test))))]
             Content::Native(media) => media.view.clone().into_any_element(),
+            #[cfg(all(windows, not(test)))]
+            Content::Refused(why) => refused(why, &shown.path),
             Content::Unreadable => unreadable(),
         };
         ui::backdrop("media-viewer")
@@ -284,11 +371,51 @@ mod native {
     }
 }
 
+#[cfg(all(windows, not(test)))]
+mod native {
+    use std::path::Path;
+
+    use gpui_kit::{App, Window};
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use super::{MediaKind, encoded_name, media_page};
+    use crate::webview::{Kind, MEDIA_HOST, WebView};
+
+    /// A WebView2 view showing one file. Dropping it closes it, and the sound with it.
+    pub struct Media {
+        pub view: WebView,
+    }
+
+    impl Media {
+        pub fn open(path: &Path, kind: MediaKind, events: UnboundedSender<crate::browser::Event>, window: &mut Window, cx: &mut App) -> Result<Self, String> {
+            let unreadable = || crate::i18n::t("Ce fichier ne peut pas être lu.", "This file cannot be read.").to_string();
+            let full = std::path::absolute(path).map_err(|_| unreadable())?;
+            let folder = full.parent().and_then(Path::to_str).ok_or_else(unreadable)?.to_string();
+            let name = full.file_name().and_then(|n| n.to_str()).ok_or_else(unreadable)?;
+            let url = format!("https://{MEDIA_HOST}/{}", encoded_name(name));
+            let background = if crate::theme::is_dark() { "#1c1c1e" } else { "#ffffff" };
+            let html = media_page(&url, kind == MediaKind::Video, background);
+            let view = WebView::open(Kind::Media { folder, html }, events, window, cx)?;
+            Ok(Self { view })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::{kind_of, MediaKind};
+
+    #[test]
+    fn a_media_page_takes_one_file_and_any_name() {
+        let name = super::encoded_name("é \"a\" <b>;'#?%.mp4");
+        assert_eq!(name, "%C3%A9%20%22a%22%20%3Cb%3E%3B%27%23%3F%25.mp4");
+        let url = format!("https://host/{name}");
+        let page = super::media_page(&url, true, "#000");
+        assert!(page.contains(&format!("default-src 'none'; media-src {url};")) && page.contains(&format!("<video id=m src=\"{url}\"")));
+        assert!(super::media_page(&url, false, "#000").contains("<img id=m"));
+    }
 
     #[test]
     fn media_is_recognized_by_extension() {

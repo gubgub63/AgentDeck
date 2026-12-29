@@ -4,8 +4,9 @@
 
 use crate::i18n::t;
 use std::io::{BufRead as _, BufReader, Read as _};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
@@ -1265,8 +1266,7 @@ impl CallHandle {
     pub fn kill(&self) {
         let pid = self.0.swap(KILLED, Ordering::SeqCst);
         if pid > 0 {
-            // SAFETY: the child was spawned as leader of its own group; signals only.
-            unsafe { libc::kill(-pid, libc::SIGTERM) };
+            kill_call(pid);
         }
     }
 
@@ -1279,6 +1279,17 @@ impl CallHandle {
     fn finished(&self, pid: i32) {
         let _ = self.0.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
+}
+
+/// Stop a Master call and what it started.
+fn kill_call(pid: i32) {
+    // SAFETY: the child was spawned as leader of its own group; signals only.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM)
+    };
+    #[cfg(windows)]
+    agentdeck_core::platform::windows::kill_tree(pid as u32);
 }
 
 const CANCELLED: &str = "Appel au modèle annulé.";
@@ -1421,19 +1432,21 @@ pub fn call_streaming(
     }
     let dir = std::env::temp_dir().join("agentdeck-master");
     let _ = std::fs::create_dir_all(&dir);
-    let mut child = Command::new(ClaudeBackend::default().bin())
+    let mut command = agentdeck_core::platform::command(ClaudeBackend::default().bin());
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
         .args(cli_args(model, user))
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .spawn()
         .map_err(|e| tr!("Impossible de lancer claude : {e}", "Could not start claude: {e}"))?;
     let pid = child.id() as i32;
+    let _tree = agentdeck_core::platform::Tree::of(Some(child.id()), &dir);
     if !handle.running(pid) {
-        // SAFETY: our own child, not yet reaped.
-        unsafe { libc::kill(-pid, libc::SIGTERM) };
+        kill_call(pid);
     }
     // Drained aside so a chatty stderr never blocks the child.
     let stderr = child.stderr.take().map(|mut pipe| {
@@ -1463,7 +1476,13 @@ pub fn call_streaming(
 
 /// "2026-12-21" in local time, for the daily token counter.
 pub fn today() -> String {
+    #[cfg(windows)]
+    {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        agentdeck_core::platform::windows::local_time(now).map_or_else(String::new, |(y, m, d, ..)| format!("{y:04}-{m:02}-{d:02}"))
+    }
     // SAFETY: `time` and `localtime_r` only write into the locals passed to them.
+    #[cfg(unix)]
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();

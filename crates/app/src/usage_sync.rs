@@ -26,7 +26,7 @@ pub enum UnavailableKind {
 /// Classify a `fetch_usage` / session error message (case-insensitive).
 pub fn classify_usage_error(err: &str) -> UnavailableKind {
     let e = err.to_lowercase();
-    const MISSING: [&str; 4] = ["failed to spawn", "cannot spawn", "no such file or directory", "enoent"];
+    const MISSING: [&str; 5] = ["failed to spawn", "cannot spawn", "no such file or directory", "enoent", "program not found"];
     const AUTH: [&str; 6] = [
         "not a subscription login",
         "authentication required",

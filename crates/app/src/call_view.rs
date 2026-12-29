@@ -697,9 +697,9 @@ fn header(ws: &Workspace, mood: CallMood, w: f32, cx: &mut Context<Workspace>) -
         .px_3()
         .h_flex()
         .items_center()
-        .window_control_area(WindowControlArea::Drag)
+        .when(!cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
         .child(div().flex_1().h_flex().when(!ws.sidebar_visible, |d| {
-            d.pl(px(66.)).child(
+            d.pl(px(if cfg!(windows) { theme::TRAFFIC_LIGHTS_W } else { 66. })).child(
                 ui::icon_button("master-show-sidebar", "panel-left", t("Afficher la barre latérale  ⌘B", "Show sidebar  ⌘B"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )

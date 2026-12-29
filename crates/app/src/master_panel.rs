@@ -1040,9 +1040,9 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
         .h(px(theme::TOPBAR_H))
         .px_3()
         .flex_none()
-        .window_control_area(WindowControlArea::Drag)
+        .when(!cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
         .when(!ws.sidebar_visible, |d| {
-            d.pl(px(78.)).child(
+            d.pl(px(theme::TRAFFIC_LIGHTS_W)).child(
                 ui::icon_button("master-show-sidebar", "panel-left", t("Afficher la barre latérale  ⌘B", "Show sidebar  ⌘B"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
@@ -2090,7 +2090,7 @@ pub fn settings_body(cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .v_flex()
                 .gap_2()
-                .child(section(t("Voix", "Voice"), Some(t("Voix macOS, lues en local : aucun token, rien à installer dans l'app.", "macOS voices, played locally: no tokens, nothing to install in the app.").into())))
+                .child(section(t("Voix", "Voice"), Some(if cfg!(windows) { t("La voix n'est pas encore disponible sous Windows.", "Voice is not available on Windows yet.") } else { t("Voix macOS, lues en local : aucun token, rien à installer dans l'app.", "macOS voices, played locally: no tokens, nothing to install in the app.") }.into())))
                 .child(list)
                 .child(
                     div()

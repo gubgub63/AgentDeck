@@ -10,6 +10,7 @@ use agentdeck_core::{
     AgentEvent, AgentKind, ApprovalDecision, Command, ContextUsage, ImageAttachment, ModelInfo, PermissionLevel, SessionConfig,
     SessionHandle,
 };
+use agentdeck_core::platform;
 use anyhow::Context;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -66,7 +67,8 @@ struct Driver {
 }
 
 pub fn start(kind: AgentKind, bin: PathBuf, args: &[&str], config: SessionConfig) -> anyhow::Result<SessionHandle> {
-    let mut child = tokio::process::Command::new(&bin)
+    platform::check_folder(&bin, &config.cwd)?;
+    let mut child = platform::tokio_command(&bin)
         .args(args)
         .current_dir(&config.cwd)
         // Cursor would open a login page unasked and wait for it: the app offers to log in instead.
@@ -77,6 +79,7 @@ pub fn start(kind: AgentKind, bin: PathBuf, args: &[&str], config: SessionConfig
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("cannot spawn {}", bin.display()))?;
+    let tree = platform::Tree::of(child.id(), &config.cwd);
     let stdin = child.stdin.take().context("no stdin")?;
     let stdout = child.stdout.take().context("no stdout")?;
     let (commands, cmd_rx) = mpsc::unbounded_channel();
@@ -112,12 +115,15 @@ pub fn start(kind: AgentKind, bin: PathBuf, args: &[&str], config: SessionConfig
         queue: VecDeque::new(),
         ready: false,
     };
-    tokio::spawn(run(child, driver, cmd_rx, line_rx));
+    tokio::spawn(async move {
+        run(child, tree, driver, cmd_rx, line_rx).await;
+    });
     Ok(SessionHandle { kind, commands, events })
 }
 
 async fn run(
     mut child: Child,
+    tree: platform::Tree,
     mut d: Driver,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut lines: mpsc::UnboundedReceiver<Line>,
@@ -148,9 +154,12 @@ async fn run(
     let events = d.events.clone();
     let _ = d.stdin.shutdown().await;
     drop(d);
-    let code = match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+    // Windows gives more: past it the whole job dies, the agent's dev servers with it.
+    let grace = Duration::from_millis(if cfg!(windows) { 5000 } else { 500 });
+    let code = match tokio::time::timeout(grace, child.wait()).await {
         Ok(Ok(status)) => status.code(),
         _ => {
+            tree.kill();
             let _ = child.kill().await;
             None
         }
@@ -446,7 +455,8 @@ impl Driver {
     }
 }
 
-#[cfg(test)]
+// Its fake agent is a shell script.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -5,7 +5,6 @@
 //! `git stash list`. Restore rewrites the working tree from that tree.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -118,7 +117,7 @@ fn git_stdout(cwd: &Path, args: &[&str], index: Option<&Path>) -> Option<String>
 }
 
 fn git_output(cwd: &Path, args: &[&str], index: Option<&Path>) -> Option<std::process::Output> {
-    let mut cmd = Command::new("git");
+    let mut cmd = agentdeck_core::platform::command("git");
     cmd.args(args).current_dir(cwd);
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
@@ -146,13 +145,13 @@ pub(crate) fn init_temp_repo() -> PathBuf {
 
 #[cfg(test)]
 pub(crate) fn run(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(cwd).output().expect("git");
+    let out = agentdeck_core::platform::command("git").args(args).current_dir(cwd).output().expect("git");
     assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(test)]
 pub(crate) fn stdout(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").args(args).current_dir(cwd).output().expect("git");
+    let out = agentdeck_core::platform::command("git").args(args).current_dir(cwd).output().expect("git");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 

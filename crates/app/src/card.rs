@@ -1,6 +1,7 @@
 //! The card floating over the chat, at the top right: where the project is, what to open beside it, and
 //! the agents that work for the conversation. It is always there: the text of the chats goes around it.
 
+#[cfg(not(windows))]
 use std::process::Command;
 
 use agentdeck_core::TaskState;
@@ -135,13 +136,13 @@ fn project_block(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
     let folder = ws.side.cwd.clone();
     let apps = ws.side.editors.iter().copied().filter(|_| unfolded).map(|app| {
         let folder = folder.clone();
-        pressable(row(SharedString::from(format!("open-in-{app}")), "arrow-up-right", theme::text_faint(), app)).pl(px(28.)).on_click(cx.listener(
+        pressable(row(SharedString::from(format!("open-in-{app}")), "arrow-up-right", theme::text_faint(), app_label(app))).pl(px(28.)).on_click(cx.listener(
             move |this, _, _, cx| {
                 this.side.card_apps = false;
                 cx.notify();
                 let Some(folder) = folder.clone() else { return };
                 cx.background_spawn(async move {
-                    let _ = Command::new("open").arg("-a").arg(app).arg(folder).status();
+                    open_in(app, &folder);
                 })
                 .detach();
             },
@@ -323,4 +324,27 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<impl IntoEl
             .overflow_y_scroll()
             .children(blocks),
     )
+}
+
+/// Name of an entry of « Open in ».
+fn app_label(app: &'static str) -> &'static str {
+    if app == "Explorer" { t("Explorateur", "Explorer") } else { app }
+}
+
+/// Open `folder` in one of the entries of [`crate::side::editors`].
+fn open_in(app: &str, folder: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use agentdeck_core::platform::{self, windows};
+        let _ = match app {
+            "Explorer" => windows::open(folder),
+            "Terminal" => windows::open_console(windows::power_shell(), "-NoLogo", Some(folder)),
+            _ => match crate::side::editor_command(app) {
+                Some(program) => platform::command(program).arg(folder).spawn().map(drop),
+                None => Ok(()),
+            },
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = Command::new("open").arg("-a").arg(app).arg(folder).status();
 }

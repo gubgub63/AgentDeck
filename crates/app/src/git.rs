@@ -1,7 +1,6 @@
 //! Working-tree snapshot, unified diffs, blast-radius stats and safe file revert.
 
 use std::path::{Component, Path};
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
@@ -59,7 +58,7 @@ impl BlastRadius {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    let out = agentdeck_core::platform::command("git").args(args).current_dir(cwd).output().ok()?;
     if !out.status.success() && out.stdout.is_empty() {
         return None;
     }
@@ -67,7 +66,7 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn git_ok(cwd: &Path, args: &[&str]) -> bool {
-    Command::new("git").args(args).current_dir(cwd).status().map(|s| s.success()).unwrap_or(false)
+    agentdeck_core::platform::command("git").args(args).current_dir(cwd).status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn parse_status_char(c: char) -> FileStatus {

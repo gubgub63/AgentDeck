@@ -1,7 +1,7 @@
 //! The browser panel: one page per chat pane, for the user and for the agent of that pane.
 
 pub mod bridge;
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 #[path = "fake.rs"]
 mod page;
 #[cfg(all(target_os = "macos", not(test)))]
@@ -23,7 +23,10 @@ use crate::theme;
 use crate::ui::{self, icon};
 use crate::workspace::Workspace;
 use bridge::Answer;
+#[cfg(any(test, not(windows)))]
 use page::Page;
+#[cfg(all(windows, not(test)))]
+use crate::webview::WebView as Page;
 use servers::Server;
 
 actions!(browser, [FocusAddress, ReloadPage]);
@@ -75,6 +78,19 @@ const SCREENS: [((&str, &str), &str, Option<u32>); 4] = [
     (("Tablette, 768 px", "Tablet, 768 px"), "tablet", Some(768)),
     (("Ordinateur, 1280 px", "Computer, 1280 px"), "monitor", Some(1280)),
 ];
+
+/// What is said when Windows lacks the component that shows web pages.
+#[cfg(windows)]
+pub fn no_runtime() -> &'static str {
+    t(
+        "Le composant Microsoft Edge WebView2 manque sur cet ordinateur. Installe-le, puis réessaie.",
+        "The Microsoft Edge WebView2 component is missing on this computer. Install it, then try again.",
+    )
+}
+
+/// Microsoft's page for it.
+#[cfg(windows)]
+pub const RUNTIME_DOWNLOAD: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
 
 pub struct Browser {
     pane: usize,
@@ -511,7 +527,7 @@ impl Browser {
         let button = |id: &'static str, glyph: &str, tip: &'static str, on: bool| {
             ui::icon_button(id, glyph, tip).debug_selector(move || id.into()).when(!on, |b| b.opacity(0.35).cursor_default())
         };
-        let reload = if state.loading { ("x", t("Arrêter", "Stop")) } else { ("refresh-cw", t("Recharger  ⌘R", "Reload  ⌘R")) };
+        let reload = if state.loading { ("x", t("Arrêter", "Stop")) } else { ("refresh-cw", if cfg!(windows) { t("Recharger  Ctrl+R", "Reload  Ctrl+R") } else { t("Recharger  ⌘R", "Reload  ⌘R") }) };
         div()
             .h_flex()
             .items_center()
@@ -704,6 +720,13 @@ impl Render for Browser {
                 .p_6()
                 .child(icon("circle-alert").size_6().text_color(theme::text_faint()))
                 .child(div().text_center().text_color(theme::text_muted()).child(why.clone()))
+                .map(|d| {
+                    #[cfg(windows)]
+                    let d = d.when(why.as_str() == no_runtime(), |d| {
+                        d.child(ui::outline_button("web-runtime", t("Télécharger WebView2", "Download WebView2")).on_click(|_, _, cx| cx.open_url(RUNTIME_DOWNLOAD)))
+                    });
+                    d
+                })
                 .child(ui::outline_button("web-retry", t("Réessayer", "Try again")).on_click(cx.listener(|this, _, window, cx| {
                     if let Some(url) = to_url(&this.address.read(cx).value()) {
                         this.go(&url, window, cx);

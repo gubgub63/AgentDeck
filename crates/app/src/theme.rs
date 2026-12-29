@@ -32,9 +32,12 @@ pub const CHAT_MIN_W_TWO: f32 = 680.0;
 
 // ---- fonts / type scale -------------------------------------------------------------------
 
-pub const UI_FONT: &str = ".AppleSystemUIFont";
+/// Room for the traffic lights of macOS. Windows has its own title bar above the app.
+pub const TRAFFIC_LIGHTS_W: f32 = if cfg!(windows) { 8.0 } else { 78.0 };
+
+pub const UI_FONT: &str = if cfg!(windows) { "Segoe UI" } else { ".AppleSystemUIFont" };
 /// Ships with every macOS; "SF Mono" is only there when Xcode or Terminal installs it.
-pub const MONO: &str = "Menlo";
+pub const MONO: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
 pub const TEXT_UI: f32 = 12.5;
 pub const TEXT_SMALL: f32 = 11.5;
 pub const TEXT_TINY: f32 = 10.5;

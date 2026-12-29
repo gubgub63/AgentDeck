@@ -177,9 +177,6 @@ pub fn choose_slot(focused: usize, panes: &[PaneUse]) -> Slot {
     hidden(true).or_else(|| hidden(false)).map_or(Slot::Full, Slot::Start)
 }
 
-/// Width reserved for the macOS traffic lights when they are not inside the sidebar.
-const TRAFFIC_LIGHTS_W: f32 = 78.0;
-
 fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     use crate::verify::VerifyStatus as V;
     // Split buttons: each click adds a conversation next to (or below) the focused one.
@@ -207,9 +204,9 @@ fn top_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .h(px(theme::TOPBAR_H))
         .px_3()
         .flex_none()
-        .window_control_area(WindowControlArea::Drag)
+        .when(!cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
         .when(!ws.sidebar_visible, |d| {
-            d.pl(px(TRAFFIC_LIGHTS_W)).child(
+            d.pl(px(theme::TRAFFIC_LIGHTS_W)).child(
                 ui::icon_button("show-sidebar", "panel-left", t("Afficher la barre latérale  ⌘B", "Show sidebar  ⌘B"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )

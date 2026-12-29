@@ -5,6 +5,7 @@ mod keys;
 mod screen;
 
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use crate::ui::{self, icon};
 use crate::workspace::Workspace;
 use screen::{Metrics, Screen};
 
-actions!(terminal, [SendTab, SendBackTab]);
+actions!(terminal, [SendTab, SendBackTab, SendInterrupt]);
 
 pub const CONTEXT: &str = "Terminal";
 const PAD: f32 = 10.;
@@ -44,10 +45,14 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", SendTab, Some(CONTEXT)),
         KeyBinding::new("shift-tab", SendBackTab, Some(CONTEXT)),
-        KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
-        KeyBinding::new("cmd-v", Paste, Some(CONTEXT)),
-        KeyBinding::new("cmd-a", SelectAll, Some(CONTEXT)),
+        // Without Shift, these letters are the shell's.
+        KeyBinding::new(if cfg!(windows) { "ctrl-shift-c" } else { "cmd-c" }, Copy, Some(CONTEXT)),
+        KeyBinding::new(if cfg!(windows) { "ctrl-shift-v" } else { "cmd-v" }, Paste, Some(CONTEXT)),
+        KeyBinding::new(if cfg!(windows) { "ctrl-shift-a" } else { "cmd-a" }, SelectAll, Some(CONTEXT)),
     ]);
+    // The window copies the selected text of the chat with it: here it interrupts.
+    #[cfg(windows)]
+    cx.bind_keys([KeyBinding::new("ctrl-c", SendInterrupt, Some(CONTEXT))]);
 }
 
 #[derive(Clone)]
@@ -66,7 +71,13 @@ pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
     io: EventLoopSender,
     /// Second handle on the pseudo-terminal, to ask which program is in front.
+    #[cfg(unix)]
     master: std::fs::File,
+    /// Looks again for the program in front, a moment after output.
+    #[cfg(windows)]
+    naming: Option<Task<()>>,
+    /// The shell and what it runs. Closing the pseudo console ends its console programs.
+    _tree: agentdeck_core::platform::Tree,
     shell: u32,
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
@@ -94,17 +105,40 @@ fn environment() -> std::collections::HashMap<String, String> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     // An app opened from the Finder has no language: accents would come out as garbage.
-    if ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|k| std::env::var_os(k).is_none_or(|v| v.is_empty())) {
+    if cfg!(unix) && ["LC_ALL", "LC_CTYPE", "LANG"].iter().all(|k| std::env::var_os(k).is_none_or(|v| v.is_empty())) {
         env.insert("LC_CTYPE".into(), "UTF-8".into());
     }
     env
 }
 
+#[cfg(unix)]
 fn name_of(pid: i32) -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is ours and its size is given.
     let len = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     (len > 0).then(|| String::from_utf8_lossy(&buf[..len as usize]).into_owned())
+}
+
+/// The program the shell runs, or runs through another: the last one started. Windows has no
+/// foreground group to ask.
+#[cfg(windows)]
+fn front_of(shell: u32, ours: &[u32]) -> Option<(u32, String)> {
+    let all = agentdeck_core::platform::windows::processes();
+    let mut front = None;
+    let mut at = shell;
+    for _ in 0..32 {
+        let child = all.iter().rev().find(|p| p.parent == at && p.pid != at && ours.contains(&p.pid) && !p.name.eq_ignore_ascii_case("conhost.exe"));
+        let Some(child) = child else { break };
+        at = child.pid;
+        front = Some((child.pid, program_name(&child.name)));
+    }
+    front
+}
+
+/// `C:\…\pwsh.exe` or `/bin/zsh`, as the tab shows it.
+fn program_name(path: &str) -> String {
+    let name = path.rsplit(std::path::is_separator).next().unwrap_or("shell");
+    if cfg!(windows) { name.strip_suffix(".exe").unwrap_or(name).to_string() } else { name.to_string() }
 }
 
 /// A shell that runs, before it has a place in the window.
@@ -113,6 +147,7 @@ struct Shell {
     program: String,
     term: Arc<FairMutex<Term<Listener>>>,
     io: EventLoopSender,
+    #[cfg(unix)]
     master: std::fs::File,
     pid: u32,
     events: UnboundedReceiver<Event>,
@@ -123,31 +158,58 @@ const START: (usize, usize) = (80, 24);
 impl Shell {
     fn start(folder: PathBuf, cell: Metrics) -> std::io::Result<Self> {
         let shell = crate::bash::user_shell();
+        #[cfg(unix)]
+        let program_and_args = tty::Shell::new(shell.clone(), vec!["-l".into()]);
+        // The command line is written as it is: a path with spaces needs its quotes.
+        #[cfg(windows)]
+        let program_and_args = tty::Shell::new(format!("\"{shell}\""), vec!["-NoLogo".into()]);
         let options = tty::Options {
-            shell: Some(tty::Shell::new(shell.clone(), vec!["-l".into()])),
+            shell: Some(program_and_args),
             working_directory: Some(folder.clone()),
             drain_on_exit: true,
             env: environment(),
+            #[cfg(windows)]
+            escape_args: true,
         };
         let pty = tty::new(&options, window_size(START, cell), 0)?;
         // SAFETY: the descriptor is open. The agents started later must not inherit it.
-        unsafe { libc::fcntl(pty.file().as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        #[cfg(unix)]
+        unsafe {
+            libc::fcntl(pty.file().as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC)
+        };
+        #[cfg(unix)]
         let master = pty.file().try_clone()?;
+        #[cfg(unix)]
         let pid = pty.child().id();
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map_or(0, |p| p.get());
         let (tx, events) = unbounded_channel();
         let config = Config { scrolling_history: 5000, ..Default::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(START.0, START.1), Listener(tx.clone()))));
         let reader = EventLoop::new(term.clone(), Listener(tx), pty, true, false)?;
         let io = reader.channel();
         reader.spawn();
-        let program = shell.rsplit('/').next().unwrap_or("shell").to_string();
-        Ok(Self { folder, program, term, io, master, pid, events })
+        let program = program_name(&shell);
+        Ok(Self {
+            folder,
+            program,
+            term,
+            io,
+            #[cfg(unix)]
+            master,
+            pid,
+            events,
+        })
     }
 }
 
 impl Terminal {
     fn new(shell: Shell, cell: Metrics, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(unix)]
         let Shell { folder, program, term, io, master, pid, mut events } = shell;
+        #[cfg(windows)]
+        let Shell { folder, program, term, io, pid, mut events } = shell;
+        let tree = agentdeck_core::platform::Tree::of((pid != 0).then_some(pid), &folder);
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = events.recv().await {
                 let mut batch = vec![first];
@@ -171,7 +233,11 @@ impl Terminal {
             program,
             term,
             io,
+            #[cfg(unix)]
             master,
+            #[cfg(windows)]
+            naming: None,
+            _tree: tree,
             shell: pid,
             workspace,
             focus: cx.focus_handle(),
@@ -196,17 +262,37 @@ impl Terminal {
                 _ => {}
             }
         }
-        if let Some(name) = self.front().and_then(name_of)
-            && name != self.program
-        {
-            self.program = name;
-            // The tabs above show it.
-            self.workspace.update(cx, |_, cx| cx.notify()).ok();
+        #[cfg(unix)]
+        if let Some(name) = self.front().and_then(name_of) {
+            self.name(name, cx);
+        }
+        // Listing the processes costs more than asking for a group: not at every frame.
+        #[cfg(windows)]
+        if self.naming.is_none() {
+            self.naming = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                this.update(cx, |t, cx| {
+                    t.naming = None;
+                    let name = front_of(t.shell, &t._tree.pids()).map_or_else(|| program_name(&crate::bash::user_shell()), |(_, name)| name);
+                    t.name(name, cx);
+                })
+                .ok();
+            }));
         }
         cx.notify();
     }
 
+    fn name(&mut self, name: String, cx: &mut Context<Self>) {
+        if name != self.program {
+            self.program = name;
+            // The tabs above show it.
+            self.workspace.update(cx, |_, cx| cx.notify()).ok();
+            cx.notify();
+        }
+    }
+
     /// Process group that has the keyboard.
+    #[cfg(unix)]
     fn front(&self) -> Option<i32> {
         // SAFETY: the descriptor stays open as long as `self`.
         let group = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
@@ -215,7 +301,10 @@ impl Terminal {
 
     /// Something other than the shell is running: closing would stop it.
     pub fn busy(&self) -> bool {
-        self.front().is_some_and(|group| group != self.shell as i32)
+        #[cfg(unix)]
+        return self.front().is_some_and(|group| group != self.shell as i32);
+        #[cfg(windows)]
+        return front_of(self.shell, &self._tree.pids()).is_some();
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -297,7 +386,7 @@ impl Terminal {
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         cx.stop_propagation();
-        if ev.modifiers.platform && ev.button == MouseButton::Left {
+        if (ev.modifiers.platform || (cfg!(windows) && ev.modifiers.control)) && ev.button == MouseButton::Left {
             if let Some(url) = self.link(ev.position) {
                 self.follow(url, window, cx);
             }
@@ -572,6 +661,7 @@ impl Render for Terminal {
             .on_action(cx.listener(|this, _: &SendTab, _, cx| this.press("tab", cx)))
             .on_action(cx.listener(|this, _: &SendBackTab, _, cx| this.press("shift-tab", cx)))
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.press("escape", cx)))
+            .on_action(cx.listener(|this, _: &SendInterrupt, _, cx| this.press("ctrl-c", cx)))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))

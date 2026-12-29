@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
+#[cfg(unix)]
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -153,6 +154,7 @@ pub fn append_prefill(existing: &str, addition: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 /// The system blocks signals on its background threads, and a child inherits that: a suite that stops
 /// a process would wait for it for ever, and fail here only.
 fn unblock_signals(command: &mut Command) {
@@ -170,12 +172,10 @@ fn unblock_signals(command: &mut Command) {
 /// Run `command` in `cwd` through the user's shell and capture the exit code.
 pub async fn run(cwd: PathBuf, command: String) -> VerifyOutcome {
     let started = Instant::now();
-    let mut shell = Command::new(shell());
+    let mut shell = agentdeck_core::platform::check_command(&shell(), &command, &cwd);
+    #[cfg(unix)]
     unblock_signals(&mut shell);
     let mut child = match shell
-        .arg("-c")
-        .arg(&command)
-        .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -194,6 +194,7 @@ pub async fn run(cwd: PathBuf, command: String) -> VerifyOutcome {
         }
     };
 
+    let tree = agentdeck_core::platform::Tree::of(child.id(), &cwd);
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let stdout_task = tokio::spawn(async move {
@@ -216,6 +217,8 @@ pub async fn run(cwd: PathBuf, command: String) -> VerifyOutcome {
         Ok(Ok(status)) => (status.code(), false),
         Ok(Err(_)) => (None, false),
         Err(_) => {
+            // Its own children hold the output open.
+            tree.kill();
             let _ = child.kill().await;
             (None, true)
         }
@@ -378,6 +381,7 @@ mod tests {
         assert!(!should_auto_run(false, false, true, false));
     }
 
+    #[cfg(unix)]
     #[test]
     fn async_run_captures_exit_code_and_output() {
         let dir = temp_dir();
@@ -397,6 +401,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_can_be_stopped_from_a_background_thread() {
         let dir = temp_dir();

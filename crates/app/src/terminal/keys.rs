@@ -16,6 +16,20 @@ pub fn bytes(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
             _ => None,
         };
     }
+    // AltGr is Control and Alt on Windows: what it types comes as text.
+    if cfg!(windows) && m.control && m.alt && key.key_char.is_some() {
+        return None;
+    }
+    // Alt and a letter is Escape then the letter. On the Mac, Option types characters.
+    if cfg!(windows) && m.alt && !m.control {
+        let mut chars = key.key.chars();
+        if let (Some(c), None) = (chars.next(), chars.next())
+            && c.is_alphabetic()
+        {
+            let typed = key.key_char.clone().unwrap_or_else(|| if m.shift { c.to_uppercase().to_string() } else { c.to_string() });
+            return Some([b"\x1b", typed.as_bytes()].concat());
+        }
+    }
     let with_escape = |bytes: &[u8]| if m.alt { [b"\x1b", bytes].concat() } else { bytes.to_vec() };
     // Shift 1, Option 2, Control 4, plus one: the way xterm counts them.
     let held = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.control);
@@ -141,6 +155,18 @@ mod tests {
         for key in ["a", "shift-a", "alt-5", "cmd-k", "cmd-c"] {
             assert_eq!(sent(key, plain), None, "{key}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alt_and_a_letter_send_escape_then_the_letter() {
+        assert_eq!(sent("alt-b", TermMode::NONE).as_deref(), Some("\x1bb"));
+        assert_eq!(sent("alt-shift-f", TermMode::NONE).as_deref(), Some("\x1bF"));
+        assert_eq!(sent("alt-5", TermMode::NONE), None);
+        // AltGr: the text comes through the input method.
+        let mut at = Keystroke::parse("ctrl-alt-e").unwrap();
+        at.key_char = Some("€".into());
+        assert_eq!(bytes(&at, TermMode::NONE), None);
     }
 
     #[test]

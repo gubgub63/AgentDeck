@@ -2,7 +2,6 @@
 //! What the project is at is in a card of its own (see `card`).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use gpui_kit::component::StyledExt as _;
@@ -283,7 +282,7 @@ impl Workspace {
 }
 
 fn pull_request(cwd: &Path, branch: &str) -> Option<Pull> {
-    let out = Command::new("gh")
+    let out = agentdeck_core::platform::command("gh")
         .args(["pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number,title,url,state,isDraft"])
         .current_dir(cwd)
         .env("GH_PROMPT_DISABLED", "1")
@@ -306,6 +305,25 @@ fn parse_pull(json: &str) -> Option<Pull> {
     })
 }
 
+/// The command line of an editor, which is how Windows finds it.
+#[cfg(windows)]
+pub(crate) fn editor_command(app: &str) -> Option<PathBuf> {
+    let name = match app {
+        "Cursor" => "cursor",
+        "Visual Studio Code" => "code",
+        "Zed" => "zed",
+        "Windsurf" => "windsurf",
+        _ => return None,
+    };
+    agentdeck_core::cli::find_on_path(name)
+}
+
+#[cfg(windows)]
+fn editors() -> Vec<&'static str> {
+    ["Explorer", "Terminal"].into_iter().chain(EDITORS.into_iter().filter(|app| editor_command(app).is_some())).collect()
+}
+
+#[cfg(not(windows))]
 fn editors() -> Vec<&'static str> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let has = |app: &str| [PathBuf::from("/Applications"), home.join("Applications")].iter().any(|d| d.join(format!("{app}.app")).exists());
@@ -391,7 +409,7 @@ fn tabs(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .flex_none()
         .border_b_1()
         .border_color(theme::border())
-        .window_control_area(WindowControlArea::Drag)
+        .when(!cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
         .child(tab("side-changes", t("Modifs", "Changes"), "file-diff", Tab::Changes, cx).when(files > 0, |d| {
             d.child(div().text_size(px(theme::TEXT_TINY)).text_color(theme::text_faint()).child(files.to_string()))
         }))

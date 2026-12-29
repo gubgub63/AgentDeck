@@ -82,6 +82,15 @@ impl Workspace {
         for wt in &run.worktrees {
             // A copy that cannot be read is not known to be empty.
             if worktree::diff_stat(wt).is_ok_and(|stat| stat.files == 0) {
+                #[cfg(windows)]
+                {
+                    let wt = wt.clone();
+                    cx.background_spawn(async move {
+                        let _ = worktree::remove(&wt);
+                    })
+                    .detach();
+                }
+                #[cfg(not(windows))]
                 let _ = worktree::remove(wt);
             } else {
                 kept.push(wt.branch.clone());
@@ -210,7 +219,7 @@ impl Workspace {
                     live.task = None;
                 }
                 let project = ws.projects.iter().find(|e| {
-                    ws.arena_run.as_ref().is_some_and(|run| e.project.path.canonicalize().is_ok_and(|p| p == run.repo))
+                    ws.arena_run.as_ref().is_some_and(|run| agentdeck_core::platform::canonicalize(&e.project.path).is_ok_and(|p| p == run.repo))
                 });
                 let project = project.map(|e| e.project.clone()).or_else(|| ws.panes[0].read(cx).project.clone());
                 let pane_ix = ws.master_free_pane(window, cx);

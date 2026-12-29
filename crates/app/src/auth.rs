@@ -54,7 +54,7 @@ fn args(kind: AgentKind, action: AuthAction) -> &'static [&'static str] {
 /// Run the CLI subcommand without a TTY. `Ok` on exit 0, else the CLI's last words.
 async fn run_cli(kind: AgentKind, action: AuthAction) -> Result<(), String> {
     let bin = bin(kind);
-    let mut child = tokio::process::Command::new(&bin)
+    let mut child = agentdeck_core::platform::tokio_command(&bin)
         .args(args(kind, action))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -62,6 +62,7 @@ async fn run_cli(kind: AgentKind, action: AuthAction) -> Result<(), String> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("failed to spawn {} ({e})", bin.display()))?;
+    let tree = agentdeck_core::platform::Tree::of(child.id(), &std::env::temp_dir());
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let timeout = if action == AuthAction::Login { LOGIN_TIMEOUT } else { LOGOUT_TIMEOUT };
@@ -84,7 +85,10 @@ async fn run_cli(kind: AgentKind, action: AuthAction) -> Result<(), String> {
     })
     .await;
     match waited {
-        Err(_) => Err(t("délai dépassé", "timed out").into()),
+        Err(_) => {
+            tree.kill();
+            Err(t("délai dépassé", "timed out").into())
+        }
         Ok((Ok(status), _, _)) if status.success() => Ok(()),
         Ok((status, out, err)) => {
             let text = if err.trim().is_empty() { out } else { err };
@@ -98,7 +102,22 @@ async fn run_cli(kind: AgentKind, action: AuthAction) -> Result<(), String> {
     }
 }
 
+/// Fallback when `claude auth login` cannot run headless: a console window the user sees.
+#[cfg(windows)]
+async fn open_in_terminal(kind: AgentKind, action: AuthAction) -> Result<(), String> {
+    use agentdeck_core::platform::windows;
+    // PowerShell reads nothing inside single quotes, and runs `.cmd` shims as well as programs.
+    let line = std::iter::once(bin(kind).display().to_string())
+        .chain(args(kind, action).iter().map(|a| a.to_string()))
+        .map(|a| format!("'{}'", a.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // A Windows path holds no double quote, and the arguments are ours.
+    windows::open_console(windows::power_shell(), &format!("-NoLogo -NoExit -Command \"& {line}\""), None).map_err(|e| e.to_string())
+}
+
 /// Fallback when `claude auth login` cannot run headless: open it in Terminal.app.
+#[cfg(not(windows))]
 async fn open_in_terminal(kind: AgentKind, action: AuthAction) -> Result<(), String> {
     let line = std::iter::once(bin(kind).display().to_string())
         .chain(args(kind, action).iter().map(|a| a.to_string()))
