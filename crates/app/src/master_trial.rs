@@ -1895,7 +1895,7 @@ impl Bench {
     fn browse(&mut self, server: &agentdeck_core::ToolServer, tool: &str, input: serde_json::Value) -> serde_json::Value {
         use std::io::{BufRead as _, BufReader, Write as _};
         let env: std::collections::HashMap<_, _> = server.env.iter().cloned().collect();
-        let mut stream = std::os::unix::net::UnixStream::connect(&env["AGENTDECK_BROWSER_SOCKET"]).unwrap();
+        let mut stream = crate::browser::bridge::connect(&env["AGENTDECK_BROWSER_SOCKET"]).unwrap();
         writeln!(stream, "{}", json!({"token": env["AGENTDECK_BROWSER_TOKEN"], "tool": tool, "input": input})).unwrap();
         let answer = std::thread::spawn(move || {
             let mut line = String::new();

@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 
 use agentdeck_store::{ChangeKind, FileChange, SessionSummary};
 
@@ -28,7 +27,7 @@ pub fn compute(cwd: &Path, baseline: &Checkpoint, last_reply: Option<&str>) -> O
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(["-c", "core.quotepath=false"]).args(args).current_dir(cwd).output().ok()?;
+    let out = agentdeck_core::platform::command("git").args(["-c", "core.quotepath=false"]).args(args).current_dir(cwd).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

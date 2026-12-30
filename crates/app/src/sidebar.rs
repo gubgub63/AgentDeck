@@ -32,7 +32,6 @@ pub const SETTINGS_ROW_H: f32 = 30.0;
 pub const SETTINGS_MB: f32 = 8.0;
 /// The search stays a single compact action row.
 pub const SEARCH_ROW_H: f32 = 30.0;
-const TRAFFIC_LIGHTS_W: f32 = 78.0;
 /// Avatar key of a project row (see [`avatar::project_avatar_key`]).
 pub fn project_key(entry: &ProjectEntry) -> String {
     avatar::project_avatar_key(&entry.project.path.to_string_lossy(), &entry.project.name)
@@ -64,10 +63,10 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         .items_center()
         .justify_end()
         .h(px(theme::TOPBAR_H))
-        .pl(px(TRAFFIC_LIGHTS_W))
+        .pl(px(theme::TRAFFIC_LIGHTS_W))
         .pr_3()
         .flex_none()
-        .window_control_area(WindowControlArea::Drag)
+        .when(!cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
         .child(
             ui::icon_button("hide-sidebar", "panel-left", t("Masquer la barre latérale  ⌘B", "Hide sidebar  ⌘B"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
@@ -207,7 +206,7 @@ fn bottom_bar(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
         .child(
-            lit(ws.mission_control, ui::icon_button("sidebar-mission-control", "layout-dashboard", "Mission Control  ⌘⇧J"))
+            lit(ws.mission_control, ui::icon_button("sidebar-mission-control", "layout-dashboard", t("Mission Control  ⌘⇧J", "Mission Control  ⌘⇧J")))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_control(cx))),
         )
         .when(nav.running > 0, |d| d.child(ui::badge(nav.running.to_string(), theme::blue())))
@@ -300,7 +299,7 @@ fn master_row(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         } else if m.news {
             div().flex_none().size(px(8.)).rounded_full().bg(theme::blue()).into_any_element()
         } else {
-            ui::kbd("⌘⇧M").into_any_element()
+            ui::kbd(t("⌘⇧M", "⌘⇧M")).into_any_element()
         })
 }
 

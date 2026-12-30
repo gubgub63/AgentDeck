@@ -26,13 +26,16 @@ fn candidates(text: &str) -> Vec<&str> {
 fn resolve(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let s = raw.trim().trim_end_matches(['.', ':', '!', '?']);
     let s = s.strip_prefix("file://").unwrap_or(s);
+    // `file:///C:/…` leaves a slash before the drive.
+    #[cfg(windows)]
+    let s = s.strip_prefix('/').filter(|rest| rest.as_bytes().get(1) == Some(&b':')).unwrap_or(s);
     if s.contains("://") {
         return None;
     }
     media_viewer::kind_of(Path::new(s))?;
-    let path = if let Some(rest) = s.strip_prefix("~/") {
-        PathBuf::from(std::env::var_os("HOME")?).join(rest)
-    } else if s.starts_with('/') {
+    let path = if let Some(rest) = s.strip_prefix('~').and_then(|r| r.strip_prefix(std::path::is_separator)) {
+        agentdeck_core::platform::home_dir()?.join(rest)
+    } else if Path::new(s).is_absolute() {
         PathBuf::from(s)
     } else {
         cwd?.join(s)

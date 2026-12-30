@@ -859,6 +859,28 @@ impl Workspace {
     fn cleanup_pane_worktree(&mut self, pane: Entity<ChatPane>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(wt) = pane.read(cx).worktree.clone() else { return };
         pane.update(cx, |p, cx| p.close_session(cx));
+        // Windows waits for the agent to be gone: not on the thread that draws.
+        #[cfg(windows)]
+        {
+            let conversation = pane.read(cx).conv_gen;
+            let branch = wt.branch.clone();
+            let removal = cx.background_spawn(async move { worktree::remove(&wt) });
+            cx.spawn(async move |_, cx| {
+                if let Err(e) = removal.await {
+                    pane.update(cx, |p, cx| {
+                        // Another conversation by now: say which worktree this was.
+                        let notice = if p.conv_gen == conversation {
+                            tr!("Nettoyage de la worktree échoué : {e:#}", "Worktree cleanup failed: {e:#}")
+                        } else {
+                            tr!("Nettoyage de la worktree {branch} échoué : {e:#}", "Cleanup of worktree {branch} failed: {e:#}")
+                        };
+                        p.push_notice(notice, cx)
+                    });
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
         if let Err(e) = worktree::remove(&wt) {
             pane.update(cx, |p, cx| p.push_notice(tr!("Nettoyage de la worktree échoué : {e:#}", "Worktree cleanup failed: {e:#}"), cx));
         }
@@ -1030,7 +1052,12 @@ impl Workspace {
                 self.remember_pane_conversation(&pane, cx);
             }
         }
-        match run.keep_winner(winner) {
+        #[cfg(not(windows))]
+        let applied = run.keep_winner(winner);
+        // On Windows the copies go once their agents are closed, below.
+        #[cfg(windows)]
+        let applied = run.apply_winner(winner);
+        match applied {
             Ok(ApplyResult::Applied { branch, .. }) => {
                 let winner_ix = winner.index();
                 let winner_record = candidate_records.get(winner_ix).cloned().flatten().or_else(|| {
@@ -1041,6 +1068,8 @@ impl Workspace {
                 for pane in self.panes.iter().take(count) {
                     pane.update(cx, |p, cx| p.close_session(cx));
                 }
+                #[cfg(windows)]
+                self.remove_arena_copies(run.clone(), cx);
                 if let Some(winner_id) = winner_record.as_ref().map(|c| c.id.clone()).or_else(|| history::winner_id(&pane_ids, winner_ix))
                 {
                     self.apply_keep_winner(&candidate_ids, &winner_id);
@@ -1127,6 +1156,9 @@ impl Workspace {
         self.arena_close_judge(cx);
         let count = self.arena_run.as_ref().map(|r| r.candidate_count()).unwrap_or(2);
         if let Some(run) = self.arena_run.take() {
+            #[cfg(windows)]
+            self.remove_arena_copies(run, cx);
+            #[cfg(not(windows))]
             let _ = run.cleanup_both();
         }
         self.arena_live = None;
@@ -1264,6 +1296,20 @@ impl Workspace {
         }
         self.reload_all(cx);
         cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn remove_arena_copies(&mut self, run: ArenaRun, cx: &mut Context<Self>) {
+        let removal = cx.background_spawn(async move { run.cleanup_both() });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = removal.await {
+                this.update(cx, |ws, cx| {
+                    ws.panes[ws.focused].clone().update(cx, |p, cx| p.push_notice(tr!("Nettoyage de la worktree échoué : {e:#}", "Worktree cleanup failed: {e:#}"), cx));
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn apply_keep_winner(&mut self, candidate_ids: &[String], winner_id: &str) {

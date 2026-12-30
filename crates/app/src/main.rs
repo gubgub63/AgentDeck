@@ -1,4 +1,6 @@
 //! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
+// No console behind the window. The MCP helper still has the pipes its agent gave it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 // First: its `tr!` macro is used by the modules below.
 #[macro_use]
@@ -42,7 +44,8 @@ mod master_jobs;
 mod master_memory;
 mod master_panel;
 mod master_run;
-#[cfg(test)]
+// Its fake agents are shell scripts.
+#[cfg(all(test, unix))]
 mod master_trial;
 mod media_viewer;
 mod mention;
@@ -78,6 +81,8 @@ mod usage_sync;
 mod verify;
 mod verify_panel;
 mod voice;
+#[cfg(all(windows, not(test)))]
+mod webview;
 mod workspace;
 
 use crate::i18n::t;
@@ -105,6 +110,31 @@ fn draw_thin_text() {
         );
     }
 }
+
+/// A shortcut written the Mac way, for this system.
+fn shortcut<A: Action>(keys: &'static str, action: A, context: Option<&'static str>) -> KeyBinding {
+    if cfg!(windows) {
+        let (keys, context) = windows_shortcut(keys, context);
+        // Kept for the life of the app, like the bindings themselves.
+        KeyBinding::new(keys.leak(), action, context)
+    } else {
+        KeyBinding::new(keys, action, context)
+    }
+}
+
+/// Control instead of Command. Without Shift, a Control key belongs to the shell of a terminal that
+/// has the keyboard.
+fn windows_shortcut<'a>(keys: &str, context: Option<&'a str>) -> (String, Option<&'a str>) {
+    let keys = keys.replace("cmd-", "ctrl-");
+    let context = context.or_else(|| (!keys.contains("shift-")).then_some("!Terminal"));
+    (keys, context)
+}
+
+/// The shortcuts below, without `cmd-`: a web page that has the keyboard gives these back.
+#[cfg(any(windows, test))]
+pub(crate) const PAGE_KEYS: [&str; 22] = [
+    "1", "2", "3", "4", "b", "shift-d", "shift-b", "shift-e", "shift-t", "l", "r", "k", "shift-p", "j", "shift-j", "shift-m", "n", "shift-n", "/", ".", ",", "q",
+];
 
 /// The menu bar, in the language of the app.
 pub(crate) fn set_menus(cx: &mut App) {
@@ -151,28 +181,28 @@ fn main() {
         }
 
         cx.bind_keys([
-            KeyBinding::new("cmd-1", FocusPane1, None),
-            KeyBinding::new("cmd-2", FocusPane2, None),
-            KeyBinding::new("cmd-3", FocusPane3, None),
-            KeyBinding::new("cmd-4", FocusPane4, None),
-            KeyBinding::new("cmd-b", ToggleSidebar, None),
-            KeyBinding::new("cmd-shift-d", ToggleChanges, None),
-            KeyBinding::new("cmd-shift-b", ToggleBrowser, None),
-            KeyBinding::new("cmd-shift-e", ToggleFiles, None),
-            KeyBinding::new("cmd-shift-t", ToggleTerminal, None),
-            KeyBinding::new("cmd-l", browser::FocusAddress, Some("Browser")),
-            KeyBinding::new("cmd-r", browser::ReloadPage, Some("Browser")),
-            KeyBinding::new("cmd-k", TogglePalette, None),
-            KeyBinding::new("cmd-shift-p", ToggleShip, None),
-            KeyBinding::new("cmd-j", JumpAttention, None),
-            KeyBinding::new("cmd-shift-j", ToggleMissionControl, None),
-            KeyBinding::new("cmd-shift-m", ToggleMaster, None),
-            KeyBinding::new("cmd-n", NewClaude, None),
-            KeyBinding::new("cmd-shift-n", NewCodex, None),
-            KeyBinding::new("cmd-/", OpenModelSwitcher, None),
-            KeyBinding::new("cmd-.", CycleEffort, None),
-            KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-q", Quit, None),
+            shortcut("cmd-1", FocusPane1, None),
+            shortcut("cmd-2", FocusPane2, None),
+            shortcut("cmd-3", FocusPane3, None),
+            shortcut("cmd-4", FocusPane4, None),
+            shortcut("cmd-b", ToggleSidebar, None),
+            shortcut("cmd-shift-d", ToggleChanges, None),
+            shortcut("cmd-shift-b", ToggleBrowser, None),
+            shortcut("cmd-shift-e", ToggleFiles, None),
+            shortcut("cmd-shift-t", ToggleTerminal, None),
+            shortcut("cmd-l", browser::FocusAddress, Some("Browser")),
+            shortcut("cmd-r", browser::ReloadPage, Some("Browser")),
+            shortcut("cmd-k", TogglePalette, None),
+            shortcut("cmd-shift-p", ToggleShip, None),
+            shortcut("cmd-j", JumpAttention, None),
+            shortcut("cmd-shift-j", ToggleMissionControl, None),
+            shortcut("cmd-shift-m", ToggleMaster, None),
+            shortcut("cmd-n", NewClaude, None),
+            shortcut("cmd-shift-n", NewCodex, None),
+            shortcut("cmd-/", OpenModelSwitcher, None),
+            shortcut("cmd-.", CycleEffort, None),
+            shortcut("cmd-,", OpenSettings, None),
+            shortcut("cmd-q", Quit, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         set_menus(cx);
@@ -187,9 +217,10 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(600.))),
+            // Windows keeps its own title bar, with its buttons; macOS draws the traffic lights over the app.
             titlebar: Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
+                title: cfg!(windows).then(|| "AgentDeck".into()),
+                appears_transparent: !cfg!(windows),
                 traffic_light_position: Some(point(px(16.), px(15.))),
             }),
             window_background: WindowBackgroundAppearance::Blurred,
@@ -203,4 +234,21 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[core::prelude::v1::test]
+    fn a_web_page_gives_back_every_shortcut() {
+        let bound: Vec<&str> = include_str!("main.rs").split("shortcut(\"cmd-").skip(1).filter_map(|s| s.split_once("\", ").map(|(k, _)| k)).collect();
+        assert!(bound.iter().all(|k| super::PAGE_KEYS.contains(k)), "{bound:?}");
+        assert!(super::PAGE_KEYS.iter().all(|k| bound.contains(k)), "{bound:?}");
+    }
+
+    #[core::prelude::v1::test]
+    fn windows_shortcuts_leave_control_keys_to_the_terminal() {
+        assert_eq!(super::windows_shortcut("cmd-k", None), ("ctrl-k".into(), Some("!Terminal")));
+        assert_eq!(super::windows_shortcut("cmd-shift-t", None), ("ctrl-shift-t".into(), None));
+        assert_eq!(super::windows_shortcut("cmd-r", Some("Browser")), ("ctrl-r".into(), Some("Browser")));
+    }
 }

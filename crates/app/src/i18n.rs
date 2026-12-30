@@ -46,8 +46,67 @@ pub fn is_en() -> bool {
 }
 
 pub fn t(fr: &'static str, en: &'static str) -> &'static str {
-    if is_en() { en } else { fr }
+    let text = if is_en() { en } else { fr };
+    #[cfg(windows)]
+    let text = native(text);
+    text
 }
+
+/// Shortcuts are written the Mac way in the texts: each one is translated once, and kept.
+#[cfg(windows)]
+fn native(text: &'static str) -> &'static str {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<std::collections::HashMap<&str, &str>>> = Mutex::new(None);
+    if !text.contains(['⌘', '⇧', '⌥', '⌃']) {
+        return text;
+    }
+    SEEN.lock().unwrap().get_or_insert_default().entry(text).or_insert_with(|| windows_keys(text).leak())
+}
+
+/// `⌘⇧D` and `⇧⌘D` read `Ctrl+Shift+D`.
+#[cfg(any(windows, test))]
+fn windows_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut control, mut alt, mut shift) = (false, false, false);
+    for c in text.chars() {
+        match c {
+            '⌘' | '⌃' => control = true,
+            '⌥' => alt = true,
+            '⇧' => shift = true,
+            c => {
+                if control || alt || shift {
+                    for (held, name) in [(control, "Ctrl+"), (alt, "Alt+"), (shift, "Shift+")] {
+                        if held {
+                            out.push_str(name);
+                        }
+                    }
+                    (control, alt, shift) = (false, false, false);
+                    match c {
+                        '↵' => out.push_str("Enter"),
+                        '⇥' => out.push_str("Tab"),
+                        c => out.push(c),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A chat the CLI no longer has, in both languages.
+pub const CHAT_NOT_FOUND: (&str, &str) = if cfg!(windows) {
+    (
+        "Conversation introuvable sur ce PC. Démarre une nouvelle conversation pour continuer.",
+        "This chat was not found on this PC. Start a new chat to continue.",
+    )
+} else {
+    (
+        "Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.",
+        "This chat was not found on this Mac. Start a new chat to continue.",
+    )
+};
 
 /// `format!` in the language of the app. Both texts take the same arguments.
 macro_rules! tr {
@@ -116,10 +175,7 @@ const KEPT: &[(&str, &str)] = &[
     ("la session s'est arrêtée", "the session stopped"),
     ("la branche du projet change sans arrêt", "the project branch keeps changing"),
     ("« {} » échoue encore", "“{}” still fails"),
-    (
-        "Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.",
-        "This chat was not found on this Mac. Start a new chat to continue.",
-    ),
+    CHAT_NOT_FOUND,
     (
         "L'agent s'est arrêté (code {}). Renvoie ton message pour le relancer.",
         "The agent stopped (code {}). Send your message again to restart it.",
@@ -185,6 +241,13 @@ fn fill<'a>(template: &str, text: &'a str) -> Option<Vec<&'a str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_read_the_windows_way() {
+        assert_eq!(windows_keys("Modifications  ⌘⇧D"), "Modifications  Ctrl+Shift+D");
+        assert_eq!(windows_keys("⇧⌘N, ⌘, réglages, ⌘1–⌘4"), "Ctrl+Shift+N, Ctrl+, réglages, Ctrl+1–Ctrl+4");
+        assert_eq!(windows_keys("⇧↵ ⇧⇥"), "Shift+Enter Shift+Tab");
+    }
 
     #[test]
     fn a_switch_changes_labels() {

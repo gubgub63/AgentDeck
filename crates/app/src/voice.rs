@@ -281,6 +281,9 @@ pub fn format_call_timer(elapsed_secs: u64) -> String {
 
 /// Opens System Settings at Spoken Content, where Premium voices are downloaded.
 pub fn open_voice_downloads() {
+    #[cfg(windows)]
+    let _ = agentdeck_core::platform::windows::open("ms-settings:speech");
+    #[cfg(not(windows))]
     let _ = Command::new("/usr/bin/open")
         .arg("x-apple.systempreferences:com.apple.preference.universalaccess?SpokenContent")
         .spawn();

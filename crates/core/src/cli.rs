@@ -44,12 +44,21 @@ pub fn resolve_cli(kind: AgentKind) -> Option<PathBuf> {
     find_on_path(binary_name(kind))
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
+/// Where `name` is on `PATH`. On Windows, `name` may leave out `.exe` or `.cmd`.
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let names: Vec<String> = if cfg!(windows) && Path::new(name).extension().is_none() {
+        // What npm and the installers write; the rest of `PATHEXT` is scripts of the system.
+        ["exe", "cmd", "bat", "com"].iter().map(|e| format!("{name}.{e}")).collect()
+    } else {
+        vec![name.to_string()]
+    };
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
+        for name in &names {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None

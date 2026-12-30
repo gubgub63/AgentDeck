@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 pub mod arena;
 pub mod cli;
+pub mod platform;
 pub mod interrogate;
 pub mod worktree;
 

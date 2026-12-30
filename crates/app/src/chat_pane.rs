@@ -721,7 +721,7 @@ impl ChatPane {
         self.turn_started_ms = None;
         self.turn_took_ms = None;
         self.completions = crate::usage::fake_enabled().then(|| fake_completions(kind));
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = agentdeck_core::platform::home_dir();
         let cwd = self.session_cwd().unwrap_or_else(|| project.path.clone());
         self.local_completions = slash::discover_local_commands(kind, home.as_deref(), Some(&cwd));
         self.scan_project_files(cwd.clone(), cx);
@@ -1032,7 +1032,7 @@ impl ChatPane {
         }
         let Some(root) = self.suggested.as_ref().map(|p| p.path.clone()) else { return };
         if self.local_completions.is_empty() || self.project_files_root.as_ref() != Some(&root) {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = agentdeck_core::platform::home_dir();
             self.local_completions = slash::discover_local_commands(self.draft_agent, home.as_deref(), Some(&root));
             self.scan_project_files(root, cx);
         }
@@ -2627,7 +2627,7 @@ impl ChatPane {
             .child(quiet(answer(
                 "session-bar",
                 if plan { t("Valider, demander à chaque fois", "Approve, ask every time") } else { t("Autoriser pour la session", "Allow for this session") },
-                "⇧↵",
+                t("⇧↵", "⇧↵"),
                 ApprovalDecision::AllowForSession,
             )))
             .child(answer("allow-bar", allow, "↵", ApprovalDecision::Allow).ml_1().bg(theme::primary()).text_color(theme::on_primary()));
@@ -2768,7 +2768,7 @@ impl ChatPane {
                                         .min_w_0()
                                         .child(Input::new(&self.model_search).appearance(false).bordered(false).small()),
                                 )
-                                .child(ui::kbd("⌘/")),
+                                .child(ui::kbd(t("⌘/", "⌘/"))),
                         )
                         .child(list),
                 ))
@@ -2872,7 +2872,7 @@ impl ChatPane {
                         .text_size(px(theme::TEXT_SMALL))
                         .text_color(theme::text_muted())
                         .child(t("Permissions de l'agent", "Agent permissions"))
-                        .child(ui::kbd("⇧⇥")),
+                        .child(ui::kbd(t("⇧⇥", "⇧⇥"))),
                 )
                 .children(rows)
                 .into_any_element(),

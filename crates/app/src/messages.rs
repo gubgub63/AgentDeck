@@ -217,7 +217,7 @@ pub(crate) fn tool_verb(icon: &str, running: bool) -> Option<&'static str> {
 
 pub(crate) fn tool_target(icon: &str, summary: &str) -> String {
     if matches!(icon, "file-pen" | "file-text") && !summary.contains(' ') {
-        summary.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(summary).to_string()
+        summary.rsplit(std::path::is_separator).next().filter(|n| !n.is_empty()).unwrap_or(summary).to_string()
     } else {
         summary.to_string()
     }
@@ -791,7 +791,7 @@ impl ChatPane {
                         .when(has_delta, |d| d.child(delta_label(adds, dels))),
                 );
             for (path, delta) in files {
-                let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path).to_string();
+                let name = path.rsplit(std::path::is_separator).next().filter(|n| !n.is_empty()).unwrap_or(path).to_string();
                 let path_open = path.clone();
                 card = card.child(
                     div()

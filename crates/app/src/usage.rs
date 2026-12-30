@@ -56,7 +56,11 @@ pub fn footer_height() -> f32 {
 
 fn local_reset(ms: i64) -> String {
     let secs = ms / 1000;
+    #[cfg(windows)]
+    return agentdeck_core::platform::windows::local_time(secs).map_or_else(|| resets_in(ms), |(.., h, m)| format!("{h:02}:{m:02}"));
+    #[cfg(not(windows))]
     let out = std::process::Command::new("date").args(["-r", &secs.to_string(), "+%H:%M"]).output();
+    #[cfg(not(windows))]
     match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => resets_in(ms),

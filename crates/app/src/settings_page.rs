@@ -77,8 +77,8 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
             div()
                 .h(px(theme::TOPBAR_H))
                 .flex_none()
-                .window_control_area(WindowControlArea::Drag)
-                .when(!ws.sidebar_visible, |d| d.pl(px(78.))),
+                .when(!cfg!(windows), |d| d.window_control_area(WindowControlArea::Drag))
+                .when(!ws.sidebar_visible, |d| d.pl(px(theme::TRAFFIC_LIGHTS_W))),
         )
         .child(
             div().flex_none().w_full().px_6().pb_3().flex().justify_center().child(

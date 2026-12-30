@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 use agentdeck_core::AgentKind;
@@ -73,6 +74,7 @@ fn started_by(app: u32, pid: u32, all: &HashMap<u32, Process>) -> bool {
 }
 
 /// `ps -o pid=,ppid=,command=`.
+#[cfg(any(unix, test))]
 fn processes(text: &str) -> HashMap<u32, Process> {
     let read = |line: &str| {
         let (pid, rest) = line.trim_start().split_once(' ')?;
@@ -89,10 +91,24 @@ pub fn of(folder: &Path) -> Vec<Server> {
 
 /// The same for several folders, with the index of the deepest one that holds each server.
 pub fn of_each(folders_asked: &[PathBuf]) -> Vec<(usize, Server)> {
-    let asked: Vec<(usize, PathBuf)> = folders_asked.iter().enumerate().filter_map(|(i, f)| Some((i, f.canonicalize().ok()?))).collect();
+    let asked: Vec<(usize, PathBuf)> =
+        folders_asked.iter().enumerate().filter_map(|(i, f)| Some((i, agentdeck_core::platform::canonicalize(f).ok()?))).collect();
     if asked.is_empty() {
         return Vec::new();
     }
+    let mut servers = found_in(&asked);
+    servers.sort_by_key(|(_, s)| s.port);
+    servers.dedup_by_key(|(_, s)| s.port);
+    servers
+}
+
+/// The deepest of the folders asked for that holds `at`.
+fn home(asked: &[(usize, PathBuf)], at: &Path) -> Option<usize> {
+    asked.iter().filter(|(_, f)| at.starts_with(f)).max_by_key(|(_, f)| f.components().count()).map(|(i, _)| *i)
+}
+
+#[cfg(unix)]
+fn found_in(asked: &[(usize, PathBuf)]) -> Vec<(usize, Server)> {
     let found = listening(&run("/usr/sbin/lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]));
     if found.is_empty() {
         return Vec::new();
@@ -102,25 +118,87 @@ pub fn of_each(folders_asked: &[PathBuf]) -> Vec<(usize, Server)> {
     let folders = folders(&run("/usr/sbin/lsof", &["-a", "-d", "cwd", "-Fpn", "-p", &pids.join(",")]));
     let all = processes(&run("/bin/ps", &["-Eaxww", "-o", "pid=,ppid=,command="]));
     let app = std::process::id();
-    let home = |pid: &u32| {
-        let at = folders.get(pid)?;
-        asked.iter().filter(|(_, f)| at.starts_with(f)).max_by_key(|(_, f)| f.components().count()).map(|(i, _)| *i)
-    };
-    let mut servers: Vec<(usize, Server)> = found
+    found
         .into_iter()
         .filter(|(pid, s)| *pid != app && s.port != NODE_DEBUGGER)
-        .filter_map(|(pid, s)| Some((home(&pid)?, s)).filter(|_| started_by(app, pid, &all)))
-        .collect();
-    servers.sort_by_key(|(_, s)| s.port);
-    servers.dedup_by_key(|(_, s)| s.port);
-    servers
+        .filter_map(|(pid, s)| Some((home(asked, folders.get(&pid)?)?, s)).filter(|_| started_by(app, pid, &all)))
+        .collect()
 }
 
+/// Windows does not tell the folder or the environment of another process through a documented call.
+/// The app knows them for the trees it starts: a server belongs to the folder its tree was started
+/// in, and the tree stands for the mark.
+#[cfg(windows)]
+fn found_in(asked: &[(usize, PathBuf)]) -> Vec<(usize, Server)> {
+    use agentdeck_core::platform::windows;
+    let ours: HashMap<u32, Option<usize>> = windows::members().into_iter().map(|m| (m.pid, home(asked, &m.folder))).collect();
+    if ours.is_empty() {
+        return Vec::new();
+    }
+    let list = windows::processes();
+    let names: HashMap<u32, &str> = list.iter().map(|p| (p.pid, p.name.as_str())).collect();
+    // Reading a command line costs: only our processes and what they come from.
+    let parents: HashMap<u32, u32> = list.iter().map(|p| (p.pid, p.parent)).collect();
+    let mut wanted = std::collections::HashSet::new();
+    for pid in ours.keys() {
+        let mut at = *pid;
+        while wanted.insert(at) {
+            let Some(parent) = parents.get(&at) else { break };
+            at = *parent;
+        }
+    }
+    let all: HashMap<u32, Process> = list
+        .iter()
+        .filter(|p| wanted.contains(&p.pid))
+        .map(|p| {
+            let mut line = plain_line(&windows::command_line(p.pid).unwrap_or_else(|| p.name.clone()));
+            if ours.contains_key(&p.pid) {
+                line.push_str(&format!(" {MARK}=1"));
+            }
+            (p.pid, Process { parent: p.parent, line })
+        })
+        .collect();
+    let app = std::process::id();
+    windows::listening()
+        .into_iter()
+        .filter(|(pid, port)| *pid != app && *port != NODE_DEBUGGER)
+        .filter_map(|(pid, port)| {
+            let at = ours.get(&pid).copied().flatten().filter(|_| started_by(app, pid, &all))?;
+            let name = names.get(&pid).copied().unwrap_or_default();
+            Some((at, Server { port, program: name.strip_suffix(".exe").unwrap_or(name).to_string() }))
+        })
+        .collect()
+}
+
+/// A Windows command line as [`Process`] reads one: no quotes, `/`, and no `.exe` or `.cmd`.
+#[cfg(any(windows, test))]
+fn plain_line(command: &str) -> String {
+    let mut quoted = false;
+    let mut words = vec![String::new()];
+    for c in command.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            // A space inside quotes stays in its word.
+            c if c.is_whitespace() && !quoted => words.push(String::new()),
+            c if c.is_whitespace() => words.last_mut().unwrap().push('_'),
+            '\\' => words.last_mut().unwrap().push('/'),
+            c => words.last_mut().unwrap().push(c),
+        }
+    }
+    let plain = |w: &String| {
+        let w = w.to_lowercase();
+        w.strip_suffix(".exe").or_else(|| w.strip_suffix(".cmd")).unwrap_or(&w).to_string()
+    };
+    words.iter().filter(|w| !w.is_empty()).map(plain).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(unix)]
 fn run(program: &str, args: &[&str]) -> String {
     let out = Command::new(program).args(args).output();
     out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
 
+#[cfg(any(unix, test))]
 /// `lsof -Fpcn`: a `p` line starts a process, then one letter per field.
 fn listening(text: &str) -> Vec<(u32, Server)> {
     let (mut pid, mut program, mut out) = (0, String::new(), Vec::new());
@@ -140,6 +218,7 @@ fn listening(text: &str) -> Vec<(u32, Server)> {
     out
 }
 
+#[cfg(any(unix, test))]
 fn folders(text: &str) -> HashMap<u32, PathBuf> {
     let (mut pid, mut out) = (0, HashMap::new());
     for line in text.lines() {
@@ -155,6 +234,8 @@ fn folders(text: &str) -> HashMap<u32, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::process::Command;
 
     #[test]
     fn reads_what_lsof_prints() {
@@ -181,7 +262,14 @@ mod tests {
         assert_eq!(ours, [22, 40]);
     }
 
-    /// A child of the app is found, for real.
+    #[test]
+    fn reads_a_windows_command_line() {
+        let line = plain_line(r#""C:\Program Files\nodejs\node.exe" "C:\site dir\node_modules\.bin\vite.cmd" --port 3000"#);
+        assert_eq!(line, "c:/program_files/nodejs/node c:/site_dir/node_modules/.bin/vite --port 3000");
+    }
+
+    /// A child of the app is found, for real. (On Windows it would have to be in a tree.)
+    #[cfg(unix)]
     #[test]
     fn a_server_started_here_is_found() {
         let dir = std::env::temp_dir().join(format!("agentdeck-server-{}", std::process::id()));

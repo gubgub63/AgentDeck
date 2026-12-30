@@ -1,9 +1,10 @@
 //! How an agent reaches the app: its browser, and the other agents. It starts this same program with
 //! the argument of a [`Service`], which speaks MCP on its stdio and passes each call to the running
-//! app through a socket.
+//! app through a socket: a Unix one, or a named pipe on Windows.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, mpsc as std_mpsc};
@@ -12,6 +13,21 @@ use std::time::Duration;
 use agentdeck_core::{AGENTS_SERVER, BROWSER_SERVER, ToolServer};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+/// One connection between an agent's helper and the app.
+#[cfg(unix)]
+pub(crate) type Stream = UnixStream;
+#[cfg(windows)]
+pub(crate) type Stream = std::fs::File;
+
+pub(crate) fn connect(socket: &str) -> std::io::Result<Stream> {
+    #[cfg(windows)]
+    {
+        agentdeck_core::platform::windows::connect_pipe(socket.as_ref())
+    }
+    #[cfg(unix)]
+    UnixStream::connect(socket)
+}
 
 const SOCKET: &str = "AGENTDECK_BROWSER_SOCKET";
 const TOKEN: &str = "AGENTDECK_BROWSER_TOKEN";
@@ -118,20 +134,47 @@ fn tokens() -> &'static Mutex<HashMap<String, (usize, Service)>> {
 fn bridge() -> Option<&'static Bridge> {
     BRIDGE
         .get_or_init(|| {
-            // The user's own temporary folder: nobody else can open it.
-            let socket = std::env::temp_dir().join(format!("agentdeck-{}.sock", std::process::id()));
-            let _ = std::fs::remove_file(&socket);
-            let listener = UnixListener::bind(&socket).ok()?;
             let (send, calls) = mpsc::unbounded_channel();
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let send = send.clone();
-                    std::thread::spawn(move || serve(stream, &send));
-                }
-            });
+            let socket = listen(send)?;
             Some(Bridge { socket, calls: Mutex::new(Some(calls)) })
         })
         .as_ref()
+}
+
+#[cfg(unix)]
+fn listen(send: mpsc::UnboundedSender<Call>) -> Option<PathBuf> {
+    // The user's own temporary folder: nobody else can open it.
+    let socket = std::env::temp_dir().join(format!("agentdeck-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).ok()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let send = send.clone();
+            std::thread::spawn(move || serve(stream, &send));
+        }
+    });
+    Some(socket)
+}
+
+#[cfg(windows)]
+fn listen(send: mpsc::UnboundedSender<Call>) -> Option<PathBuf> {
+    // The pipe lets in this user only; the name is not one to guess either.
+    let socket = PathBuf::from(format!(r"\\.\pipe\agentdeck-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+    let mut listener = agentdeck_core::platform::windows::PipeListener::bind(socket.as_os_str()).ok()?;
+    std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok(stream) => {
+                    let send = send.clone();
+                    std::thread::spawn(move || {
+                        serve(stream, &send);
+                    });
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    });
+    Some(socket)
 }
 
 /// The calls of the agents. Only the first caller gets them.
@@ -141,7 +184,10 @@ pub fn calls() -> Option<mpsc::UnboundedReceiver<Call>> {
 
 /// Remove the socket when the app quits.
 pub fn close() {
-    if let Some(Some(bridge)) = BRIDGE.get() {
+    // A named pipe goes away with the process.
+    if cfg!(unix)
+        && let Some(Some(bridge)) = BRIDGE.get()
+    {
         let _ = std::fs::remove_file(&bridge.socket);
     }
 }
@@ -161,7 +207,7 @@ pub fn tool_server(pane: usize, service: Service) -> Option<ToolServer> {
     })
 }
 
-fn serve(stream: UnixStream, calls: &mpsc::UnboundedSender<Call>) {
+fn serve(stream: Stream, calls: &mpsc::UnboundedSender<Call>) {
     let mut line = String::new();
     let mut reader = BufReader::new(std::io::Read::take(&stream, MAX_REQUEST));
     if reader.read_line(&mut line).is_err() {
@@ -179,12 +225,15 @@ fn serve(stream: UnixStream, calls: &mpsc::UnboundedSender<Call>) {
         }
     };
     let _ = writeln!(&stream, "{}", answer.to_mcp());
+    // Closing a pipe at once would lose what was not read.
+    #[cfg(windows)]
+    agentdeck_core::platform::windows::flush_pipe(&stream);
 }
 
 fn ask_app(tool: &str, input: &Value) -> Result<Value, String> {
     let var = |name: &str| std::env::var(name).map_err(|_| format!("{name} is not set"));
     let gone = |e: std::io::Error| format!("AgentDeck does not answer: {e}");
-    let mut stream = UnixStream::connect(var(SOCKET)?).map_err(gone)?;
+    let mut stream = connect(&var(SOCKET)?).map_err(gone)?;
     writeln!(stream, "{}", json!({"token": var(TOKEN)?, "tool": tool, "input": input})).map_err(gone)?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).map_err(gone)?;
@@ -289,6 +338,41 @@ mod tests {
         let gone = ask(json!({"id": 4, "method": "tools/call", "params": {"name": "click"}})).unwrap();
         assert_eq!(gone["result"]["isError"], true);
         assert!(ask(json!({"id": 5, "method": "nope"})).unwrap()["error"].is_object());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_goes_round_and_refuses_a_wrong_token() {
+        use agentdeck_core::platform::windows::PipeListener;
+        let name = format!(r"\\.\pipe\agentdeck-test-{}", uuid::Uuid::new_v4());
+        let mut listener = PipeListener::bind(name.as_ref()).unwrap();
+        let (send, mut calls) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                serve(listener.accept().unwrap(), &send);
+            }
+        });
+        std::thread::spawn(move || {
+            while let Some(call) = calls.blocking_recv() {
+                call.reply.send(Answer::text(format!("did {}", call.tool))).ok();
+            }
+        });
+        let token = uuid::Uuid::new_v4().to_string();
+        tokens().lock().unwrap().insert(token.clone(), (0, Service::Browser));
+        let (done, answers) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            for token in ["wrong", token.as_str()] {
+                let mut stream = connect(&name).unwrap();
+                writeln!(stream, "{}", json!({"token": token, "tool": "read"})).unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                done.send(serde_json::from_str::<Value>(&line).unwrap()).unwrap();
+            }
+        });
+        let wrong = answers.recv_timeout(Duration::from_secs(20)).expect("an answer");
+        assert_eq!(wrong["isError"], true);
+        let right = answers.recv_timeout(Duration::from_secs(20)).expect("an answer");
+        assert_eq!(right["content"][0]["text"], "did read");
     }
 
     #[test]

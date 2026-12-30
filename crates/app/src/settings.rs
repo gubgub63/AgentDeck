@@ -297,8 +297,7 @@ pub fn effective_alpha(saved: Option<f32>, dark: bool) -> f32 {
 }
 
 pub fn default_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/AgentDeck/settings.json"))
+    Some(agentdeck_core::platform::data_dir()?.join("settings.json"))
 }
 
 fn sanitize(mut settings: Settings) -> Settings {

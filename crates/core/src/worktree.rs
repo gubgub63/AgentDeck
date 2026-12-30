@@ -4,7 +4,7 @@
 //! project stays clean. Apply uses a regular merge or rebase — never squash.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -71,7 +71,8 @@ pub struct WorktreeInfo {
 /// Default directory for ephemeral worktrees: outside every project checkout.
 ///
 /// Override with `AGENTDECK_WORKTREES`. On macOS this is
-/// `~/Library/Application Support/AgentDeck/worktrees`; elsewhere
+/// `~/Library/Application Support/AgentDeck/worktrees`; on Windows `%LOCALAPPDATA%\AgentDeck\wt`
+/// (short, for long paths); elsewhere
 /// `$XDG_DATA_HOME/agentdeck/worktrees` or `~/.local/share/agentdeck/worktrees`.
 pub fn default_store_root() -> PathBuf {
     if let Ok(p) = std::env::var("AGENTDECK_WORKTREES")
@@ -79,7 +80,11 @@ pub fn default_store_root() -> PathBuf {
     {
         return PathBuf::from(p);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(windows)]
+    if let Some(data) = crate::platform::data_dir() {
+        return data.join("wt");
+    }
+    let home = crate::platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/AgentDeck/worktrees")
     } else if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
@@ -116,7 +121,7 @@ pub fn create(repo: &Path, store: &Path, label: &str) -> Result<Worktree> {
         bail!("worktree store {} is inside the repository {}", store.display(), repo.display());
     }
     std::fs::create_dir_all(store).with_context(|| format!("create worktree store {}", store.display()))?;
-    let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
+    let store = crate::platform::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
     if store_inside_repo(&repo, &store)? {
         bail!("worktree store {} is inside the repository {}", store.display(), repo.display());
     }
@@ -142,12 +147,19 @@ pub fn create(repo: &Path, store: &Path, label: &str) -> Result<Worktree> {
 pub fn list(repo: &Path) -> Result<Vec<WorktreeInfo>> {
     let repo = canonical_repo(repo)?;
     let text = git(&repo, &["worktree", "list", "--porcelain"])?;
-    Ok(parse_worktree_list(&text))
+    #[allow(unused_mut)]
+    let mut found = parse_worktree_list(&text);
+    // Git writes `C:/...`: compared with our own paths, it must read the same.
+    #[cfg(windows)]
+    for w in &mut found {
+        w.path = crate::platform::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone());
+    }
+    Ok(found)
 }
 
 /// AgentDeck worktrees currently registered for `repo` and stored under `store`.
 pub fn list_owned(repo: &Path, store: &Path) -> Result<Vec<WorktreeInfo>> {
-    let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
+    let store = crate::platform::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
     Ok(list(repo)?
         .into_iter()
         .filter(|w| w.path.starts_with(&store) || w.branch.as_deref().is_some_and(|b| b.starts_with("agentdeck/")))
@@ -446,11 +458,19 @@ pub fn remove_if_merged(wt: &Worktree) -> Result<bool> {
 
 /// Remove the worktree checkout and delete its AgentDeck branch.
 pub fn remove(wt: &Worktree) -> Result<()> {
+    // Windows does not delete the folder a process works in: ours end first.
+    #[cfg(windows)]
+    if wt.path.exists() {
+        crate::platform::windows::end_trees_in(&wt.path, std::time::Duration::from_secs(3));
+    }
     if wt.path.exists() {
         let path = wt.path.to_str().context("worktree path is not utf-8")?;
         let out = git_output(&wt.repo, &["worktree", "remove", "--force", path])?;
         if !out.status.success() {
             // Fall back to deleting the directory and pruning.
+            #[cfg(windows)]
+            delete_folder(&wt.path);
+            #[cfg(not(windows))]
             let _ = std::fs::remove_dir_all(&wt.path);
             let _ = git_output(&wt.repo, &["worktree", "prune"]);
         }
@@ -462,6 +482,34 @@ pub fn remove(wt: &Worktree) -> Result<()> {
         bail!("worktree still present after cleanup: {}", wt.path.display());
     }
     Ok(())
+}
+
+/// `remove_dir_all`, tried again for a moment: a process that just ended, or a scanner, may still
+/// hold a file. A read-only file is made writable first.
+#[cfg(windows)]
+fn delete_folder(folder: &Path) {
+    fn writable(folder: &Path) {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            // Links and junctions are not followed: what they point to is not ours.
+            let Ok(data) = entry.metadata() else { continue };
+            if data.is_symlink() {
+                continue;
+            }
+            let mut permissions = data.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(entry.path(), permissions);
+            }
+            if data.is_dir() {
+                writable(&entry.path());
+            }
+        }
+    }
+    writable(folder);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::fs::remove_dir_all(folder).is_err() && folder.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// Conflicted paths in `cwd` (`git diff --name-only --diff-filter=U`).
@@ -516,17 +564,17 @@ pub fn parse_worktree_list(text: &str) -> Vec<WorktreeInfo> {
 fn canonical_repo(repo: &Path) -> Result<PathBuf> {
     let top = git(repo, &["rev-parse", "--show-toplevel"])?;
     let top = PathBuf::from(top.trim());
-    Ok(std::fs::canonicalize(&top).unwrap_or(top))
+    Ok(crate::platform::canonicalize(&top).unwrap_or(top))
 }
 
 fn store_inside_repo(repo: &Path, store: &Path) -> Result<bool> {
-    let repo = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let repo = crate::platform::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
     let store_can = if store.exists() {
-        std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf())
+        crate::platform::canonicalize(store).unwrap_or_else(|_| store.to_path_buf())
     } else if let Some(parent) = store.parent()
         && parent.exists()
     {
-        std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(store.file_name().unwrap_or_default())
+        crate::platform::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(store.file_name().unwrap_or_default())
     } else {
         store.to_path_buf()
     };
@@ -578,7 +626,7 @@ fn git_ok(cwd: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
+    crate::platform::command("git")
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -624,7 +672,7 @@ pub fn test_temp_root(prefix: &str) -> PathBuf {
 
 #[cfg(test)]
 fn run_git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(cwd).output().expect("git");
+    let out = std::process::Command::new("git").args(args).current_dir(cwd).output().expect("git");
     if !out.status.success() {
         panic!("git {:?} failed: {}", args, combine_output(&out));
     }
@@ -674,6 +722,31 @@ branch refs/heads/agentdeck/wt-aa
         let wt = create(&repo, &root.join("store"), "job").unwrap();
         assert!(matches!(switch_branch(&repo, &wt.branch, false).unwrap(), Switched::Elsewhere(_)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_worktree_in_use_by_a_child_of_ours_is_removed() {
+        use std::os::windows::process::CommandExt as _;
+        let (done, over) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let root = test_temp_root("wt-held");
+            let repo = test_init_repo(&root);
+            let wt = create(&repo, &root.join("store"), "held").unwrap();
+            let read_only = wt.path.join("kept.txt");
+            std::fs::write(&read_only, "x").unwrap();
+            let mut permissions = std::fs::metadata(&read_only).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&read_only, permissions).unwrap();
+            let mut child = std::process::Command::new("ping.exe").args(["-n", "60", "127.0.0.1"]).current_dir(&wt.path).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap();
+            let _tree = crate::platform::Tree::of(Some(child.id()), &wt.path);
+            remove(&wt).expect("removed");
+            assert!(!wt.path.exists());
+            assert!(child.try_wait().unwrap().is_some());
+            let _ = std::fs::remove_dir_all(&root);
+            done.send(()).ok();
+        });
+        over.recv_timeout(std::time::Duration::from_secs(60)).expect("the removal ends and passes");
     }
 
     #[test]

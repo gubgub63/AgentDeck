@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use agentdeck_core::platform;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -28,7 +29,13 @@ pub fn parse_composer(input: &str) -> ComposerLine {
     ComposerLine::Agent(input.to_string())
 }
 
+/// The shell of the built-in terminal; on Unix, the one of `!` commands too.
 pub fn user_shell() -> String {
+    #[cfg(windows)]
+    {
+        platform::windows::power_shell().to_string_lossy().into_owned()
+    }
+    #[cfg(not(windows))]
     std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into())
 }
 
@@ -42,12 +49,15 @@ pub enum BashEvent {
 pub struct BashControl {
     pid: u32,
     stop: Arc<AtomicBool>,
+    /// What the command started, on Windows.
+    tree: Arc<platform::Tree>,
 }
 
 impl BashControl {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         kill_group(self.pid);
+        self.tree.kill();
     }
 }
 
@@ -63,12 +73,8 @@ pub fn spawn(id: String, cwd: PathBuf, command: String) -> (BashControl, Unbound
     let stop_flag = stop.clone();
     let started = Instant::now();
 
-    let shell = user_shell();
-    let mut cmd = tokio::process::Command::new(&shell);
-    cmd.arg("-c")
-        .arg(&command)
-        .current_dir(&cwd)
-        .stdin(std::process::Stdio::null())
+    let mut cmd = platform::shell_command(&user_shell(), &command, &cwd);
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -90,19 +96,21 @@ pub fn spawn(id: String, cwd: PathBuf, command: String) -> (BashControl, Unbound
                 status: BashStatus::Exited { code: 127 },
                 duration_ms,
             });
-            return (BashControl { pid: 0, stop }, rx);
+            return (BashControl { pid: 0, stop, tree: Arc::new(platform::Tree::of(None, &cwd)) }, rx);
         }
     };
     let pid = child.id().unwrap_or(0);
-    let control = BashControl { pid, stop };
+    let tree = Arc::new(platform::Tree::of(child.id(), &cwd));
+    let control = BashControl { pid, stop, tree: tree.clone() };
 
-    session::runtime().spawn(run_child(id, child, tx, stop_flag, started));
+    session::runtime().spawn(run_child(id, child, tree, tx, stop_flag, started));
     (control, rx)
 }
 
 async fn run_child(
     id: String,
     mut child: tokio::process::Child,
+    tree: Arc<platform::Tree>,
     tx: UnboundedSender<BashEvent>,
     stop: Arc<AtomicBool>,
     started: Instant,
@@ -128,6 +136,7 @@ async fn run_child(
     let status = loop {
         if stop.load(Ordering::SeqCst) {
             kill_group(pid);
+            tree.kill();
             let _ = child.start_kill();
             break child.wait().await;
         }
@@ -295,6 +304,7 @@ pub async fn run_collect(cwd: &std::path::Path, command: &str) -> (BashStatus, S
 mod tests {
     use super::*;
     use crate::session::BashStatus;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     fn temp_project(tag: &str) -> PathBuf {
@@ -321,6 +331,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn runner_pwd_uses_project_cwd() {
         let dir = temp_project("pwd");
@@ -331,6 +342,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn runner_streams_lines_in_order_while_running() {
         let dir = temp_project("stream");
@@ -389,6 +401,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn stop_kills_sleep_children() {
         let dir = temp_project("stop");

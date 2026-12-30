@@ -206,7 +206,7 @@ pub(crate) fn cached_head(path: &Path, scan: impl FnOnce(&Path) -> Option<Head>)
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    agentdeck_core::platform::home_dir()
 }
 
 #[cfg(test)]

@@ -38,11 +38,23 @@ fn find_db(dir: &Path, prefix: &str) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
+/// Read-only URI of the database at `path`. On Windows SQLite wants `/`, and one before the drive.
+fn read_only_uri(path: &str, windows: bool) -> String {
+    let mut path = path.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+    if windows {
+        path = path.replace('\\', "/");
+        if path.as_bytes().get(1) == Some(&b':') {
+            path.insert(0, '/');
+        } else if path.starts_with("//") {
+            // A share: an empty authority, then the path.
+            path.insert_str(0, "//");
+        }
+    }
+    format!("file:{path}?mode=ro")
+}
+
 fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
-    let uri = format!(
-        "file:{}?mode=ro",
-        path.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23")
-    );
+    let uri = read_only_uri(&path.to_string_lossy(), cfg!(windows));
     let c = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
@@ -107,6 +119,11 @@ pub(crate) fn rollout_path(state_db: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn strip_shell(cmd: &str) -> String {
+    #[cfg(windows)]
+    if let Some(inner) = strip_power_shell(cmd)
+    {
+        return inner;
+    }
     // `/bin/zsh -lc "..."` -> inner command
     for pre in ["/bin/zsh -lc ", "/bin/bash -lc ", "zsh -lc ", "bash -lc "] {
         if let Some(rest) = cmd.strip_prefix(pre) {
@@ -120,6 +137,56 @@ fn strip_shell(cmd: &str) -> String {
         }
     }
     cmd.to_string()
+}
+
+/// `powershell.exe -Command "..."`, `pwsh -NoProfile -c '...'`, the program with or without its
+/// quoted path -> inner command.
+#[cfg(any(windows, test))]
+fn strip_power_shell(cmd: &str) -> Option<String> {
+    let cmd = cmd.trim();
+    let (program, mut rest) = match cmd.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => cmd.split_once(' ')?,
+    };
+    let name = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    if !matches!(name.strip_suffix(".exe").unwrap_or(&name), "powershell" | "pwsh") {
+        return None;
+    }
+    loop {
+        let (option, after) = rest.trim_start().split_once(' ')?;
+        if !option.starts_with('-') {
+            return None;
+        }
+        rest = after;
+        if option.eq_ignore_ascii_case("-command") || option.eq_ignore_ascii_case("-c") {
+            break;
+        }
+    }
+    let rest = rest.trim();
+    if let Some(inner) = rest.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+        return Some(inner.replace("''", "'"));
+    }
+    Some(match rest.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        Some(quoted) => unescape(quoted),
+        None => rest.replace("\\\"", "\""),
+    })
+}
+
+/// What stood between double quotes: `\\`, `\"`, `\$` and `` \` `` give their second character.
+#[cfg(any(windows, test))]
+fn unescape(quoted: &str) -> String {
+    let mut out = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next @ ('\\' | '"' | '$' | '`')) if c == '\\' => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn map_item(v: &Value, out: &mut Vec<TranscriptEntry>) {
@@ -185,6 +252,40 @@ pub(crate) fn transcript(codex_home: &Path, thread_id: &str) -> anyhow::Result<V
 mod tests {
     use super::*;
     use crate::util::testutil::TempDir;
+
+    #[test]
+    fn power_shell_wrappers_are_removed() {
+        for (from, to) in [
+            (r#"powershell.exe -Command "git status""#, "git status"),
+            ("pwsh -NoProfile -c 'echo ''a'''", "echo 'a'"),
+            (r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "echo \"a b\"""#, r#"echo "a b""#),
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -Command dir", "dir"),
+            (r#"pwsh -c "type C:\\x\\y; echo \$env:A `n \`n""#, r"type C:\x\y; echo $env:A `n `n"),
+            (r"pwsh -c 'type C:\\x'", r"type C:\\x"),
+        ] {
+            assert_eq!(strip_power_shell(from).as_deref(), Some(to), "{from}");
+        }
+        assert_eq!(strip_power_shell("git commit -m 'pwsh -c x'"), None);
+        assert_eq!(strip_power_shell("pwsh script.ps1 -c"), None);
+    }
+
+    #[test]
+    fn mac_commands_read_as_before() {
+        assert_eq!(strip_shell(r#"/bin/zsh -lc "grep \"a\\b\" \$HOME""#), r#"grep "a\\b" \$HOME"#);
+    }
+
+    #[test]
+    fn the_database_address_takes_any_path() {
+        assert_eq!(read_only_uri("/a b/#?%.sqlite", false), "file:/a b/%23%3f%25.sqlite?mode=ro");
+        assert_eq!(read_only_uri(r"C:\Users\a b\#1 100%\s.sqlite", true), "file:/C:/Users/a b/%231 100%25/s.sqlite?mode=ro");
+        assert_eq!(read_only_uri(r"\\server\share\s.sqlite", true), "file:////server/share/s.sqlite?mode=ro");
+        // And SQLite opens it. `?` cannot be in a file name on Windows.
+        let t = TempDir::new("codex-uri");
+        let folder = t.0.join(if cfg!(windows) { "a b #1 100%" } else { "a b #1 100% ?" });
+        std::fs::create_dir_all(&folder).unwrap();
+        Connection::open(folder.join("s.sqlite")).unwrap().execute_batch("CREATE TABLE x (a);").unwrap();
+        assert!(open_ro(&folder.join("s.sqlite")).unwrap().prepare("SELECT a FROM x").is_ok());
+    }
 
     fn make(t: &TempDir) {
         let s = Connection::open(t.0.join("state_7.sqlite")).unwrap();

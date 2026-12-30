@@ -167,7 +167,7 @@ impl Store {
 
     /// Add a folder as project (no-op returning the existing one if already there). Saves.
     pub fn add_project(&mut self, path: impl AsRef<Path>) -> anyhow::Result<Project> {
-        let path = std::fs::canonicalize(path.as_ref())?;
+        let path = agentdeck_core::platform::canonicalize(path.as_ref())?;
         if let Some(p) = self.projects.iter().find(|p| p.path == path) {
             return Ok(p.clone());
         }
@@ -192,13 +192,13 @@ impl Store {
         let mut tmp = self.path.clone().into_os_string();
         tmp.push(".tmp");
         std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &self.path)?;
+        agentdeck_core::platform::replace_file(&tmp, &self.path)?;
         Ok(())
     }
 
     /// Conversations AgentDeck recorded for `project_path` (or a folder inside it).
     pub fn conversations_for(&self, project_path: &Path) -> Vec<ConversationSummary> {
-        let canon = std::fs::canonicalize(project_path).ok();
+        let canon = agentdeck_core::platform::canonicalize(project_path).ok();
         let mut v: Vec<ConversationSummary> = self
             .conversations
             .iter()
@@ -212,7 +212,7 @@ impl Store {
     /// One pass over the saved AgentDeck conversations, bucketed by project path.
     pub fn conversations_batch(&self, project_paths: &[PathBuf]) -> HashMap<PathBuf, Vec<ConversationSummary>> {
         let targets: Vec<(&PathBuf, Option<PathBuf>)> =
-            project_paths.iter().map(|p| (p, std::fs::canonicalize(p).ok())).collect();
+            project_paths.iter().map(|p| (p, agentdeck_core::platform::canonicalize(p).ok())).collect();
         let mut out: HashMap<PathBuf, Vec<ConversationSummary>> =
             project_paths.iter().map(|p| (p.clone(), Vec::new())).collect();
         for conv in &self.conversations {
@@ -340,8 +340,8 @@ pub fn default_state_path() -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("AGENTDECK_STATE") {
         return Ok(PathBuf::from(path));
     }
-    let home = util::home_dir().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
-    Ok(home.join("Library/Application Support/AgentDeck/state.json"))
+    let dir = agentdeck_core::platform::data_dir().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    Ok(dir.join("state.json"))
 }
 
 pub fn state_dir(state_path: &Path) -> PathBuf {
@@ -368,7 +368,7 @@ pub fn save_history(state_path: &Path, conv_id: &str, entries: &[TranscriptEntry
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(entries)?)?;
-    std::fs::rename(&tmp, &path)?;
+    agentdeck_core::platform::replace_file(&tmp, &path)?;
     Ok(())
 }
 
@@ -392,7 +392,7 @@ pub fn save_bash_sidecar(state_path: &Path, conv_id: &str, json: &[u8]) -> anyho
     let mut tmp = path.clone().into_os_string();
     tmp.push(".tmp");
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
+    agentdeck_core::platform::replace_file(&tmp, &path)?;
     Ok(())
 }
 

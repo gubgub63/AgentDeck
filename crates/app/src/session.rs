@@ -686,7 +686,7 @@ pub fn is_reworded(message: &str) -> bool {
 pub fn readable_error(message: &str) -> String {
     let m = without_transport(message);
     if m.starts_with("No conversation found with session ID") {
-        return t("Conversation introuvable sur ce Mac. Démarre une nouvelle conversation pour continuer.", "This chat was not found on this Mac. Start a new chat to continue.").into();
+        return t(crate::i18n::CHAT_NOT_FOUND.0, crate::i18n::CHAT_NOT_FOUND.1).into();
     }
     if let Some(code) = m.strip_prefix("agent exited with code ") {
         return tr!("L'agent s'est arrêté (code {code}). Renvoie ton message pour le relancer.", "The agent stopped (code {code}). Send your message again to restart it.");
