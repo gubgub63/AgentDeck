@@ -1953,6 +1953,39 @@ fn the_side_panel_sums_the_project_up() {
     });
 }
 
+/// Once a chat has messages, its message box is as wide as their column: it never goes under the card.
+#[test]
+fn the_message_box_stops_at_the_card() {
+    trial("the_message_box_stops_at_the_card", |b| {
+        let project = b.read(|ws| ws.projects.iter().position(|e| e.project.path.ends_with("alpha"))).unwrap();
+        b.ws.update_in(b.cx, |ws, window, cx| {
+            ws.toggle_master(window, cx);
+            ws.new_session(project, AgentKind::Claude, window, cx);
+        });
+        b.until("the chat", |b| b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_cwd().is_some()));
+        let pane = b.read(|ws| ws.panes[ws.focused].clone());
+        pane.update_in(b.cx, |p, window, cx| {
+            p.prefill("do:one", window, cx);
+            p.send(window, cx);
+        });
+        b.until("the answer", |b| b.log("turns.log") == ["one"] && pane.read_with(&*b.cx, |p, _| !p.is_busy()));
+        for width in [1920., 1400., 1200., 960.] {
+            b.cx.simulate_resize(size(px(width), px(900.)));
+            for _ in 0..3 {
+                b.ws.update_in(b.cx, |_, _, cx| cx.notify());
+                b.step();
+            }
+            let card = b.cx.debug_bounds("card").expect("the card is always there");
+            let composer = b.cx.debug_bounds("composer").unwrap();
+            assert!(composer.right() < card.left(), "{width}: {composer:?} {card:?}");
+            // The same space on both sides of the column the card leaves.
+            let (left, right) = pane.read_with(&*b.cx, |p, _| p.text_margins).unwrap_or_default();
+            let middle = (b.read(|ws| ws.sidebar_width) + left + width - right) / 2.;
+            assert!((f32::from(composer.center().x) - middle).abs() < 1.5, "{width}: {composer:?}");
+        }
+    });
+}
+
 /// An agent opens the site it works on, acts on it and hears what broke; the user sees it, and can
 /// show it an element.
 #[test]

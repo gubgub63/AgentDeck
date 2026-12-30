@@ -210,7 +210,7 @@ pub struct ChatPane {
     field_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// What is above the message box and its cards.
     above_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Kept on both sides of the text, for the card of the project not to cover it.
+    /// Kept on both sides of the text and of the message box, for the card of the project not to cover them.
     pub(crate) text_margins: Option<(f32, f32)>,
     /// The placeholder names the model, in its short form or not. `None`: it says something else.
     short_placeholder: Option<bool>,
@@ -3643,22 +3643,22 @@ impl Render for ChatPane {
             .child(if self.is_fresh_chat() || !has_session {
                 self.render_hero(window, cx)
             } else {
+                let (left, right) = self.text_margins.unwrap_or_default();
                 div()
                     .flex_1()
                     .min_h_0()
                     .v_flex()
-                    .child({
-                        let (left, right) = self.text_margins.unwrap_or_default();
+                    .pl(px(left))
+                    .pr(px(right))
+                    .child(
                         div()
                             .relative()
                             .flex_1()
                             .min_h_0()
                             .v_flex()
-                            .pl(px(left))
-                            .pr(px(right))
                             .child(self.render_messages(cx))
-                            .child(measure(&self.above_bounds))
-                    })
+                            .child(measure(&self.above_bounds)),
+                    )
                     .children(self.render_tasks(cx))
                     .children(self.render_questions(cx).or_else(|| self.render_approval_bar(cx)))
                     .child(self.render_composer(window, cx))

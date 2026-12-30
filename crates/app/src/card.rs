@@ -74,12 +74,12 @@ impl Workspace {
     }
 }
 
-/// How the card and the chats share the window. The message box never moves for it.
+/// How the card and the chats share the window. In a chat, the message box keeps to the column of the text.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CardRoom {
     /// There is room beside the centered text.
     Free,
-    /// Above the message box, over the end of the lines: the text of the chat keeps these margins.
+    /// Over the end of the lines: the text of the chat and its message box keep these margins.
     Over { left: f32, right: f32 },
     /// Several chats: they leave it this much width.
     Beside(f32),
