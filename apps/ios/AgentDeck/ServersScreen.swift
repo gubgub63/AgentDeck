@@ -35,6 +35,7 @@ struct ServersScreen: View {
         }
         .background(palette.list)
         .navigationTitle(t("Serveurs", "Servers"))
+        .sensoryFeedback(.impact(weight: .light), trigger: shown?.id) { _, now in now != nil }
         .fullScreenCover(item: $shown) { server in
             if let pairing = deck.pairing {
                 PageScreen(server: server, others: deck.servers.filter { $0.project == server.project && $0.port != server.port }.map(\.port), pairing: pairing)
@@ -68,6 +69,7 @@ private struct PageScreen: View {
     @State private var page: WebPage
     @State private var tunnels: [Tunnel] = []
     @State private var failed = false
+    @State private var moves = 0
 
     init(server: DevServer, others: [UInt16], pairing: Pairing) {
         self.server = server
@@ -86,7 +88,7 @@ private struct PageScreen: View {
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
-                button("refresh-cw", t("Recharger", "Reload")) { page.reload() }
+                button("refresh-cw", t("Recharger", "Reload")) { moves += 1; page.reload() }
             }
             .padding(.horizontal, 6)
             .frame(height: 52)
@@ -106,14 +108,16 @@ private struct PageScreen: View {
                 }
             }
             HStack {
-                button("arrow-left", t("Page précédente", "Back")) { page.view.goBack() }.disabled(!page.canGoBack).opacity(page.canGoBack ? 1 : 0.35)
-                button("arrow-right", t("Page suivante", "Forward")) { page.view.goForward() }.disabled(!page.canGoForward).opacity(page.canGoForward ? 1 : 0.35)
+                button("arrow-left", t("Page précédente", "Back")) { moves += 1; page.view.goBack() }.disabled(!page.canGoBack).opacity(page.canGoBack ? 1 : 0.35)
+                button("arrow-right", t("Page suivante", "Forward")) { moves += 1; page.view.goForward() }.disabled(!page.canGoForward).opacity(page.canGoForward ? 1 : 0.35)
                 Spacer()
             }
             .padding(.horizontal, 6)
             .frame(height: 48)
         }
         .background(palette.list)
+        .sensoryFeedback(.impact(weight: .light), trigger: moves)
+        .sensoryFeedback(.error, trigger: failed || page.failure != nil) { _, now in now }
         .task { await open() }
         .onDisappear { tunnels.forEach { $0.close() } }
         // iOS closes the ports of an app that sleeps.

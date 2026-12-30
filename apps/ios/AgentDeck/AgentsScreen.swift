@@ -41,6 +41,7 @@ private struct AgentCard: View {
     var live: LiveChat
     @Environment(Deck.self) private var deck
     @Environment(\.palette) private var palette
+    @State private var stops = 0
 
     var body: some View {
         let project = deck.project(live.project)
@@ -81,6 +82,7 @@ private struct AgentCard: View {
         }
         .padding(16)
         .card(palette)
+        .sensoryFeedback(.impact(weight: .medium), trigger: stops)
     }
 
     /// The planet is already on the card.
@@ -93,7 +95,7 @@ private struct AgentCard: View {
                 Text(Date(timeIntervalSince1970: Double(since) / 1000), style: .timer).monospacedDigit().foregroundStyle(palette.faint)
                     .multilineTextAlignment(.trailing).frame(maxWidth: 60, alignment: .trailing)
             }
-            Button { deck.stop(live.id) } label: {
+            Button { if deck.stop(live.id) { stops += 1 } } label: {
                 StopMark().foregroundStyle(palette.text).frame(width: 32, height: 32).background(palette.selected, in: .circle).padding(6).contentShape(.rect)
             }
             .buttonStyle(.plain)

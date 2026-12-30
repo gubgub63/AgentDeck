@@ -252,7 +252,7 @@ final class Deck {
 
     func earlier() { ask("more") }
     func send(_ text: String, to chat: String) -> Bool { ask("send", ["chat": chat, "text": text]) }
-    func stop(_ chat: String) { ask("stop", ["chat": chat]) }
+    func stop(_ chat: String) -> Bool { ask("stop", ["chat": chat]) }
 
     func start(project: String, agent: String, model: String?, permission: String, text: String) -> Bool {
         ask("new", ["project": project, "agent": agent, "model": model ?? "", "permission": permission, "text": text])

@@ -181,6 +181,7 @@ struct CodeBox: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card(palette)
+        .sensoryFeedback(.success, trigger: copied) { _, now in now }
         .overlay(alignment: .topTrailing) {
             Button {
                 UIPasteboard.general.string = text

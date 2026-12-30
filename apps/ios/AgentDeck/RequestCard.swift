@@ -79,6 +79,7 @@ private struct QuestionForm: View {
     var done: ([[String]]) -> Void
     @State private var picked: [Int: [String]] = [:]
     @State private var typed: [Int: String] = [:]
+    @State private var picks = 0
     @Environment(\.palette) private var palette
 
     private var answers: [[String]] {
@@ -104,6 +105,7 @@ private struct QuestionForm: View {
             }
             Button(t("Répondre", "Answer")) { done(answers) }.buttonStyle(Pill(look: .primary, wide: true)).disabled(answers.contains(where: \.isEmpty))
         }
+        .sensoryFeedback(.selection, trigger: picks)
     }
 
     /// Writing an answer replaces the one picked, unless several may be given.
@@ -117,6 +119,7 @@ private struct QuestionForm: View {
     private func row(_ i: Int, _ q: Item.Question, _ option: Item.Question.Option) -> some View {
         let on = picked[i]?.contains(option.name) == true
         return Button {
+            picks += 1
             if q.multi {
                 if on { picked[i]?.removeAll { $0 == option.name } } else { picked[i, default: []].append(option.name) }
             } else {

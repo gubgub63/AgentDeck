@@ -36,6 +36,8 @@ struct RootView: View {
             default: break
             }
         }
+        .sensoryFeedback(.success, trigger: deck.pairing?.key) { _, now in now != nil }
+        .sensoryFeedback(.error, trigger: failure) { _, now in now != nil }
         .onOpenURL { link = PairingLink($0.absoluteString) }
         // Any page can open such a link: the user has a say.
         .alert(t("Relier ce Mac ?", "Pair this Mac?"), isPresented: .init(get: { link != nil }, set: { if !$0 { link = nil } }), presenting: link) { link in
@@ -118,6 +120,7 @@ struct MainScreen: View {
             page = .chats
             chats = [chat]
         }
+        .modifier(Felt(place: .init(page: page, chats: chats, agents: agents), live: deck.live, link: deck.link))
     }
 
     /// The tab bar draws an image at its own size.
@@ -131,6 +134,40 @@ struct MainScreen: View {
         NavigationStack(path: path) {
             root().navigationDestination(for: String.self) { ChatScreen(chat: $0).id($0) }
         }
+    }
+}
+
+/// What the hand feels, whatever screen is shown.
+private struct Felt: ViewModifier {
+    var place: Place
+    var live: [LiveChat]
+    var link: Deck.Link
+
+    func body(content: Content) -> some View {
+        content
+            .sensoryFeedback(trigger: place) { (old: Place, now: Place) -> SensoryFeedback? in
+                old.page != now.page ? .selection : .impact(weight: .light)
+            }
+            .sensoryFeedback(trigger: live) { (old: [LiveChat], now: [LiveChat]) -> SensoryFeedback? in Self.news(old, now) }
+            .sensoryFeedback(.warning, trigger: link) { old, now in old == .online && now == .offline }
+    }
+
+    /// Where the user is: one move is felt once, even when it changes both the tab and the screen.
+    struct Place: Equatable {
+        var page: MainScreen.Page
+        var chats: [String]
+        var agents: [String]
+    }
+
+    /// What an agent has to say to the hand: it needs the user, it failed, or it is done.
+    private static func news(_ old: [LiveChat], _ now: [LiveChat]) -> SensoryFeedback? {
+        let before = Dictionary(old.map { ($0.id, $0.state) }, uniquingKeysWith: { a, _ in a })
+        let changed = now.filter { chat in before[chat.id].map { $0 != chat.state } ?? false }
+        if changed.contains(where: { $0.state == .asking }) { return .warning }
+        // The work a chat handed out ends without a word: its chat goes on.
+        let own = changed.filter { $0.parent == nil }
+        if own.contains(where: { $0.state == .error }) { return .error }
+        return own.contains { $0.state == .done } ? .success : nil
     }
 }
 

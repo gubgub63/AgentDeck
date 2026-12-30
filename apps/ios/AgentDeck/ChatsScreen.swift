@@ -53,6 +53,7 @@ struct ChatsScreen: View {
         }
         .sheet(isPresented: $writing) { NewChatSheet(project: project) }
         .sheet(isPresented: $settings) { SettingsSheet() }
+        .sensoryFeedback(.impact(weight: .light), trigger: writing || settings) { _, now in now }
     }
 
     private func title(_ text: String) -> some View {

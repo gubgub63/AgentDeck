@@ -82,6 +82,8 @@ struct NewChatSheet: View {
             agent = [lastAgent, deck.home.agent].compactMap { $0 }.first(where: agents.contains) ?? agents.first
             model = current?.model
         }
+        // Not for the choices made as the sheet opens.
+        .sensoryFeedback(.selection, trigger: [chosen, agent, model, permission]) { old, _ in old[0] != nil || old[1] != nil }
     }
 
     private var ready: Bool { chosen != nil && agent != nil && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -160,6 +162,7 @@ struct SettingsSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("OK") { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
+        .sensoryFeedback(.warning, trigger: leaving) { _, now in now }
         .confirmationDialog(t("Il faudra scanner un nouveau code pour revenir.", "You will need to scan a new code to come back."), isPresented: $leaving, titleVisibility: .visible) {
             Button(t("Oublier ce Mac", "Forget this Mac"), role: .destructive) {
                 dismiss()

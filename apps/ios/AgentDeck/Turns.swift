@@ -94,6 +94,7 @@ struct StepsView: View {
         }
         .padding(.leading, 12)
         .overlay(alignment: .leading) { Capsule().fill(palette.border).frame(width: 2) }
+        .sensoryFeedback(.selection, trigger: open)
     }
 }
 
@@ -127,6 +128,7 @@ private struct StepRow: View {
             .buttonStyle(.plain)
             if open, let output = step.output { CodeBox(text: output).padding(.bottom, 6) }
         }
+        .sensoryFeedback(.selection, trigger: open)
     }
 }
 

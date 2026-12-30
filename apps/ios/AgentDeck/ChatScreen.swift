@@ -12,6 +12,8 @@ struct ChatScreen: View {
     @State private var window = CGRect.zero
     @State private var fresh = Date.distantPast
     @State private var steps = false
+    @State private var sends = 0
+    @State private var stops = 0
     @FocusState private var typing: Bool
 
     private var open: Deck.OpenChat? { deck.open?.id == chat ? deck.open : nil }
@@ -176,11 +178,12 @@ struct ChatScreen: View {
                 TextField(busy ? t("Écris la suite…", "Write what comes next…") : t("Écris à l'agent…", "Write to the agent…"), text: $draft, axis: .vertical)
                     .lineLimit(1...7).focused($typing).padding(.vertical, 12).padding(.leading, 16)
                 if busy, empty {
-                    round("square", t("Arrêter", "Stop"), palette.selected, palette.text) { deck.stop(now) }
+                    round("square", t("Arrêter", "Stop"), palette.selected, palette.text) { if deck.stop(now) { stops += 1 } }
                 } else {
                     round("arrow-up", t("Envoyer", "Send"), empty ? palette.selected : palette.primary, empty ? palette.faint : palette.onPrimary) {
                         if deck.send(draft, to: now) {
                             draft = ""
+                            sends += 1
                             following = true
                         }
                     }
@@ -195,7 +198,9 @@ struct ChatScreen: View {
         .padding(.bottom, 8)
         .background(palette.chat)
         .disabled(open?.closed == true)
-        .sensoryFeedback(.impact(weight: .light), trigger: live?.state)
+        .sensoryFeedback(.impact(weight: .light), trigger: sends)
+        .sensoryFeedback(.impact(weight: .medium), trigger: stops)
+        .sensoryFeedback(.selection, trigger: steps)
     }
 
     private func round(_ icon: String, _ name: String, _ fill: Color, _ color: Color, _ act: @escaping () -> Void) -> some View {
