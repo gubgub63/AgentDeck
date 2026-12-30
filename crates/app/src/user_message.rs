@@ -68,9 +68,7 @@ pub struct PreparedSubmit {
 
 /// Validate the draft and the target turn. Does not mutate `items`.
 pub fn prepare_submit(items: &[Item], edit: &UserEdit) -> Option<PreparedSubmit> {
-    if copy_text(items, edit.ix).is_none() {
-        return None;
-    }
+    copy_text(items, edit.ix)?;
     let command = send_command(&edit.draft)?;
     Some(PreparedSubmit { ix: edit.ix, prompt: edit.draft.clone(), command })
 }

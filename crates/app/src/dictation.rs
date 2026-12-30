@@ -1,3 +1,7 @@
+//! Dictation in the composer: the small state machine behind the mic button, the error messages for
+//! missing permissions, and how spoken text is appended to what was already typed. The recognizer
+//! itself is Apple's on macOS and `speech_stub` elsewhere.
+
 #[cfg(target_os = "macos")]
 use speech::{AuthorizationStatus, SpeechError, SpeechRecognizer};
 #[cfg(not(target_os = "macos"))]

@@ -1,4 +1,4 @@
-//! Linux / CI stand-in for the macOS `speech` crate so `cargo test` compiles.
+//! Stand-in for the macOS `speech` crate on other platforms (only compiled there), so `cargo test` builds.
 //! Dictation stays a macOS feature; these types keep the pane and tests building.
 
 #![allow(dead_code)]

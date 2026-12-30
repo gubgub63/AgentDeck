@@ -231,6 +231,6 @@ cargo test -p agentdeck-app master_trial   # Master end to end, with fake agents
 cargo run -p agentdeck-cli -- --agent claude --prompt "Explain this project"
 ```
 
-The CLI protocols are described in [`docs/PROTOCOLS.md`](docs/PROTOCOLS.md).
+The code is mapped in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and the CLI protocols are described in [`docs/PROTOCOLS.md`](docs/PROTOCOLS.md).
 
 Contributions are welcome: fork the repository, keep the change focused, run `cargo test --workspace` and open a pull request against `main`.

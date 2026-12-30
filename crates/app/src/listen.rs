@@ -252,7 +252,7 @@ pub fn locale() -> &'static str {
 
 /// The recognizer of the call; the system's own when that language is not available.
 pub fn call_recognizer() -> SpeechRecognizer {
-    SpeechRecognizer::with_locale(locale()).ok().filter(|r| r.is_available()).unwrap_or_else(SpeechRecognizer::new)
+    SpeechRecognizer::with_locale(locale()).ok().filter(|r| r.is_available()).unwrap_or_default()
 }
 
 /// Apple's recognizer, fed with our own buffers.

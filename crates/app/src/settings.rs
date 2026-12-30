@@ -1,3 +1,7 @@
+//! User settings, saved as `settings.json` (see `default_path`): language, theme, default models, Master
+//! options, verification and notifications. Loaded once at startup into a process-wide value that the
+//! rest of the app reads through the functions below; unknown or invalid values fall back to defaults.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
@@ -6,8 +10,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::i18n::Language;
 
-const LOT_A_DARK: f32 = 0.55;
-const LOT_A_LIGHT: f32 = 0.58;
+/// Default background opacity, dark and light.
+const DEFAULT_ALPHA_DARK: f32 = 0.55;
+const DEFAULT_ALPHA_LIGHT: f32 = 0.58;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,8 +286,9 @@ fn saved() -> &'static RwLock<Settings> {
     SAVED.get_or_init(|| RwLock::new(Settings::default()))
 }
 
-pub fn lot_a_alpha(dark: bool) -> f32 {
-    if dark { LOT_A_DARK } else { LOT_A_LIGHT }
+/// Background opacity of the window when the user has not chosen one.
+pub fn default_alpha(dark: bool) -> f32 {
+    if dark { DEFAULT_ALPHA_DARK } else { DEFAULT_ALPHA_LIGHT }
 }
 
 pub fn clamp_alpha(a: f32) -> f32 {
@@ -292,7 +298,7 @@ pub fn clamp_alpha(a: f32) -> f32 {
 pub fn effective_alpha(saved: Option<f32>, dark: bool) -> f32 {
     match saved {
         Some(a) if a.is_finite() => clamp_alpha(a),
-        _ => lot_a_alpha(dark),
+        _ => default_alpha(dark),
     }
 }
 
@@ -456,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_uses_lot_a_alphas() {
+    fn missing_file_uses_default_alphas() {
         let path = temp_settings();
         let loaded = load_from(&path);
         assert_eq!(loaded.chat_alpha, None);
@@ -476,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_default_returns_to_lot_a() {
+    fn restore_default_returns_to_default_alpha() {
         let path = temp_settings();
         save_to(&path, &Settings { chat_alpha: Some(0.9), ..Settings::default() }).unwrap();
         save_to(&path, &Settings { chat_alpha: None, ..Settings::default() }).unwrap();

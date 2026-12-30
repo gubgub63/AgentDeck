@@ -1,3 +1,6 @@
+//! The composer's model and permission menus: which overlay is open and the four permission
+//! choices (icon, label, hint) shown in the permission menu.
+
 use crate::i18n::is_en;
 use agentdeck_core::PermissionLevel;
 

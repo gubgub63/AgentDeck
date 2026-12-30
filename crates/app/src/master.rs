@@ -1845,7 +1845,7 @@ mod tests {
         assert_eq!(r.actions, vec![MasterAction::Stop { pane: 0 }]);
         assert!(r.confirm && !r.say.is_empty());
         assert!(!parse_reply(r#"{"say":"ok","confirm":true}"#).confirm, "nothing to confirm");
-        let ten = format!(r#"{{"say":"ok","do":[{}]}}"#, vec![r#"{"op":"stop","agent":1}"#; 10].join(","));
+        let ten = format!(r#"{{"say":"ok","do":[{}]}}"#, [r#"{"op":"stop","agent":1}"#; 10].join(","));
         assert_eq!(parse_reply(&ten).actions.len(), MAX_ACTIONS);
     }
 

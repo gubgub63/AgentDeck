@@ -111,7 +111,7 @@ pub const CENTER_Y: f32 = 0.47;
 
 /// Place of member `i` of `n` during a call: on both sides, the middle belongs to the voice.
 pub fn side_seat(i: usize, n: usize) -> (f32, f32) {
-    let right = i % 2 == 0;
+    let right = i.is_multiple_of(2);
     let rows = if right { n.div_ceil(2) } else { n / 2 };
     let row = (i / 2) as f32;
     let y = match rows {
@@ -131,7 +131,7 @@ fn band_slot(n: usize, width: f32) -> f32 {
 /// Place of member `i` of `n` in the band: one line, the first ones next to the Master.
 fn band_seat(i: usize, n: usize, width: f32) -> (f32, f32) {
     let x = (BAND_HUB + band_slot(n, width) * ((i / 2) as f32 + 0.5)) / width;
-    (if i % 2 == 0 { 0.5 + x } else { 0.5 - x }, BAND_CENTER / BAND_H)
+    (if i.is_multiple_of(2) { 0.5 + x } else { 0.5 - x }, BAND_CENTER / BAND_H)
 }
 
 pub type Pt = (f32, f32);

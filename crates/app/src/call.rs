@@ -1,6 +1,5 @@
 //! Master voice call: pure state machine and session bookkeeping. No audio, no UI;
 //! the glue feeds it `CallInput`s and performs the `CallEffect`s it returns.
-#![allow(dead_code)]
 
 use crate::i18n::t;
 use std::time::{Duration, Instant};

@@ -1,4 +1,8 @@
-//! AgentDeck: drive Claude Code and Codex sessions side by side (GPUI).
+//! AgentDeck: drive Claude Code, Codex, Cursor and Copilot sessions side by side (GPUI).
+//!
+//! `main` sets up the environment, loads the settings, binds the shortcuts and opens the `Workspace`
+//! window. See `docs/ARCHITECTURE.md` for how the modules fit together.
+
 // No console behind the window. The MCP helper still has the pipes its agent gave it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -17,11 +21,11 @@ mod browser;
 mod call;
 mod call_audio;
 mod call_view;
-mod changes;
-mod chime;
 mod card;
+mod changes;
 mod chat_pane;
 mod checkpoint;
+mod chime;
 mod completion;
 mod composer_menu;
 mod crew;
@@ -53,6 +57,7 @@ mod messages;
 mod mission;
 mod notify;
 mod palette;
+mod pstack;
 mod remote;
 mod running;
 mod session;
@@ -60,29 +65,28 @@ mod settings;
 mod settings_page;
 mod ship;
 mod ship_panel;
-#[cfg(not(target_os = "macos"))]
-mod speech_stub;
 mod side;
 mod sidebar;
 mod slash;
+#[cfg(not(target_os = "macos"))]
+mod speech_stub;
 mod summary;
 mod terminal;
 mod theme;
-mod transcript;
-mod user_message;
-mod working;
-mod pstack;
 mod tiles;
-mod ui;
-mod turn;
+mod transcript;
 mod tts;
+mod turn;
+mod ui;
 mod usage;
 mod usage_sync;
+mod user_message;
 mod verify;
 mod verify_panel;
 mod voice;
 #[cfg(all(windows, not(test)))]
 mod webview;
+mod working;
 mod workspace;
 
 use crate::i18n::t;

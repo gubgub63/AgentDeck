@@ -1,6 +1,5 @@
 //! Thin, panic-safe wrappers around `agentdeck-store`.
 //!
-//! The store crate is developed in parallel and may still contain `todo!()` stubs.
 //! Every call goes through [`guard`]: a panic or an error becomes "no data" so the UI
 //! always runs. Calls are blocking: run them on the background executor.
 

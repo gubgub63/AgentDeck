@@ -1088,8 +1088,8 @@ impl Workspace {
                 self.set_layout(Layout::one(), cx);
                 self.focused = 0;
                 self.apply_focus(cx);
-                if let Some(conv) = winner_record {
-                    if let Some(pi) = self.project_index_for_conversation(&conv) {
+                if let Some(conv) = winner_record
+                    && let Some(pi) = self.project_index_for_conversation(&conv) {
                         if let Some(entry) = self.projects.get_mut(pi)
                             && !entry.conversations.iter().any(|c| c.id == conv.id)
                         {
@@ -1100,7 +1100,6 @@ impl Workspace {
                         }
                         self.open_conversation(pi, conv, window, cx);
                     }
-                }
                 self.reload_all(cx);
                 self.panes[0].update(cx, |p, cx| {
                     p.push_notice(tr!("Arena {} retenu et appliqué sur {branch}.", "Arena {} picked and applied to {branch}.", winner.label()), cx);
@@ -1287,13 +1286,12 @@ impl Workspace {
         if self.hovered_conversation.as_deref() == Some(delete_id.as_str()) {
             self.hovered_conversation = None;
         }
-        if result.deleted_active {
-            if let Some(next_id) = result.focused_id.clone()
+        if result.deleted_active
+            && let Some(next_id) = result.focused_id.clone()
                 && let Some(next) = board.conversations.iter().find(|c| c.id == next_id).cloned()
             {
                 self.open_conversation(project_ix, next, window, cx);
             }
-        }
         self.reload_all(cx);
         cx.notify();
     }

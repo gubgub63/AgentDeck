@@ -766,7 +766,7 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn sidebar_row_metrics_and_usage_card_clearance() {
-        assert!(PLANET < PLANET_BUTTON && MASTER_PLANET < MASTER_ROW_H);
+        const { assert!(PLANET < PLANET_BUTTON && MASTER_PLANET < MASTER_ROW_H) };
         assert!(usage::USAGE_CARD_BOTTOM > usage::footer_height() + SETTINGS_ROW_H + SETTINGS_MB);
     }
 }

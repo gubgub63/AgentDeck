@@ -365,9 +365,7 @@ fn running_strip(running: &[crate::running::RunningEntry], cx: &mut Context<Work
     for (ix, entry) in running.iter().take(8).enumerate() {
         let pane = entry.pane;
         let elapsed = crate::running::elapsed_label(entry.started_at_ms, now);
-        let label = if entry.is_session {
-            entry.label.clone()
-        } else if entry.subagent_type.is_empty() {
+        let label = if entry.is_session || entry.subagent_type.is_empty() {
             entry.label.clone()
         } else {
             format!("{} · {}", entry.subagent_type, entry.label)

@@ -1,5 +1,4 @@
 //! Pure audio math for the call meter: levels, smoothing, envelopes, WAV decoding.
-#![allow(dead_code)]
 
 use std::collections::VecDeque;
 

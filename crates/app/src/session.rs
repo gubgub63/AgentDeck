@@ -844,8 +844,7 @@ mod tests {
 
     #[test]
     fn starting_becomes_idle_on_session_or_handshake() {
-        let mut t = Transcript::default();
-        t.status = Status::Starting;
+        let mut t = Transcript { status: Status::Starting, ..Default::default() };
         t.apply(AgentEvent::AvailableModels { models: vec![] });
         assert_eq!(t.status, Status::Idle);
 
@@ -928,8 +927,7 @@ mod tests {
 
     #[test]
     fn push_bash_does_not_mark_working() {
-        let mut t = Transcript::default();
-        t.status = Status::Idle;
+        let mut t = Transcript { status: Status::Idle, ..Default::default() };
         t.push_bash(BashRun {
             id: "b1".into(),
             command: "pwd".into(),

@@ -367,8 +367,8 @@ mod tests {
     fn live_phases_follow_the_label_derivation() {
         let user = Item::User("go".into());
         assert_eq!(phase(Status::Starting, &[], "", &[]), None);
-        assert_eq!(phase(Status::Working, &[user.clone()], "", &[]), Some(Phase::Thinking));
-        assert_eq!(phase(Status::Working, &[user.clone()], "Hello", &[]), Some(Phase::Writing));
+        assert_eq!(phase(Status::Working, std::slice::from_ref(&user), "", &[]), Some(Phase::Thinking));
+        assert_eq!(phase(Status::Working, std::slice::from_ref(&user), "Hello", &[]), Some(Phase::Writing));
         let read = [tool("Read", "src/lib.rs", ToolState::Running)];
         assert_eq!(phase(Status::Working, &read, "", &[]), Some(Phase::Reading));
         let grep = [tool("Grep", "fn main", ToolState::Running)];

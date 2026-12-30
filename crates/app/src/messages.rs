@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::chat_pane::ChatPane;
-use crate::session::{self, ApprovalState, Ask, BashStatus, Item, Status, ToolState};
+use crate::session::{self, ApprovalState, Ask, BashStatus, Item, ToolState};
 use crate::settings::{self, UserBubbleColor};
 use crate::transcript::{self, Row, TranscriptSnapshot};
 use crate::ui::{self, icon};
@@ -1484,10 +1484,4 @@ impl ChatPane {
     pub(crate) fn open_changed_file(&mut self, path: String, cx: &mut Context<Self>) {
         cx.emit(crate::chat_pane::PaneEvent::OpenChanges(path));
     }
-}
-
-// Silence unused import until Unit 3 wires Status in this file.
-#[allow(dead_code)]
-fn _status_keep(s: Status) -> Status {
-    s
 }

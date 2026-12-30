@@ -1,3 +1,6 @@
+//! The `!` composer line: a shell command run locally in the chat's folder, never sent to the model.
+//! Output streams back as `BashEvent`s; dropping or stopping the `BashControl` kills the whole process group.
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,10 +86,11 @@ pub fn spawn(id: String, cwd: PathBuf, command: String) -> (BashControl, Unbound
         cmd.process_group(0);
     }
 
-    let child = match {
+    let spawned = {
         let _guard = session::runtime().enter();
         cmd.spawn()
-    } {
+    };
+    let child = match spawned {
         Ok(child) => child,
         Err(e) => {
             let duration_ms = started.elapsed().as_millis() as u64;

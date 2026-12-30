@@ -172,8 +172,6 @@ pub struct ChatPane {
     pub(crate) working: Entity<WorkingIndicator>,
     commands: Option<UnboundedSender<Command>>,
     pub(crate) input: Entity<TextareaState>,
-    #[allow(dead_code)]
-    pub(crate) scroll: ScrollHandle,
     pub(crate) expanded: HashSet<usize>,
     pub(crate) tool_output_show_all: HashSet<usize>,
     pump: Option<Task<()>>,
@@ -358,7 +356,6 @@ impl ChatPane {
             working,
             commands: None,
             input,
-            scroll: ScrollHandle::new(),
             expanded: HashSet::new(),
             tool_output_show_all: HashSet::new(),
             pump: None,
@@ -1402,11 +1399,10 @@ impl ChatPane {
             let ix = self.transcript.items.len().saturating_sub(1);
             self.checkpoints.insert(ix, ckpt);
             const KEEP: usize = 12;
-            if self.checkpoints.len() > KEEP {
-                if let Some(oldest) = self.checkpoints.keys().copied().min() {
+            if self.checkpoints.len() > KEEP
+                && let Some(oldest) = self.checkpoints.keys().copied().min() {
                     self.checkpoints.remove(&oldest);
                 }
-            }
         }
         self.last_activity_ms = Some(crate::usage::now_ms());
         self.turn_started_ms = self.last_activity_ms;
@@ -3510,11 +3506,10 @@ impl Render for ChatPane {
         if std::mem::take(&mut self.queue_held) {
             self.unqueue(0..self.queued.len(), window, cx);
         }
-        if self.pending_edit.is_some() && !self.is_busy() {
-            if let Some(edit) = self.pending_edit.take() {
+        if self.pending_edit.is_some() && !self.is_busy()
+            && let Some(edit) = self.pending_edit.take() {
                 self.apply_user_edit(edit, window, cx);
             }
-        }
         self.sync_arena(cx);
         crate::mention::sync(&self.input, !self.solo, cx);
         if self.user_edit.is_some() {

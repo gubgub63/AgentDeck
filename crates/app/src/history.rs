@@ -288,7 +288,7 @@ mod tests {
         let project = root.0.join("proj");
         std::fs::create_dir_all(&project).unwrap();
         let only = conv("chat-a", &project, "Only", 30);
-        let (mut store, state) = seed_store(&root, &project, &[only.clone()]);
+        let (mut store, state) = seed_store(&root, &project, std::slice::from_ref(&only));
         let mut board = ConversationBoard {
             conversations: vec![only],
             pane_ids: vec![Some("chat-a".into())],

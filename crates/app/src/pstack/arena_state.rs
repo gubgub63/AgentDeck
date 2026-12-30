@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn interrogate_modal_is_wide_enough_for_the_full_subtitle() {
-        assert!(INTERROGATE_MODAL_MAX_W >= 480.0);
+        const { assert!(INTERROGATE_MODAL_MAX_W >= 480.0) };
         assert_eq!(
             INTERROGATE_SUBTITLE,
             "Un agent neuf relit ce diff. Tu peux modifier la consigne avant l'envoi."

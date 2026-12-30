@@ -621,7 +621,7 @@ mod tests {
         assert!((glassy.a - 0.2).abs() < 0.001);
         crate::settings::set_chat_alpha_for_test(None);
         let restored = composer_fill();
-        assert!((restored.a - crate::settings::lot_a_alpha(is_dark())).abs() < 0.001);
+        assert!((restored.a - crate::settings::default_alpha(is_dark())).abs() < 0.001);
     }
 
     fn channels(c: Hsla) -> [f32; 3] {

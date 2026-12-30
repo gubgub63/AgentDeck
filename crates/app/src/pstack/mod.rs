@@ -1,4 +1,4 @@
-//! Prototype features that sit on top of the chat panes.
+//! Arena: the same task given to two or three agents, each in its own worktree, then judged and merged.
 
 pub mod arena;
 pub mod arena_rounds;

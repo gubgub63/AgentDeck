@@ -1,7 +1,6 @@
 //! Turn-taking for the Master call: voice activity, adaptive end-of-turn, barge-in,
 //! and text helpers (spoken prefix, resume merge, partial-transcript accumulator).
 //! Pure: the clock is the audio sample time, so everything is testable.
-#![allow(dead_code)]
 
 use std::time::Duration;
 
@@ -52,10 +51,6 @@ impl Vad {
 
     pub fn set_frame_ms(&mut self, ms: u32) {
         self.frame_ms = ms.max(1);
-    }
-
-    pub fn floor_db(&self) -> f32 {
-        self.floor_db
     }
 
     pub fn threshold_db(&self) -> f32 {
@@ -370,7 +365,7 @@ mod tests {
         for _ in 0..200 {
             v.frame(amp(-52.0), 0.0);
         }
-        assert!(v.floor_db() > -56.0, "{}", v.floor_db());
+        assert!(v.floor_db > -56.0, "{}", v.floor_db);
         assert!(!v.frame(amp(-44.0), 0.0).voiced);
         assert!(v.frame(amp(-20.0), 0.0).voiced);
     }
