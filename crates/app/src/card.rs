@@ -280,8 +280,17 @@ fn lineage_block(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<Div> {
     // Those at work first.
     team.sort_by_key(|m| !m.phase.running());
     let s = if team.len() > 1 { "s" } else { "" };
-    let head = title(tr!("Lignée · {} agent{s}", "Lineage · {} agent{s}", team.len()));
-    let rows = team.into_iter().enumerate().map(|(i, m)| {
+    let folded = ws.side.card_team_folded;
+    let head = pressable(title(tr!("Lignée · {} agent{s}", "Lineage · {} agent{s}", team.len())).id("card-team"))
+        .debug_selector(|| "card-team".into())
+        .rounded(px(theme::RADIUS_CONTROL))
+        .justify_between()
+        .child(icon(if folded { "chevron-right" } else { "chevron-down" }).size_3().flex_none().text_color(theme::text_faint()))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.side.card_team_folded = !this.side.card_team_folded;
+            cx.notify();
+        }));
+    let rows = team.into_iter().filter(|_| !folded).enumerate().map(|(i, m)| {
         let place = m.place.clone();
         chat_pane::member_row(("card-member", i), &m).debug_selector(move || format!("card-member-{i}")).when(place != Place::Inside, |d| {
             d.on_click(cx.listener(move |this, _, window, cx| {

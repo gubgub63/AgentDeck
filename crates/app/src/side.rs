@@ -58,6 +58,8 @@ pub struct SideState {
     pub card_room: Option<crate::card::CardRoom>,
     /// Its list of apps is unfolded.
     pub card_apps: bool,
+    /// Its list of agents is folded.
+    pub card_team_folded: bool,
     watch: Option<Task<()>>,
 }
 

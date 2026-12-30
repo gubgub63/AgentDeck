@@ -2345,6 +2345,9 @@ fn an_agent_hands_work_to_another_provider() {
         assert_eq!(crate::data::transcript(&kept).len(), 2);
         let row: &'static str = format!("conv-{}", kept.id).leak();
         assert!(b.cx.debug_bounds(row).is_none(), "a task is not in the sidebar");
+        b.click("card-team");
+        assert!(b.cx.debug_bounds("card-member-0").is_none(), "the list of agents folds");
+        b.click("card-team");
         b.click("card-member-0");
         let shown = b.ws.read_with(&*b.cx, |ws, cx| ws.panes[ws.focused].read(cx).session_id());
         assert_eq!(shown, Some(kept.id));
