@@ -61,7 +61,7 @@ struct WelcomeScreen: View {
         .foregroundStyle(palette.text)
         .background(palette.list)
         // The code is read, then refused or not. A good one is felt once the Mac lets us in.
-        .sensoryFeedback(.impact(weight: .medium), trigger: busy) { _, now in now }
+        .sensoryFeedback(.impact(weight: .heavy), trigger: busy) { _, now in now }
         .sensoryFeedback(.error, trigger: failure) { _, now in now != nil }
         .sheet(isPresented: $scanning) {
             ScanSheet { text in

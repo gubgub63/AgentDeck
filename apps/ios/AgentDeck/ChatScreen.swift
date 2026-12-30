@@ -198,9 +198,9 @@ struct ChatScreen: View {
         .padding(.bottom, 8)
         .background(palette.chat)
         .disabled(open?.closed == true)
-        .sensoryFeedback(.impact(weight: .light), trigger: sends)
-        .sensoryFeedback(.impact(weight: .medium), trigger: stops)
-        .sensoryFeedback(.selection, trigger: steps)
+        .sensoryFeedback(.impact(weight: .heavy), trigger: sends)
+        .sensoryFeedback(.impact(weight: .heavy), trigger: stops)
+        .sensoryFeedback(.impact(weight: .medium), trigger: steps)
     }
 
     private func round(_ icon: String, _ name: String, _ fill: Color, _ color: Color, _ act: @escaping () -> Void) -> some View {

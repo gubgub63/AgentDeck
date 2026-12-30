@@ -35,7 +35,7 @@ struct ServersScreen: View {
         }
         .background(palette.list)
         .navigationTitle(t("Serveurs", "Servers"))
-        .sensoryFeedback(.impact(weight: .light), trigger: shown?.id) { _, now in now != nil }
+        .sensoryFeedback(.impact(weight: .heavy), trigger: shown?.id) { _, now in now != nil }
         .fullScreenCover(item: $shown) { server in
             if let pairing = deck.pairing {
                 PageScreen(server: server, others: deck.servers.filter { $0.project == server.project && $0.port != server.port }.map(\.port), pairing: pairing)
@@ -116,7 +116,7 @@ private struct PageScreen: View {
             .frame(height: 48)
         }
         .background(palette.list)
-        .sensoryFeedback(.impact(weight: .light), trigger: moves)
+        .sensoryFeedback(.impact(weight: .heavy), trigger: moves)
         .sensoryFeedback(.error, trigger: failed || page.failure != nil) { _, now in now }
         .task { await open() }
         .onDisappear { tunnels.forEach { $0.close() } }

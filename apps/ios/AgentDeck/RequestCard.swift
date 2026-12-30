@@ -105,7 +105,7 @@ private struct QuestionForm: View {
             }
             Button(t("Répondre", "Answer")) { done(answers) }.buttonStyle(Pill(look: .primary, wide: true)).disabled(answers.contains(where: \.isEmpty))
         }
-        .sensoryFeedback(.selection, trigger: picks)
+        .sensoryFeedback(.impact(weight: .medium), trigger: picks)
     }
 
     /// Writing an answer replaces the one picked, unless several may be given.

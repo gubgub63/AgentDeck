@@ -82,7 +82,7 @@ private struct AgentCard: View {
         }
         .padding(16)
         .card(palette)
-        .sensoryFeedback(.impact(weight: .medium), trigger: stops)
+        .sensoryFeedback(.impact(weight: .heavy), trigger: stops)
     }
 
     /// The planet is already on the card.

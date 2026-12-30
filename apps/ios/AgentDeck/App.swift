@@ -145,9 +145,7 @@ private struct Felt: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .sensoryFeedback(trigger: place) { (old: Place, now: Place) -> SensoryFeedback? in
-                old.page != now.page ? .selection : .impact(weight: .light)
-            }
+            .sensoryFeedback(.impact(weight: .heavy), trigger: place)
             .sensoryFeedback(trigger: live) { (old: [LiveChat], now: [LiveChat]) -> SensoryFeedback? in Self.news(old, now) }
             .sensoryFeedback(.warning, trigger: link) { old, now in old == .online && now == .offline }
     }

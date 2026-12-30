@@ -83,7 +83,7 @@ struct NewChatSheet: View {
             model = current?.model
         }
         // Not for the choices made as the sheet opens.
-        .sensoryFeedback(.selection, trigger: [chosen, agent, model, permission]) { old, _ in old[0] != nil || old[1] != nil }
+        .sensoryFeedback(.impact(weight: .medium), trigger: [chosen, agent, model, permission]) { old, _ in old[0] != nil || old[1] != nil }
     }
 
     private var ready: Bool { chosen != nil && agent != nil && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
